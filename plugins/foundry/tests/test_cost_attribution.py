@@ -455,7 +455,7 @@ def test_registered_project_resolution_never_guesses():
 
 
 def test_known_models_is_derived_from_the_committed_price_grid():
-    assert KNOWN_MODELS == {"haiku-4.5", "sonnet-5", "opus-5", "fable-5", "sonnet-5.5", "haiku-5.5", "opus-5.5", "fable-5.1", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"}
+    assert KNOWN_MODELS == {"haiku-4.5", "sonnet-5", "opus-5", "fable-5", "sonnet-5.5", "haiku-5.5", "opus-5.5", "fable-5.1", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol"}
 
 
 def test_gpt_6_luna_and_6_1_sol_terra_resolve_a_catalogue_rate():
@@ -1334,3 +1334,18 @@ def test_claude_terminal_snapshot_crossing_midnight_uses_completion_date(tmp_pat
     assert rows[0]["tokens"]["output_tokens"] == 100
     assert diagnostics["billable_records"] == 1
     assert diagnostics["completeness"] == "available"
+
+
+def test_every_default_model_resolves_a_price_in_2027():
+    """PLP-396: no routed model falls to `no_price_for_model_and_date` on 2027-01-15."""
+    from foundry.routing import DEFAULT_MAPPINGS
+    grid = load_price_grid(PRICE_GRID_PATH)
+    for host, tiers in DEFAULT_MAPPINGS.items():
+        for target in tiers.values():
+            found = price_for(grid, host, target.model, "2027-01-15")
+            assert found is not None and found["effective_from"] >= "2026-12-01", (host, target.model)
+            assert found["captured_at"] == "2026-12-01T00:00:00Z"
+    # the end 2027-06-30 is a chosen end that forces a new reading; gpt-6.2-sol has no price before 2026-12-01
+    assert price_for(grid, "codex", "gpt-6.2-sol", "2027-06-30") is not None
+    assert price_for(grid, "codex", "gpt-6.2-sol", "2027-07-01") is None
+    assert price_for(grid, "codex", "gpt-6.2-sol", "2026-11-30") is None
