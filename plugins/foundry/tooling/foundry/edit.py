@@ -41,7 +41,7 @@ from pathlib import Path
 import foundry
 from foundry import write
 from foundry.models import TransitionContext
-from foundry.trackers.base import IssueCreationValidationError
+from foundry.trackers.base import IssueCreationValidationError, UnexpectedTransitionContextError
 
 
 def create_issue(spec_json):
@@ -87,7 +87,10 @@ def transition(issue_id, state, expected_state=None):
         if expected_state is not None
         else None
     )
-    result = write.transition(foundry.tracker(), issue_id, state, context=context)
+    try:
+        result = write.transition(foundry.tracker(), issue_id, state, context=context)
+    except UnexpectedTransitionContextError as exc:
+        raise SystemExit(f"⛔ {exc} : rien n'a été écrit.") from None
     print(f"🔀 {issue_id} → {state}")
     if state == "dropped":
         _name_linked_pr(result)
