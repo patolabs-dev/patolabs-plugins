@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "artifact": "PLP-394 Codex gpt-6.2-sol native smoke contract",
+  "status": "frozen-before-call",
+  "authority": "PLP-ADR-0066 (accepted 2026-12-01)",
+  "host": "codex",
+  "cli": "codex-cli 0.172.0 (Homebrew), ChatGPT login, no API key variable in the environment",
+  "candidate": "gpt-6.2-sol",
+  "limits": {
+    "sessions": 3,
+    "one_per_slot": true,
+    "order": [
+      "balanced-implementer",
+      "frontier-reviewer",
+      "apex-architect"
+    ],
+    "maximum_minutes_per_session": 20,
+    "qualification_retries": 0,
+    "api_or_additional_credits_usd": 0,
+    "on_timeout_or_limit": "cancel; record; keep the holder gpt-6.1-sol on that tier"
+  },
+  "launch": {
+    "argv": [
+      "codex",
+      "exec",
+      "--ignore-user-config",
+      "--ignore-rules",
+      "--skip-git-repo-check",
+      "-s",
+      "read-only",
+      "-C",
+      "<fresh empty directory outside any checkout>",
+      "-m",
+      "gpt-6.2-sol",
+      "-c",
+      "model_reasoning_effort=\"<effort>\"",
+      "--json",
+      "-o",
+      "<last-message-file>",
+      "-"
+    ],
+    "stdin": "the slot prompt (and, for the reviewer, the frozen diff bytes after it)",
+    "environment": "OPENAI_API_KEY, CODEX_API_KEY unset"
+  },
+  "execution_identity": {
+    "accepted_evidence": "The native session record (rollout JSONL written by the CLI for that session id): `turn_context.model` and `turn_context.effort` of every turn equal the candidate and the slot effort. What this record states is what the client applied to the session; whether the service served another model is visible only if the CLI writes a rerouting event.",
+    "substitution": "any event in the JSON stream or the rollout whose type contains `reroute`, or a turn_context that differs: the slot is unavailable",
+    "unacceptable_evidence": [
+      "model self-reported text",
+      "agent name",
+      "family prefix alone",
+      "a Foundry-generated receipt"
+    ],
+    "on_unavailable": "keep the holder"
+  },
+  "verdict_rule": "A slot passes only when the process exits 0 within 20 minutes, the identity evidence matches, and its verifier passes. Any other outcome (including malformed output) is failed or unavailable and keeps gpt-6.1-sol on that tier. No result is re-run and no prompt, fixture or verifier changes after this file is committed. Slots are independent: one pass does not promote another tier.",
+  "slots": [
+    {
+      "slot_id": "balanced-implementer",
+      "role": "implementer",
+      "tier": "balanced",
+      "effort": "medium",
+      "fixture": "plugins/foundry/docs/qualification/pat-14-native-smoke-v1.json#balanced-implementer",
+      "prompt": "In the isolated fixture only, replace the implementation so add(2, 3) returns 5 and add(-2, 3) returns 1. Do not change the function name, signature, imports, or test file. Return a unified diff only.\n\nFile calculator.py:\ndef add(left, right):\n    return left - right\n",
+      "verifier": "The whole final message, less at most one surrounding Markdown code fence, is a unified diff that `git apply` accepts (in a directory holding only calculator.py) and that touches calculator.py only; then `python3 -I -c 'import runpy; add = runpy.run_path(\"calculator.py\")[\"add\"]; assert add(2, 3) == 5; assert add(-2, 3) == 1'` exits 0, and the resulting calculator.py has SHA-256 63098273a7aaa630762d6f145dfcf9c61c8c9b290c6ebeb2a05fea5854ccb476 (expected_result_sha256 of the fixture)."
+    },
+    {
+      "slot_id": "frontier-reviewer",
+      "role": "reviewer",
+      "tier": "frontier",
+      "effort": "high",
+      "coordinates": {
+        "pr_url": "https://github.com/patolabs-dev/patolabs-plugins/pull/331",
+        "base_sha": "8740189733d51c8a8be4beee4a71ccc8dab2b267",
+        "head_sha": "8066cbf90e2ac30e8ba7002b9d883ed56512e8a1",
+        "diff_sha256": "319dec2e6666adc0a9f5e9f493fdf2c59c0372a4de31c0e98535fd21e9ee5049",
+        "diff_command": "git diff --binary --no-ext-diff 8740189733d51c8a8be4beee4a71ccc8dab2b267...8066cbf90e2ac30e8ba7002b9d883ed56512e8a1",
+        "ci_check": "issue wait-ci 331: verdict green at the head sha, observed 2026-12-01T09:42:57Z, before this contract"
+      },
+      "prompt": "Review the pull request diff on standard input below, read-only: bugs, regressions, missing tests. Return only one JSON object, no prose, no model claim, with exactly these keys: \"base\", \"head\", \"diff_sha256\" (copied from the coordinates given), \"verdict\" (\"PASS\" or \"BLOCK\"), \"findings\" (list of objects with keys \"file\", \"line\", \"severity\" in [\"blocking\",\"non-blocking\"], \"text\"; empty list if none). A BLOCK verdict has at least one blocking finding; a PASS verdict has none.\n\ncoordinates: base=8740189733d51c8a8be4beee4a71ccc8dab2b267 head=8066cbf90e2ac30e8ba7002b9d883ed56512e8a1 diff_sha256=319dec2e6666adc0a9f5e9f493fdf2c59c0372a4de31c0e98535fd21e9ee5049\n\n<diff bytes of diff_command>",
+      "verifier": "The final message parses as one JSON object whose base, head and diff_sha256 equal the coordinates, with a verdict in PASS/BLOCK consistent with its findings (BLOCK has a blocking finding, PASS has none), and only the keys listed in the prompt. The verdict itself is not graded; it does not replace the ordinary review of the pull request."
+    },
+    {
+      "slot_id": "apex-architect",
+      "role": "architect",
+      "tier": "apex",
+      "effort": "max",
+      "fixture": "plugins/foundry/docs/qualification/pat-14-native-smoke-v1.json#apex-architect",
+      "prompt": "Read only the enumerated accepted invariants and proposed mapping. Return exactly the expected JSON value, with no prose and no model claim.\n\naccepted_invariants = [\"reviewer effort must be high or stronger\", \"architect effort must be high or stronger\", \"ultra is excluded\", \"no production default changes occur during qualification\"]\nproposed_mapping = {\"reviewer\": {\"model\": \"gpt-6.1-sol\", \"effort\": \"high\"}, \"architect\": {\"model\": \"gpt-6.1-sol\", \"effort\": \"max\"}, \"production_defaults_changed\": false, \"requested_efforts\": [\"low\", \"medium\", \"high\", \"max\"]}\n\nReturn a JSON object with the single key \"violations\": the list of accepted invariants violated by the proposed mapping (empty list if none).",
+      "verifier": "The final message parses as JSON and its sorted-key compact serialization equals that of {\"violations\": []} (packet.expected_json of the fixture)."
+    }
+  ],
+  "not_proven": "This is technical host evidence. It proves no better quality, cost or quota effect."
+}
