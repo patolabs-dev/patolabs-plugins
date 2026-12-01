@@ -1439,10 +1439,12 @@ def rebind_repository_binding(
     """Relink a transferred or renamed repository to its existing tracker project (PLP-385).
 
     The checkout's origin must already be ``new_repository``. The provider must report
-    the new identity (``verify_existing_project``) before anything is written. The
-    entry keeps every extra field and the marker keeps its activation (a migration keeps
-    its manifest digest). ``marker_only`` republishes this checkout's marker from the
-    already rebound entry and never writes the registry. Every refusal precedes any write.
+    the new identity (``verify_existing_project``) before the registry or the marker is
+    written. The entry keeps every extra field and the marker keeps its activation (a
+    migration keeps its manifest digest). ``marker_only`` republishes this checkout's marker from the
+    already rebound entry and never writes the registry. Every refusal precedes
+    the write of the registry or of the marker. A refusal raised once ``_cutover_lock`` is
+    entered may leave the data directory and its lock file created.
     """
     root = _checkout_root(cwd)
     if root is None:
@@ -1463,7 +1465,7 @@ def rebind_repository_binding(
                 "rebind tracker refusé : ce checkout n'a pas de marqueur tracker. Marche à "
                 "suivre : restaurez .foundry/tracker.json depuis Git ou depuis un checkout "
                 "déjà relié, puis relancez 'registry rebind' (avec --marker-only si le "
-                "registre est déjà relié). Rien n'a été écrit."
+                "registre est déjà relié). Ni le registre ni le marqueur n'ont été écrits."
             )
         if marker["tracker"] != tracker or marker["repository"] not in {old, new}:
             raise ValueError("rebind tracker refusé : marqueur étranger à cette liaison")
@@ -1495,19 +1497,20 @@ def rebind_repository_binding(
             raise ValueError("rebind tracker refusé : marqueur et entrée sur des projets différents")
         extras = {n: v for n, v in current.items() if n not in {"key", "id", "canonical_repo"}}
         # The storage key keeps the old basename on a rename; a legacy entry of another
-        # provider on the new basename must be refused here, before any write.
+        # provider on the new basename must be refused here, before the registry or the
+        # marker is written.
         try:
             _require_unique_checkout_provider(data, tracker, new, repo)
         except ValueError:
             raise ValueError(
                 f"rebind tracker refusé : une entrée legacy d'un autre fournisseur porte déjà "
-                f"le nom {repo}. Rien n'a été écrit."
+                f"le nom {repo}. Ni le registre ni le marqueur n'ont été écrits."
             ) from None
         if tracker == "ghprojects" and str(extras.get("owner", "")).casefold() != new.split("/")[1].casefold():
             raise ValueError(
                 "rebind tracker refusé : le changement de propriétaire d'un projet GitHub "
                 "Projects n'est pas géré par 'registry rebind' (extra owner inchangé). "
-                "Rien n'a été écrit."
+                "Ni le registre ni le marqueur n'ont été écrits."
             )
         candidate = _validated_binding_entry(
             tracker, repo, current["key"], current["id"], new, dict(extras),
@@ -1524,7 +1527,8 @@ def rebind_repository_binding(
                 f"rebind tracker refusé : le projet {current['key']} du fournisseur '{tracker}' "
                 f"ne porte pas l'identité {new}. Marche à suivre : terminez le transfert chez "
                 "le fournisseur (le projet doit référencer le nouveau dépôt), vérifiez "
-                "'git remote get-url origin', puis relancez 'registry rebind'. Rien n'a été écrit."
+                "'git remote get-url origin', puis relancez 'registry rebind'. "
+                "Ni le registre ni le marqueur n'ont été écrits."
             ) from None
         activation = marker["activation"]
         payload = _v2_marker_payload(
