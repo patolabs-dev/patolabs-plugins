@@ -210,7 +210,12 @@ def test_existing_entries_keep_their_rate_version():
     assert {k: seen[k] for k in PINNED_RATE_VERSIONS} == PINNED_RATE_VERSIONS
     assert set(seen) - set(PINNED_RATE_VERSIONS) == {
         ("claude", m, "2026-10-27") for m in ("sonnet-5.5", "haiku-5.5", "opus-5.5", "fable-5.1")} | {
-        ("codex", m, "2026-11-07") for m in ("gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra")}
+        ("codex", m, "2026-11-07") for m in ("gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra")} | {
+        # PLP-396: prices read on 2026-12-01, valid from 2027-01-01 (gpt-6.2-sol: from the reading day)
+        ("claude", m, "2027-01-01") for m in ("haiku-4.5", "sonnet-5", "opus-5", "fable-5", "sonnet-5.5",
+                                              "haiku-5.5", "opus-5.5", "fable-5.1")} | {
+        ("codex", m, "2027-01-01") for m in ("gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra",
+                                             "gpt-5.6-luna", "gpt-5.6-terra")} | {("codex", "gpt-6.2-sol", "2026-12-01")}
 
 
 def _attempt_amount(tmp_path, name, model, day):
