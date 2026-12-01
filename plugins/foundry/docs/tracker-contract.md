@@ -844,14 +844,19 @@ does not handle an owner change. A checkout with no marker is refused with the s
 restore `.foundry/tracker.json` from Git or from a rebound checkout, then run `rebind`
 again (with `--marker-only` when the registry is already rebound). On a rename the entry
 keeps its storage key (the old basename); a legacy entry of another provider on the new
-basename is refused before any write (`_require_unique_checkout_provider`). `rebind` then
+basename is refused before the registry or the marker is written
+(`_require_unique_checkout_provider`). `rebind` then
 saves the entry with its extra fields (`release_ids`, `preserve_issue_numbers`, …) under
 the new `canonical_repo` and republishes the marker with its activation unchanged, a
 migration keeping its manifest digest. As for `update`, the registry is written first and
 the marker second, two atomic replacements, not one transaction. If the marker step is
 interrupted, or for another checkout whose marker still names the old identity, run
 `rebind ... --marker-only` there: it requires the entry already rebound, makes the same
-provider read-back, and never writes the registry. Every refusal happens before any write.
+provider read-back, and never writes the registry. Every refusal up to and
+including the provider read-back happens before the registry or the marker is written; one
+raised once `_cutover_lock` is entered may leave the data directory and its lock file created.
+The marker publication (`_publish_marker`) and the final read-back
+(`repository_tracker_binding`) run after the registry write and can still fail.
 The command is the same for Claude Code and Codex.
 
 Every adapter resolves again through the strict shared checkout selection before

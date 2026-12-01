@@ -1,6 +1,7 @@
 import json
 import subprocess
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1166,7 +1167,7 @@ def test_rebind_refuses_provider_mismatch_with_steps_and_writes_nothing(
     repo, _seen = _transferred(isolated, monkeypatch, verdicts=False)
     before = registry.load()
     marker = (repo / ".foundry/tracker.json").read_text()
-    with pytest.raises(SystemExit, match="Marche à suivre.*Rien n'a été écrit"):
+    with pytest.raises(SystemExit, match="Marche à suivre.*Ni le registre ni le marqueur n'ont été écrits"):
         registry.main(["rebind", "youtrack", _OLD, _NEW])
     assert registry.load() == before
     assert (repo / ".foundry/tracker.json").read_text() == marker
@@ -1205,6 +1206,22 @@ def test_rebind_refuses_foreign_marker_or_checkout(
     with pytest.raises(ValueError, match=message):
         registry.rebind_repository_binding("youtrack", old, new, cwd=str(repo))
     assert registry.load() == before and seen == []
+
+
+@pytest.mark.parametrize("old, new, verdicts, message", [
+    ("github.com/other/app", _NEW, None, "marqueur étranger"),
+    (_OLD, _NEW, False, "ne porte pas l'identité"),
+])
+def test_rebind_refusal_leaves_registry_and_marker_byte_for_byte_unchanged(
+    isolated, monkeypatch, old, new, verdicts, message,
+):
+    repo, _seen = _transferred(isolated, monkeypatch, verdicts=verdicts)
+    registry_file = Path(registry.path())
+    marker_file = repo / ".foundry/tracker.json"
+    before = (registry_file.read_bytes(), marker_file.read_bytes())
+    with pytest.raises(ValueError, match=message):
+        registry.rebind_repository_binding("youtrack", old, new, cwd=str(repo))
+    assert (registry_file.read_bytes(), marker_file.read_bytes()) == before
 
 
 def test_rebind_refuses_ambiguous_old_entries_and_existing_new_entry(
@@ -1354,7 +1371,7 @@ def test_rebind_rename_keeps_storage_key_and_refuses_legacy_collision(
     data = registry.load()
     data["linear"] = {"renamed": {"key": "L", "id": "u"}}
     registry._save(data)
-    with pytest.raises(ValueError, match="autre fournisseur porte déjà.*Rien n.a été écrit"):
+    with pytest.raises(ValueError, match="autre fournisseur porte déjà.*Ni le registre ni le marqueur n.ont été écrits"):
         registry.rebind_repository_binding("youtrack", _OLD, new, cwd=str(repo))
     assert registry.load() == data and seen == []
     del data["linear"]
