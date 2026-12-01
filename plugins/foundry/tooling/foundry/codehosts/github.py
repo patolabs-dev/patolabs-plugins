@@ -73,7 +73,7 @@ class GitHubCodeHost(CodeHost):
                 "api", f"repos/{repo}/pulls?state=all&head={qualified}"
                        f"&per_page=100&page={page}",
                 "--jq", "[.[] | {number,html_url,head:.head.ref,base:.base.ref,"
-                        "base_sha:.base.sha,sha:.head.sha,state,merged,"
+                        "base_sha:.base.sha,sha:.head.sha,state,merged,merged_at,"
                         "merge_sha:.merge_commit_sha}]",
             )
             batch = json.loads(out or "[]")
@@ -82,7 +82,10 @@ class GitHubCodeHost(CodeHost):
                 break
         else:
             raise RuntimeError("Liste des PR candidates trop volumineuse ; refus borné.")
-        return [self._pull_request(value) for value in values]
+        # The list endpoint returns `merged` as null; only `merged_at` is set once merged.
+        return [self._pull_request(
+            dict(value, merged=value["merged"] if value.get("merged") is not None
+                 else value.get("merged_at") is not None)) for value in values]
 
     def update_pr(self, repo, number, title, body) -> PullRequest:
         self._gh(

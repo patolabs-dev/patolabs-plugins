@@ -879,7 +879,9 @@ class FoundryPrimitiveRunner:
         codehost = foundry.codehost(cwd=str(self.root))
         repo = codehost.resolve_repo(str(self.root))
         candidates = codehost.list_prs(repo, branch)
-        usable = [item for item in candidates if item.state == "open" or item.merged]
+        opened = [item for item in candidates if item.state == "open"]
+        usable = opened if len(opened) == 1 else [
+            item for item in candidates if item.state == "open" or item.merged]
         if len(usable) != 1:
             raise CampaignError("PR d'issue absente ou ambiguë")
         pr = codehost.get_pr(repo, usable[0].number)
