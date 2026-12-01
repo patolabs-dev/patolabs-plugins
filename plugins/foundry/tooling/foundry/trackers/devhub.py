@@ -40,6 +40,7 @@ from foundry.trackers.base import (
     Tracker,
     TrackerCapabilityUnavailableError,
     TrackerConflictError,
+    UnexpectedTransitionContextError,
 )
 
 
@@ -1460,17 +1461,17 @@ class DevHubTracker(Tracker):
             # PLP-332: `dropped` and `backlog` accept a bare predecessor coordinate
             # (`edit transition <ID> <state> <expected-state>`) and nothing else.
             if state not in _EXPECTED_STATE_TARGETS:
-                raise ValueError(
+                raise UnexpectedTransitionContextError(
                     f"contexte de transition inattendu pour l'état '{state}' : "
                     "cet état n'admet aucun contexte, pas même un état attendu"
                 )
             if any(getattr(context, key) for key in (*_RECEIPT_COORDINATES, "merge_sha")):
-                raise ValueError(
+                raise UnexpectedTransitionContextError(
                     f"contexte de transition inattendu pour l'état '{state}' : "
                     "un champ de preuve a été passé, seul l'état attendu est admis"
                 )
             if not context.expected_state:
-                raise ValueError(
+                raise UnexpectedTransitionContextError(
                     f"contexte de transition inattendu pour l'état '{state}' : "
                     "l'état attendu est absent"
                 )

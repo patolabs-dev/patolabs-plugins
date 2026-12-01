@@ -79,7 +79,7 @@ issue and the opaque invocation id (the invocation id itself is not emitted).
 | `ended_at` | timestamp of the host notification that a Claude call stopped (PLP-358, same section); the invocation record keeps no completion time of its own | the status is not set from a notification: the notification is absent, not mapped (`stopped`, `killed`), earlier than `at`, or the host is Codex |
 | `tokens.input`, `cached_input`, `cache_write_input`, `output` | `token_attribution.report(..., per_invocation=...)`, method `exact`, keys `BILLING_TOKEN_KEYS` of `cost_attribution.py`; a lower bound when `lower_bound_requests` is above 0 (see "Tokens that are a lower bound" below) | no log given or found (see [Finding the session logs](#finding-the-session-logs-plp-342)), or the invocation is absent from those logs, or the log was found but `cost_attribution.read_host_log` rejected it as a whole (`CostAttributionError`, counted as unreadable by `token_attribution.report`; `unavailable`, see "Tokens that are a lower bound" for what is no longer rejected since PLP-344) |
 | `tokens.reasoning_output` | none: the per-invocation attachment carries the billing keys only; it is part of `output` and never enters a total | always |
-| `amount` | see below | no tokens, no price for the requested model and none for the model the log served, or a threshold entry (`haiku-5.5`) whose per-request counts are missing |
+| `amount` | see below | no tokens, no price for the requested model and none for the model the log served, or a threshold entry (one with `context_threshold_tokens`) whose per-request counts are missing |
 
 `amount` is `{amount_micros, currency: "USD", unit: "micros", method: "estimated", completeness: "complete" or "partial",
 rate_version}`, never a billed amount and never `provider_reported`: it applies the frozen price grid
@@ -91,7 +91,7 @@ rate changes the version. The grid entries are billed as `subscription` (`billin
 API-equivalent estimate. It is `null` when the requested model has no entry for that day (observed in
 `pricing-v1.json` on 2026-10-27: the Claude entries are `haiku-4.5`, `sonnet-5`, `opus-5`, `fable-5`, `sonnet-5.5`,
 `haiku-5.5`, `opus-5.5`, `fable-5.1`; the last four are effective from 2026-10-27, so an attempt of one of them dated
-earlier, or a model outside this list, is not priced; PLP-353 added the Codex entries `gpt-6-luna`, `gpt-6.1-sol`, `gpt-6.1-terra`, effective from 2026-11-07, without a threshold, see [cost-attribution.md](cost-attribution.md)), when the entry has a context threshold (`context_threshold_tokens`) and the per-request counts of the invocation
+earlier, or a model outside this list, is not priced; the PLP-396 paragraph below gives the entries added on 2026-12-01; PLP-353 added the Codex entries `gpt-6-luna`, `gpt-6.1-sol`, `gpt-6.1-terra`, effective from 2026-11-07, without a threshold, see [cost-attribution.md](cost-attribution.md)), when the entry has a context threshold (`context_threshold_tokens`) and the per-request counts of the invocation
 are not available (a codex row without request granularity, `request_granularity` false in `cost_attribution.py`;
 `_amount` in `kpi_export.py` returns the reason `threshold_pricing_needs_per_request_tokens`), or when tokens are
 null. Of the Claude entries only `haiku-5.5` has a threshold (100000 tokens): the export prices it request by
@@ -117,6 +117,13 @@ A request above 272K input tokens to one of the three `codex` entries of PLP-353
 priced at the rates up to 272K and the amount is still marked `complete`
 (`docs/cost-attribution.md`, "Entrées Codex GPT-6 Luna, GPT-6.1 Sol et Terra de la grille"): an
 underestimate, not flagged `partial`. The behaviour is not changed here.
+
+PLP-396 added entries effective from 2027-01-01 (`gpt-6.2-sol`: from 2026-12-01), read on 2026-12-01. Those of the
+`codex` host carry `context_threshold_tokens` `272000` with `over_threshold_rates`, so the limit above does not apply
+to a request dated from 2027-01-01 (or, for `gpt-6.2-sol`, from 2026-12-01); it still applies to the PLP-353 entries
+before that date (`docs/cost-attribution.md`, "Entrées 2027 de la grille (PLP-396)"). For a `codex` row without
+per-request counts, the amount is then `null` with `threshold_pricing_needs_per_request_tokens` (`_amount` in
+`kpi_export.py`) instead of an underestimate marked `complete`.
 
 ### Tokens that are a lower bound (PLP-344)
 
