@@ -4,7 +4,7 @@
   "releases": {
     "2.12.1": {
       "date": "2026-12-01",
-      "changelog_sha256": "8219c85675b1878aaae6a408576ea020fd034f4de1385190ed26db3a84dc9130",
+      "changelog_sha256": "a496653ff67515d9124dc0d633e173b79f32af4d896b910252f041ac6254fe6d",
       "documents": {}
     },
     "2.12.0": {
