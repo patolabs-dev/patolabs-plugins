@@ -852,9 +852,11 @@ migration keeping its manifest digest. As for `update`, the registry is written 
 the marker second, two atomic replacements, not one transaction. If the marker step is
 interrupted, or for another checkout whose marker still names the old identity, run
 `rebind ... --marker-only` there: it requires the entry already rebound, makes the same
-provider read-back, and never writes the registry. Every refusal happens before the
-registry or the marker is written. A refusal raised once `_cutover_lock` is entered may leave
-the data directory and its lock file created.
+provider read-back, and never writes the registry. Every refusal up to and
+including the provider read-back happens before the registry or the marker is written; one
+raised once `_cutover_lock` is entered may leave the data directory and its lock file created.
+The marker publication (`_publish_marker`) and the final read-back
+(`repository_tracker_binding`) run after the registry write and can still fail.
 The command is the same for Claude Code and Codex.
 
 Every adapter resolves again through the strict shared checkout selection before

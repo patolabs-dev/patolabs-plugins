@@ -1442,9 +1442,11 @@ def rebind_repository_binding(
     the new identity (``verify_existing_project``) before the registry or the marker is
     written. The entry keeps every extra field and the marker keeps its activation (a
     migration keeps its manifest digest). ``marker_only`` republishes this checkout's marker from the
-    already rebound entry and never writes the registry. Every refusal precedes
-    the write of the registry or of the marker. A refusal raised once ``_cutover_lock`` is
-    entered may leave the data directory and its lock file created.
+    already rebound entry and never writes the registry. Every refusal
+    up to and including the provider read-back precedes the write of the registry or of the
+    marker; one raised once ``_cutover_lock`` is entered may leave the data directory and its
+    lock file created. The marker publication and the final read-back run after the registry
+    write and can still fail.
     """
     root = _checkout_root(cwd)
     if root is None:
