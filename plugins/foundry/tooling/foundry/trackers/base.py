@@ -81,6 +81,10 @@ class TrackerConflictError(RuntimeError):
     """A provider version/body changed before a bounded tracker mutation."""
 
 
+class UnexpectedTransitionContextError(ValueError):
+    """A transition context the target state does not admit (PLP-397)."""
+
+
 class IssueCreationValidationError(TrackerConflictError):
     """A create effect or its validation needs explicit reconciliation."""
 
