@@ -425,8 +425,8 @@ def _find_pr(codehost, repo: str, branch: str | None, pr_url: str | None):
             return None, "pr_ambiguous"
         if opened:
             return _pull_facts(opened[0]), None
-        # The list endpoint carries no ``merged`` field (only ``merged_at``): a closed PR is
-        # re-read one by one before it is classified merged or closed unmerged.
+        # A closed PR is re-read one by one (``get_pr``) before it is classified merged or
+        # closed unmerged; the list is not trusted alone for it.
         closed = [codehost.get_pr(repo, pr.number)
                   for pr in sorted(candidates, key=lambda pr: pr.number, reverse=True)]
         chosen = [pr for pr in closed if pr.merged][:1] or closed[:1]

@@ -14,6 +14,7 @@ from foundry import campaign_approval as ca
 from foundry import campaign_cadence as cc
 from foundry import campaign_effects as ce
 from foundry import review_remarks
+from foundry.campaign_coordinator import CampaignError
 from foundry.models import Link, PullRequest
 from test_campaign_cadence import FakeCodeHost, FakeTracker, check, approve
 from test_epic_preview import graph, node
@@ -949,3 +950,57 @@ def test_saved_summary_survives_a_lone_surrogate(tmp_path):
     text = json.loads('"avant \\ud800 apres"')
     saved = Path(ce._save_summary(tmp_path / "attempts.jsonl", "c" * 16, text))
     assert saved.read_bytes().decode("utf-8") == "avant ? apres"
+
+
+def _coordinates_runner(monkeypatch, prs):
+    from types import SimpleNamespace
+    from foundry import campaign_runtime as cr
+
+    class Host:
+        def resolve_repo(self, cwd=None):
+            return "o/r"
+
+        def list_prs(self, repo, head):
+            return list(prs)
+
+        def get_pr(self, repo, number):
+            return next(p for p in prs if p.number == number)
+
+    monkeypatch.setattr(cr.foundry, "codehost", lambda cwd=None: Host())
+    runner = SimpleNamespace(
+        root="/repo", worktree=lambda campaign, issue: "/wt",
+        _git=lambda *args, **kwargs: "fix/demo-7",
+    )
+    envelope = SimpleNamespace(campaign_id="c", issue_id="APP-2")
+    return lambda: cr.FoundryPrimitiveRunner._codehost_coordinates(runner, envelope)
+
+
+def _branch_pr(number, state, merged):
+    from foundry.models import PullRequest
+    return PullRequest(number=number, url=f"u/{number}", head="fix/demo-7", base="main",
+                       base_sha="c" * 40, sha="a" * 40, merged=merged, state=state)
+
+
+def test_coordinates_resume_after_merge_uses_the_merged_pr(monkeypatch):
+    coordinates = _coordinates_runner(monkeypatch, [_branch_pr(5, "closed", True)])
+    assert coordinates()[3].number == 5
+
+
+def test_coordinates_prefer_the_single_open_pr_over_a_merged_one(monkeypatch):
+    coordinates = _coordinates_runner(
+        monkeypatch, [_branch_pr(4, "closed", True), _branch_pr(5, "open", False)])
+    assert coordinates()[3].number == 5
+
+
+def test_coordinates_refuse_two_open_prs(monkeypatch):
+    coordinates = _coordinates_runner(
+        monkeypatch, [_branch_pr(4, "open", False), _branch_pr(5, "open", False)])
+    with pytest.raises(CampaignError, match="absente ou ambiguë"):
+        coordinates()
+
+
+def test_coordinates_refuse_several_merged_prs_without_open_one(monkeypatch):
+    coordinates = _coordinates_runner(
+        monkeypatch, [_branch_pr(4, "closed", True), _branch_pr(5, "closed", True)])
+    with pytest.raises(CampaignError, match="absente ou ambiguë"):
+        coordinates()

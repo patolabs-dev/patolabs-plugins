@@ -1204,6 +1204,31 @@ def test_list_prs_filters_exact_head_and_preserves_candidate_state(monkeypatch):
     assert "page=1" in calls[0][1]
 
 
+def test_list_prs_derives_merged_from_merged_at_when_merged_is_null(monkeypatch):
+    host = GitHubCodeHost()
+    base = {
+        "number": 12, "html_url": "https://github.com/acme/demo/pull/12",
+        "head": "fix/demo-7", "base": "main", "base_sha": "c" * 40,
+        "sha": "a" * 40, "state": "closed", "merged": None, "merge_sha": "b" * 40,
+    }
+    payload = [
+        dict(base, number=12, merged_at="2026-01-02T03:04:05Z"),
+        dict(base, number=13, merged_at=None),
+        dict(base, number=14, merged=False, merged_at="2026-01-02T03:04:05Z"),
+        dict(base, number=15, merged=True, merged_at=None),
+    ]
+    calls = []
+    monkeypatch.setattr(
+        host, "_gh", lambda *args, **_kwargs: calls.append(args) or json.dumps(payload)
+    )
+
+    merged = {pr.number: pr.merged for pr in host.list_prs("acme/demo", "fix/demo-7")}
+
+    # a present boolean `merged` wins; a null one falls back to `merged_at`
+    assert merged == {12: True, 13: False, 14: False, 15: True}
+    assert "merged_at" in calls[0][3]
+
+
 def test_update_pr_uses_patch_then_returns_fresh_coordinates(monkeypatch):
     host = GitHubCodeHost()
     calls = []
