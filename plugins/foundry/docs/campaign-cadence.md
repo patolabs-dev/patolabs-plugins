@@ -119,10 +119,10 @@ digest is the observed one, so a structure change is detected exactly. As the ch
 preview digest is always one of the journal's own records, `preview_digest_mismatch` is
 unreachable on this path (an Epic without a record gives `absent` first).
 
-The re-read of a closed PR is needed because the jq of `GitHubCodeHost.list_prs` selects
-`merged`; deduced, not re-verified here: the list endpoint of the code host returns
-`merged_at`, not `merged`, so the list cannot tell merged from closed unmerged
-(`test_closed_pr_from_a_list_without_merged_is_re_read`).
+A closed PR is re-read with `get_pr` before it is classified merged or closed unmerged
+(`_find_pr`, `test_closed_pr_from_a_list_without_merged_is_re_read`). `GitHubCodeHost.list_prs`
+reads a PR as merged from `merged_at` when the list endpoint returns `merged` as null
+(PLP-392), so on GitHub the re-read confirms the list rather than completing it.
 
 Cost in tracker requests: the subgraph read (`epic_subgraph.build_neutral_subgraph`, one
 `get_issue` per node plus binding validation) plus at most one `get_issue`, plus two more
