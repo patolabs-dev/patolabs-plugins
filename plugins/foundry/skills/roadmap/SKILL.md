@@ -47,6 +47,13 @@ otherwise restart retrieval from page 1 before reasoning.
 ## 4. Offer to apply
 Propose promoting the chosen slice (human-confirmed), then apply each:
 ```bash
-python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" edit transition <ID> ready backlog
+python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" edit transition <ID> ready
 ```
+This bare form (no expected state) is the one Dev Hub accepts for `ready`: its
+`set_state` admits an expected state only for `dropped` and `backlog`
+(`_EXPECTED_STATE_TARGETS`, `tooling/foundry/trackers/devhub.py`). On the other trackers,
+read in the code and not run: YouTrack refuses a transition without an expected state
+(`bounded_state_transitions`, `tooling/foundry/write.py::transition`), so append the current
+state there (`... ready backlog`); Linear and GitHub Projects refuse `ready`
+(`set_state` in `tooling/foundry/trackers/linear.py` and `ghprojects.py`).
 Never promote without confirmation.
