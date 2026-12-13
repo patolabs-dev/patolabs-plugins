@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- PLP-405: the session-start hook prints only threshold crossings and configuration problems, no `inconnu` line; `check` is invoked by name only; skill descriptions drop the Codex invocation syntax.
+- PLP-405: the session-start hook prints only threshold crossings and configuration problems, no `inconnu` line; `check` is user-invoked only; skill descriptions drop the Codex invocation syntax.
 
 ## 0.2.1 — 2026-10-18
 

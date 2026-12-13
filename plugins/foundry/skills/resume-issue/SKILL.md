@@ -133,7 +133,7 @@ idempotency key for that exact observed failure; agent doubt,
 timeouts, prose judgments, or an incomplete task do not count. A
 `human_required=true` decision halts only for the three valid human categories:
 strategy decision, product decision, or attested durable ambiguity. A
-`technical_blocked` decision follows the bounded local-diagnostic path above and never
+`technical_blocked` decision follows the bounded local-diagnostic path of `escalation.md` and never
 grants a campaign effect. Never exceed the returned parallel limit or broaden a role's
 tools/external authority when its model tier rises.
 

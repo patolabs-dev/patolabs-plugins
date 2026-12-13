@@ -12,7 +12,7 @@ to the observed human stop. Only the controlled code is stored—never include a
 prompt, environment value, provider output, or other sensitive data.
 
 ```bash
-python3 <foundry-root>/tooling/foundry_cli.py routing escalation resume <ISSUE-ID> --reason remediation_reviewed --halt-generation <HALT-GENERATION-FROM-SHOW> --remediation-credits <1..3>
+python3 "<foundry-root>/tooling/foundry_cli.py" routing escalation resume <ISSUE-ID> --reason remediation_reviewed --halt-generation <HALT-GENERATION-FROM-SHOW> --remediation-credits <1..3>
 ```
 
 The optional `--remediation-credits` is an explicit human-authorized window of 1..3
@@ -27,7 +27,7 @@ network, tracker, or merge authority.
 To cancel an active window, use only the original authorization generation from `show`:
 
 ```bash
-python3 <foundry-root>/tooling/foundry_cli.py routing escalation cancel-remediation <ISSUE-ID> --halt-generation <HALT-GENERATION-FROM-SHOW>
+python3 "<foundry-root>/tooling/foundry_cli.py" routing escalation cancel-remediation <ISSUE-ID> --halt-generation <HALT-GENERATION-FROM-SHOW>
 ```
 
 If `technical_blocked=true`, do not use `resume` or ask for a human verdict merely
@@ -36,7 +36,7 @@ campaign effects stopped, perform one bounded local diagnostic, derive its non-s
 digest, then resume only that local diagnostic turn with the exact generation:
 
 ```bash
-python3 <foundry-root>/tooling/foundry_cli.py routing escalation resume-technical <ISSUE-ID> --halt-generation <HALT-GENERATION-FROM-SHOW> --diagnostic-digest <64-HEX-DIGEST>
+python3 "<foundry-root>/tooling/foundry_cli.py" routing escalation resume-technical <ISSUE-ID> --halt-generation <HALT-GENERATION-FROM-SHOW> --diagnostic-digest <64-HEX-DIGEST>
 ```
 
 This is one recorded diagnostic for the exact stop generation, creates no provider or
@@ -91,8 +91,8 @@ only then may the human authorize one bounded retry window. For PAT-22 at genera
 with its three preserved technical-diagnostic audit records, the recovery is:
 
 ```bash
-python3 <foundry-root>/tooling/foundry_cli.py routing escalation verdict PAT-22 implementer --current-tier apex --category strategy_decision
-python3 <foundry-root>/tooling/foundry_cli.py routing escalation resume PAT-22 --reason manual_retry_approved --halt-generation 4 --remediation-credits 1
+python3 "<foundry-root>/tooling/foundry_cli.py" routing escalation verdict PAT-22 implementer --current-tier apex --category strategy_decision
+python3 "<foundry-root>/tooling/foundry_cli.py" routing escalation resume PAT-22 --reason manual_retry_approved --halt-generation 4 --remediation-credits 1
 ```
 
 This is a human strategy authorization, not a fourth technical route: it preserves the
@@ -116,7 +116,7 @@ the issue is not halted. After a human explicitly authorizes a new bounded windo
 only that exact exhausted authorization with its recorded role and original generation:
 
 ```bash
-python3 <foundry-root>/tooling/foundry_cli.py routing escalation rearm-remediation <ISSUE-ID> <RECORDED-ROLE> --reason manual_retry_approved --halt-generation <AUTHORIZATION-GENERATION-FROM-SHOW> --remediation-credits <1..3>
+python3 "<foundry-root>/tooling/foundry_cli.py" routing escalation rearm-remediation <ISSUE-ID> <RECORDED-ROLE> --reason manual_retry_approved --halt-generation <AUTHORIZATION-GENERATION-FROM-SHOW> --remediation-credits <1..3>
 ```
 
 Success is `action=remediation_rearmed`, never `resumed`. The CAS transition accepts only
@@ -133,7 +133,7 @@ independent diagnostic rather than trying ordinary `resume`. A human may grant a
 bounded window only with both CAS anchors:
 
 ```bash
-python3 <foundry-root>/tooling/foundry_cli.py routing escalation rearm-remediation <ISSUE-ID> <RECORDED-ROLE> --reason manual_retry_approved --halt-generation <EXHAUSTED-G> --current-halt-generation <DIAGNOSTIC-H> --remediation-credits <1..3>
+python3 "<foundry-root>/tooling/foundry_cli.py" routing escalation rearm-remediation <ISSUE-ID> <RECORDED-ROLE> --reason manual_retry_approved --halt-generation <EXHAUSTED-G> --current-halt-generation <DIAGNOSTIC-H> --remediation-credits <1..3>
 ```
 
 The most recent local diagnostic and its claimed route must be for `H` and the same role. A missing, stale,
