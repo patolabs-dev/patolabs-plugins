@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""SessionStart hook — inject the Foundry contract into every session of a
-REGISTERED repo, so the process is active without anyone invoking a skill.
+"""SessionStart hook — tell every session of a REGISTERED repo that Foundry
+runs it, and how to read its ADRs.
 
-This is the mechanism behind ADR-0001's "contracts declared per consumer
-project": instead of hand-editing an AGENTS.md in each repo, the plugin
-injects the contract itself. Registry read only, plus one write of the
+Part of ADR-0001's "contracts declared per consumer project": no AGENTS.md is
+edited by hand in each repo. Registry read only, plus one write of the
 interpreter record `hook-python.json` (`python_floor.record_interpreter`) — NO
 network call at session start. It exits 0 once `python_floor` is imported (a hook
 must never break a session): a `ValueError` (an invalid tracker binding or a
@@ -35,19 +34,10 @@ if _UNSUPPORTED:
     print(_UNSUPPORTED)
     raise SystemExit(0)
 
+# Facts only: the PR rule is stated where it is enforced (guard_bash.deny_reason).
 _CONTRACT = """\
 Ce repo est piloté par le plugin Foundry (projet tracker : {key}, provider : {tracker}).
-Contrat de processus — ces règles sont des invariants, pas des suggestions :
-- Toute PR s'ouvre via le skill foundry:open-pr et se merge via foundry:merge-pr
-  (Claude : /foundry:<skill> ; Codex : $foundry:<skill> ; gate CI en code).
-  `gh pr create` / `gh pr merge` et le push direct sur la branche par défaut sont
-  bloqués par hook.
-- Avant tout choix d'architecture : scanne l'index des ADR (`python3 "{cli}" query adrs`)
-  puis charge le texte de ceux qui touchent le sujet (`python3 "{cli}" query adr <ID>`) ;
-  traite les `accepted` comme acquis — on ne re-litige pas, on supersède explicitement.
-- Pour choisir le travail : foundry:next-issue. Pour démarrer : foundry:start-issue
-  (arbre propre requis). Pour reprendre un chantier : foundry:resume-issue.
-- Une idée en cours de route passe par foundry:intake, jamais directement au code."""
+ADR du projet : index `python3 "{cli}" query adrs`, texte `python3 "{cli}" query adr <ID>`."""
 
 
 def main():
