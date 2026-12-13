@@ -4697,8 +4697,7 @@ class EscalationStore:
         """Raise the implementer by one tier at launch, on the coordinator's written reason.
 
         PLP-408. At most one request per issue; counts in MAX_ESCALATIONS_PER_ISSUE. The
-        target is one tier above the effective tier (max of the given tier, the floor and
-        the role default). A refusal (second request, ceiling, apex, active remediation
+        target is one tier above the higher of the given tier and the floor. A refusal (second request, ceiling, apex, active remediation
         window) changes nothing and never halts; a halted ticket returns its terminal
         decision. The spawn then proceeds at the current tier.
         """
@@ -4715,11 +4714,9 @@ class EscalationStore:
         def mutate(state):
             role_state = self._role_state_view(state, role)
             floor = role_state["minimum_tier"]
-            # The effective launch tier: what the spawn would really use, so that a request
-            # never consumes a credit for a tier the implementer would reach anyway.
-            current = _higher(
-                _higher(current_tier, floor or current_tier), ROLE_DEFAULTS[role],
-            )
+            # One tier above the resolved launch tier and any floor, as record_explicit_request:
+            # a project may route the implementer below the Foundry default.
+            current = _higher(current_tier, floor or current_tier)
 
             def refused(why: str):
                 return self._decision(

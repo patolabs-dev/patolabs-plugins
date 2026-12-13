@@ -75,7 +75,7 @@ python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" 
 
 It is never required and is made at most once per issue, by this skill or by the other one. It
 counts in the two-escalation ceiling of the issue; a decision with `action=refused` (request
-already made, ceiling reached, or apex) changes nothing and does not stop the ticket: launch at the
+already made, ceiling reached, apex, or active remediation window) changes nothing and does not stop the ticket: launch at the
 current tier. Use the returned floor for the spawn.
 
 If implementation remains, Claude Code invokes `foundry:eiffel` exactly once with

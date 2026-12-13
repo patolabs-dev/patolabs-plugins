@@ -641,14 +641,33 @@ def test_coordinator_request_targets_one_tier_above_the_effective_tier(tmp_path)
     assert after["coordinator_request_audit"] == [] and after["halted"] is False
 
 
-def test_coordinator_request_counts_from_the_role_default_not_a_lower_given_tier(tmp_path):
+def test_coordinator_request_is_one_tier_above_a_project_override_below_the_default(tmp_path):
+    # A project may route the implementer to economy: the request raises one tier, not two.
     store = EscalationStore("owner/repo", state_dir=tmp_path)
     decision = store.record_coordinator_request(
         "PLP-408", "implementer", "economy", "cross-module change",
     )
-    assert (decision.initial_tier, decision.final_tier) == ("balanced", "frontier")
+    assert (decision.initial_tier, decision.final_tier) == ("economy", "balanced")
     (event,) = store.status("PLP-408")["coordinator_request_audit"]
-    assert (event["from_tier"], event["to_tier"]) == ("balanced", "frontier")
+    assert (event["from_tier"], event["to_tier"]) == ("economy", "balanced")
+
+
+def test_coordinator_request_is_refused_during_an_active_remediation_window(tmp_path):
+    store = EscalationStore("owner/repo", state_dir=tmp_path)
+    _human_stop(store, "PLP-408", "implementer")
+    store.resume(
+        "PLP-408", "remediation_reviewed", store.status("PLP-408")["halt_generation"], 1,
+    )
+    before = store.status("PLP-408")
+    assert before["remediation_authorization"]["state"] == "active"
+
+    decision = store.record_coordinator_request(
+        "PLP-408", "implementer", "balanced", "cross-module change",
+    )
+    assert decision.action == "refused"
+    after = store.status("PLP-408")
+    assert after["total_escalations"] == before["total_escalations"]
+    assert after["coordinator_request_audit"] == [] and after["halted"] is False
 
 
 def test_a_second_coordinator_request_is_refused_and_changes_nothing(tmp_path):

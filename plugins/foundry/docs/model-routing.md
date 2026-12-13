@@ -435,9 +435,8 @@ python3 tooling/foundry_cli.py routing escalation coordinator-request FOUNDRY-42
 The signal is `coordinator_request`, distinct from `explicit_user_request`. It is limited to
 the `implementer` role and counts in the two-escalation ceiling (`MAX_ESCALATIONS_PER_ISSUE`).
 The reason is bounded by `MAX_COORDINATOR_REASON_CHARS`. The target is one tier above the
-effective tier, the highest of `--current-tier`, the role's existing floor and the role default
-(`ROLE_DEFAULTS`, `routing.py`), so a request never lands on or below a floor and never pays for a
-tier the implementer would reach anyway. There is at most one request per issue, whichever of
+higher of `--current-tier` (the resolved launch tier, which a project may set below the Foundry
+default) and the role's existing floor, so a request never lands on or below a floor. There is at most one request per issue, whichever of
 `foundry:start-issue` or `foundry:resume-issue` makes it: a second one is refused, and a ledger
 holding more than one entry is invalid (`_normalize_coordinator_audit`). It is refused with
 `action=refused`, state unchanged and the ticket not halted, when a request was already made, when
