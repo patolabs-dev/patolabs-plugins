@@ -81,9 +81,9 @@ stays silent, although the true use may be higher (a lower bound only).
 ### Session-start alert
 
 `hooks/hooks.json` declares one `SessionStart` hook (`startup|resume`) running
-`hooks/session_start.py`. It always exits 0, prints nothing when all monitored counters
-are read and below threshold, and otherwise prints a `systemMessage` plus
-`additionalContext`. It is bounded: readers run in threads, `HOOK_DEADLINE_S` (6 s) in
+`hooks/session_start.py`. It always exits 0 and prints a `systemMessage` plus
+`additionalContext` only for a threshold crossing or a configuration problem. An `inconnu`
+line is not printed by the hook (`session_start.py` filters it); `status` and `check` report it. It is bounded: readers run in threads, `HOOK_DEADLINE_S` (6 s) in
 total, the Codex reader with `HOOK_CODEX_TIMEOUT_S` (4 s); a reader still running then is
 `inconnu`. Note that, within that bound, it starts `codex app-server` (as `status` does)
 when `codex` is monitored. The `hooks.json` timeout is 10 s. Before it exits the hook calls
@@ -96,8 +96,8 @@ Operational constraints. The hook runs at every session start (`startup|resume`)
 machine where the plugin is enabled, and injects its text as `additionalContext` into the
 model's context. When `linear` is monitored it sends one `{ viewer { id } }` request to
 Linear at each session start (`read_linear`), which consumes the monitored quota. With the
-defaults the Claude counter is `inconnu` at each start, a permanent warning, until
-`claude_stream` or `claude_statusline_json` is set or its threshold is `null`. On an
+defaults the Claude counter is `inconnu` until `claude_stream` or `claude_statusline_json`
+is set or its threshold is `null`; the hook does not print it. On an
 unexpected internal error the hook prints `gauge: inconnu (hook error)` and exits 0.
 
 Hosts. Claude Code: runs `hooks/hooks.json` of an enabled plugin (same mechanism as
