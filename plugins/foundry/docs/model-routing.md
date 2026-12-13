@@ -1595,15 +1595,15 @@ the effective target. This does not certify a custom alias's native version.
 ### Agent profiles and why each family is kept (PLP-362)
 
 `plugins/foundry/agents/` holds the four role profiles, the twelve generic profiles and the
-37 versioned profiles listed below; the host lists all of them at the start of every session.
-Counts are those of `ls plugins/foundry/agents` (4 + 12 + 37 = 53):
+40 versioned profiles listed below; the host lists all of them at the start of every session.
+Counts are those of `ls plugins/foundry/agents` (4 + 12 + 40 = 56):
 
 | Family | Files | Why it is kept | Source |
 | --- | --- | --- | --- |
 | Role profiles `eiffel`, `lupin`, `maigret`, `vauban` | 4 | The logical roles a skill invokes; the routing hook rewrites the call to a routed profile. | `agents/*.md` |
 | Generic profiles `routed-<capability>-<effort>`, capability `readonly` or `worker`, effort `low`, `medium`, `high`, `xhigh`, `max`, `none` | 12 | Launch target of a short-alias route (`haiku`, `sonnet`, `opus`, `fable`), and the template from which every versioned profile is rendered and compared. | `claude_invocation_binding()`, `claude_pin_profile_text()`, `routing_facades.py` |
 | Versioned profiles of the shipped pins | 34 | Sonnet 5.5, Opus 5.5 and Haiku 5.5 with the 5 executable efforts and 2 capabilities (30), plus the 2 Haiku 4.5 identifiers without effort and 2 capabilities (4; PAT-ADR-0016 keeps the return to Haiku 4.5). | `CLAUDE_SHIPPED_PINS`, `routing_facades.py` |
-| Rollback profiles | 3 | `routed-worker-medium-sonnet-5`, `routed-readonly-high-opus-5`, `routed-readonly-high-fable-5`: what `examples/claude-pre-promotion-rollback.json` (PAT-17) launches. | `CLAUDE_ROLLBACK_PROFILES`, `routing_facades.py` |
+| Rollback profiles | 6 | `readonly` and `worker` at `medium` for Sonnet 5 and at `high` for Opus 5 and Fable 5: what `examples/claude-pre-promotion-rollback.json` (PAT-17) launches, escalated tiers included. | `CLAUDE_ROLLBACK_PROFILES`, `routing_facades.py` |
 
 A declared pin, effort or capability outside this list (Fable 5.1, or Sonnet 5 at another
 effort) still resolves but its launch fails closed (`claude_invocation_binding()`, "profil

@@ -48,7 +48,7 @@ GENERATED = claude_pin_profile_documents(ROOT)
 
 
 def test_generated_inventory_has_exact_source_drift_check():
-    assert len(GENERATED) == 37
+    assert len(GENERATED) == 40
     pinned = {path.stem for path in (ROOT / "agents").glob("routed-*.md")
               if re.search(r"(?m)^model:", path.read_text())}
     assert pinned == set(GENERATED)
@@ -171,6 +171,19 @@ def test_a_declared_pin_without_a_shipped_profile_fails_closed(tmp_path, model, 
     route = RoutingPolicy.load(tmp_path).resolve("scout", "claude")
     with pytest.raises(RoutingConfigError, match="préchargé absent"):
         claude_invocation_binding(route, "readonly", plugin_root=ROOT)
+
+
+@pytest.mark.parametrize("role,tier", [(role, tier)
+                                       for role, default in (("scout", 0), ("implementer", 1),
+                                                             ("reviewer", 2), ("architect", 3))
+                                       for tier in ("economy", "balanced", "frontier", "apex")[default:]])
+def test_the_pat17_rollback_launches_every_role_at_every_escalated_tier(tmp_path, role, tier):
+    path = tmp_path / ".foundry/model-routing.json"
+    path.parent.mkdir()
+    shutil.copyfile(ROOT / "examples/claude-pre-promotion-rollback.json", path)
+    route = RoutingPolicy.load(tmp_path).resolve(role, "claude", minimum_tier=tier)
+    capability = "worker" if role == "implementer" else "readonly"
+    assert claude_invocation_binding(route, capability, plugin_root=ROOT)["profile"]
 
 
 def test_a_generic_template_carrying_the_field_is_an_invalid_template(tmp_path):

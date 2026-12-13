@@ -100,9 +100,11 @@ CLAUDE_CACHE_TTL_1H_MODELS = tuple(wire for canonical, wire, _ in _CLAUDE_MODEL_
 # declared pin still resolves but fails closed at launch: add it here and run
 # tooling/generate_claude_profiles.py. haiku-4.5 is the rollback PAT-ADR-0016 keeps.
 CLAUDE_SHIPPED_PINS = ("haiku-4.5-20251001", "haiku-4.5", "sonnet-5.5", "opus-5.5", "haiku-5.5")
-# The other profiles the PAT-17 rollback (examples/claude-pre-promotion-rollback.json) launches, one per role.
-CLAUDE_ROLLBACK_PROFILES = (("sonnet-5", "worker", "medium"), ("opus-5", "readonly", "high"),
-                            ("fable-5", "readonly", "high"))
+# The other profiles the PAT-17 rollback (examples/claude-pre-promotion-rollback.json) launches: each role at
+# its default tier and at every tier an escalation floor can raise it to.
+CLAUDE_ROLLBACK_PROFILES = (("sonnet-5", "readonly", "medium"), ("sonnet-5", "worker", "medium"),
+                            ("opus-5", "readonly", "high"), ("opus-5", "worker", "high"),
+                            ("fable-5", "readonly", "high"), ("fable-5", "worker", "high"))
 _CLAUDE_HOST_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)\Z")
 _CLAUDE_BINARY_VERSION = re.compile(r"(\d+\.\d+\.\d+) \(Claude Code\)\Z")
 _TRANSCRIPT_TAIL_BYTES = 1 << 20
