@@ -17,7 +17,6 @@ derive `<foundry-root>` from this skill's absolute path by removing
 `/skills/merge-pr/SKILL.md`. Never pass the placeholder literally.
 
 ### 1. Acceptance criteria
-Load the issue. On every provider, whether AC are checked or not, the mechanical merge
 Load the issue. The merge gate itself (`merge` in `<foundry-root>/tooling/foundry/issue.py`)
 requires a current AC proof for the exact diff (PLP-ADR-0064), synchronises the unchecked boxes
 where the tracker supports it, and refuses otherwise with its reason. What to know: the proof is
@@ -27,6 +26,7 @@ an explicit human decision, is `--allow-incomplete-ac --ac-override-reason=<publ
 which still needs a completed review proof. If an issue merged under override later fails with
 “done proof lacks matching acceptance”, re-run the same `issue merge` command with the same flags
 (Linear only; DevHub has no such recovery, `docs/devhub-tracker.md`).
+```bash
 python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" query issue <ISSUE-ID>
 ```
 The payload's `adrs` are only an index. Before review, load the full text of every cited
@@ -198,10 +198,10 @@ failure classification, do not fabricate a proof or mark the claim completed, an
 the human recovery protocol if work later resumes. Do not run a second reviewer workflow
 on the same diff.
 
-After a terminal `blocked` proof the same diff stays deduplicated: no new round is possible
 A terminal `blocked` proof keeps the same diff deduplicated. A new round needs a correction that
 changes the diff; a block that needs no diff change is described in `docs/review-rounds.md`
 ("A blocked diff stays deduplicated").
+
 ### 2b. After integrating the main branch into the PR (PAT-173)
 
 If the only change since a terminal `mergeable` review is an integration (merge) of the

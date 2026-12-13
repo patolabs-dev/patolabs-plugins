@@ -132,6 +132,16 @@ def test_merge_pr_normal_review_materializes_proof_before_terminal_completion():
     assert "routing complete-review" not in text
 
 
+@pytest.mark.parametrize("path", sorted(
+    os.path.relpath(os.path.join(root, name), _SKILLS_DIR)
+    for root, _, names in os.walk(_SKILLS_DIR) for name in names if name.endswith(".md")))
+def test_code_fences_of_every_skill_file_open_and_close_in_turn(path):
+    with open(os.path.join(_SKILLS_DIR, path)) as handle:
+        fences = [line.strip() for line in handle if line.lstrip().startswith("```")]
+    # an opening fence may name a language, a closing one is bare
+    assert len(fences) % 2 == 0 and all(fence == "```" for fence in fences[1::2])
+
+
 def _skill_text(name: str) -> str:
     return open(os.path.join(_SKILLS_DIR, name, "SKILL.md")).read()
 
