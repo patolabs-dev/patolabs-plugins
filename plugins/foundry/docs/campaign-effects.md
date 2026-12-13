@@ -720,7 +720,7 @@ that an earlier attempt of this journal or the project listing shows (limit in s
    distinct findings with the same text (for example `nit: typo`) are taken for one, so the
    second is neither deferred nor fixed (known limit). The comment is also skipped when a
    comment of the follow-up already contains that reference (a comment whose answer was
-   lost). The tracker may return only the most recent comments (`skills/merge-pr/SKILL.md`, "Commands to
+   lost). The tracker may return only the most recent comments (`skills/merge-pr/deferral.md`, "Commands to
    look and to read back"): a
    comment older than that window would be posted again (unknown).
 5. `update_pr_body` rewrites the description with the line `Deferred remarks: <FOLLOW-UP-ID>[,

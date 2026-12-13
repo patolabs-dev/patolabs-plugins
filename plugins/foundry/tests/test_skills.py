@@ -179,8 +179,9 @@ def test_merge_pr_applies_r9_to_every_correction_commit_including_the_coordinato
 
 
 def _merge_pr_deferral_section() -> str:
-    raw = _skill_text("merge-pr")
-    return _flat(raw[raw.index("### Grouped deferral"):raw.index("### 4. Merge")])
+    with open(os.path.join(_SKILLS_DIR, "merge-pr", "deferral.md")) as handle:
+        raw = handle.read()
+    return _flat(raw[raw.index("### Grouped deferral"):])
 
 
 def test_merge_pr_describes_the_grouped_deferral_and_its_three_exceptions():
@@ -190,8 +191,9 @@ def test_merge_pr_describes_the_grouped_deferral_and_its_three_exceptions():
     assert "missing or generic documentation status" in text
     assert "recorded as rule R9 in the Foundry monorepo" in text
     assert "cite that issue in the PR description before the merge" in text
-    # the rule is read after the review and before the merge command
+    # the skill points to the rule after the review and before the merge command
     flat_raw = _skill_text("merge-pr")
+    assert "skills/merge-pr/deferral.md" in flat_raw
     assert (flat_raw.index("### Grouped deferral") < flat_raw.index("### 4. Merge")
             < flat_raw.index("### Correction commits"))
 

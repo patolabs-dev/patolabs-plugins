@@ -493,7 +493,7 @@ deferred again (`docs/campaign-effects.md`).
 
 `remark_count` (`campaign_defer.py`) counts the remarks of one follow-up issue, for the cap and for
 `_find_follow_up`; no command reports the debt of a project, which is read in the tracker, by hand.
-List the project (`query backlog`, `skills/merge-pr/SKILL.md`, "Commands to look and to read
+List the project (`query backlog`, `skills/merge-pr/deferral.md`, "Commands to look and to read
 back"): the companion Epics are the issues titled `Nits <ORIGIN-EPIC-ID>` and exactly `Nits`
 (`COMPANION_PREFIX`, `NO_ORIGIN_COMPANION` in `campaign_defer.py`); their follow-up issues are
 their children. For each open follow-up issue count the remarks: the `- ` list items of the
@@ -528,7 +528,7 @@ settles its remark without a new defect and that nothing else changed, and retur
 verdict on all criteria for the exact diff. The proof has the same form as a full one,
 relies on the previous round for the unchanged parts, and the PR description says so. No
 mechanical check distinguishes a partial from a full review; the merge gate and the proof
-format are unchanged. The rule is in `AGENTS.md#R9` (b), `skills/merge-pr/SKILL.md` and
+format are unchanged. The rule is in `AGENTS.md#R9` (b), `skills/merge-pr/deferral.md` and
 `skills/review-pr/SKILL.md`. The partial and full review times quoted above are one
 observation each (the cost of a round that follows a validated round is measured in the
 section "Cost of a round that follows a validated round"); the effect of this extension on the
