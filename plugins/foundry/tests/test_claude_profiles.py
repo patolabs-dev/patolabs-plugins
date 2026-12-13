@@ -48,7 +48,7 @@ GENERATED = claude_pin_profile_documents(ROOT)
 
 
 def test_generated_inventory_has_exact_source_drift_check():
-    assert len(GENERATED) == 74
+    assert len(GENERATED) == 37
     pinned = {path.stem for path in (ROOT / "agents").glob("routed-*.md")
               if re.search(r"(?m)^model:", path.read_text())}
     assert pinned == set(GENERATED)
@@ -151,8 +151,8 @@ def test_a_divergent_sonnet_55_profile_is_refused_before_launch(tmp_path, mutate
         claude_invocation_binding(route, "readonly", plugin_root=tmp_path)
 
 
-@pytest.mark.parametrize("model,effort", [("opus-5.5", "high"), ("haiku-5.5", "medium"), ("sonnet-5", "low"),
-                                          ("fable-5.1", "low"), ("opus-5", "medium")])
+@pytest.mark.parametrize("model,effort", [("opus-5.5", "high"), ("haiku-5.5", "medium"), ("opus-5.5", "low"),
+                                          ("haiku-5.5", "low")])
 def test_the_field_on_any_other_pin_is_refused_before_launch(tmp_path, model, effort):
     shutil.copytree(ROOT / "agents", tmp_path / "agents")
     config(tmp_path, model, effort)
@@ -163,6 +163,14 @@ def test_the_field_on_any_other_pin_is_refused_before_launch(tmp_path, model, ef
     path.write_text(path.read_text().replace("\n---\n", "\nexperimental:\n  cacheTtl: 1h\n---\n", 1))
     with pytest.raises(RoutingConfigError, match="divergent"):
         claude_invocation_binding(route, "readonly", plugin_root=tmp_path)
+
+
+@pytest.mark.parametrize("model,effort", [("sonnet-5", "low"), ("opus-5", "medium"), ("fable-5.1", "high")])
+def test_a_declared_pin_without_a_shipped_profile_fails_closed(tmp_path, model, effort):
+    config(tmp_path, model, effort)
+    route = RoutingPolicy.load(tmp_path).resolve("scout", "claude")
+    with pytest.raises(RoutingConfigError, match="préchargé absent"):
+        claude_invocation_binding(route, "readonly", plugin_root=ROOT)
 
 
 def test_a_generic_template_carrying_the_field_is_an_invalid_template(tmp_path):

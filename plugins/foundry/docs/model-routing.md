@@ -1555,9 +1555,9 @@ keys and `reason` codes in the page) and the profile field `experimental.cacheTt
 
 Run `python3 plugins/foundry/tooling/generate_claude_profiles.py` from the repository
 root after changing a declaration/template, then review the derived diff and reload
-through the normal plugin path. The 74 versioned profiles cover both capabilities,
-all five existing executable efforts for the six non-Haiku versions and for Haiku 5.5,
-and no-effort profiles for the two explicit Haiku 4.5 IDs. This static inventory is not a native
+through the normal plugin path. The generator writes the versioned profiles of
+`CLAUDE_SHIPPED_PINS` and `CLAUDE_ROLLBACK_PROFILES` only (section "Agent profiles and why
+each family is kept"); it never deletes a file. This static inventory is not a native
 qualification matrix. There is no runtime generation, cache mutation, new router,
 role authority or provider invocation. The source drift test requires exact generated
 bytes; the launcher refuses missing/divergent preloaded profile bytes before claims.
@@ -1594,22 +1594,22 @@ the effective target. This does not certify a custom alias's native version.
 
 ### Agent profiles and why each family is kept (PLP-362)
 
-`plugins/foundry/agents/` holds 90 profiles and the host lists all of them at the start of
-every session (`session-context-load.md` measures the cost). None is removed or renamed by
-PLP-362. Counts are those of `ls plugins/foundry/agents`, and the families add up
-(4 + 12 + 74 = 90):
+`plugins/foundry/agents/` holds the four role profiles, the twelve generic profiles and the
+37 versioned profiles listed below; the host lists all of them at the start of every session.
+Counts are those of `ls plugins/foundry/agents` (4 + 12 + 37 = 53):
 
 | Family | Files | Why it is kept | Source |
 | --- | --- | --- | --- |
 | Role profiles `eiffel`, `lupin`, `maigret`, `vauban` | 4 | The logical roles a skill invokes; the routing hook rewrites the call to a routed profile. | `agents/*.md` |
-| Generic profiles `routed-<capability>-<effort>`, capability `readonly` or `worker`, effort `low`, `medium`, `high`, `xhigh`, `max`, `none` | 12 | Launch target of a short-alias route (`haiku`, `sonnet`, `opus`, `fable`), and the template from which every versioned profile is rendered and compared. | `claude_invocation_binding()` (profile `routed-<capability>-<effort or none>`) and `claude_pin_profile_text()` (reads `agents/<generic name>.md`), `routing_facades.py` |
-| Versioned profiles `routed-<capability>-<effort>-<version>` | 74 | One per declared pin, capability and effort: 7 versions (Sonnet 5, Opus 5, Fable 5, Sonnet 5.5, Opus 5.5, Fable 5.1, Haiku 5.5) with the 5 executable efforts and 2 capabilities (70), plus 2 Haiku 4.5 identifiers without effort and 2 capabilities (4). The Agent tool accepts only short aliases in `model`, so a version pin is carried by the frontmatter of a preloaded profile; an absent or divergent profile makes the launch fail closed. | `claude_pin_profile_documents()`, `claude_invocation_binding()` (`profile_frontmatter`), `routing_facades.py`; byte equality checked by `tests/test_claude_profiles.py` |
+| Generic profiles `routed-<capability>-<effort>`, capability `readonly` or `worker`, effort `low`, `medium`, `high`, `xhigh`, `max`, `none` | 12 | Launch target of a short-alias route (`haiku`, `sonnet`, `opus`, `fable`), and the template from which every versioned profile is rendered and compared. | `claude_invocation_binding()`, `claude_pin_profile_text()`, `routing_facades.py` |
+| Versioned profiles of the shipped pins | 34 | Sonnet 5.5, Opus 5.5 and Haiku 5.5 with the 5 executable efforts and 2 capabilities (30), plus the 2 Haiku 4.5 identifiers without effort and 2 capabilities (4; PAT-ADR-0016 keeps the return to Haiku 4.5). | `CLAUDE_SHIPPED_PINS`, `routing_facades.py` |
+| Rollback profiles | 3 | `routed-worker-medium-sonnet-5`, `routed-readonly-high-opus-5`, `routed-readonly-high-fable-5`: what `examples/claude-pre-promotion-rollback.json` (PAT-17) launches. | `CLAUDE_ROLLBACK_PROFILES`, `routing_facades.py` |
 
-No profile is provably unused: each versioned profile is reachable through a declaration in
-`_CLAUDE_MODEL_DECLARATION`, and removing one makes the launch of that pin fail. Whether a
-pin is ever chosen in practice by a project is unknown. Whether the host can hide a profile
-from the session's agent list without breaking its use as a launch target is unknown and not
-tried; reducing the exposed list is therefore a separate decision, not taken here.
+A declared pin, effort or capability outside this list (Fable 5.1, or Sonnet 5 at another
+effort) still resolves but its launch fails closed (`claude_invocation_binding()`, "profil
+Claude épinglé préchargé absent"). To ship it, add it to `CLAUDE_SHIPPED_PINS` or
+`CLAUDE_ROLLBACK_PROFILES`, run `tooling/generate_claude_profiles.py` and reload the plugin.
+The short aliases are not affected.
 
 ### PAT-198 native qualification of the eight PAT-17 rollback lines
 

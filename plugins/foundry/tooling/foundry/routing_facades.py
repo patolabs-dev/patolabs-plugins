@@ -96,6 +96,13 @@ _CLAUDE_CACHE_TTL_1H_BLOCK = "\nexperimental:\n  cacheTtl: 1h"
 # Full model identifiers of those pins, derived from the single declaration above and the model declaration.
 CLAUDE_CACHE_TTL_1H_MODELS = tuple(wire for canonical, wire, _ in _CLAUDE_MODEL_DECLARATION
                                    if canonical in CLAUDE_CACHE_TTL_1H_PINS)
+# Declared pins whose versioned profiles ship in agents/ (every host session lists them). Another
+# declared pin still resolves but fails closed at launch: add it here and run
+# tooling/generate_claude_profiles.py. haiku-4.5 is the rollback PAT-ADR-0016 keeps.
+CLAUDE_SHIPPED_PINS = ("haiku-4.5-20251001", "haiku-4.5", "sonnet-5.5", "opus-5.5", "haiku-5.5")
+# The other profiles the PAT-17 rollback (examples/claude-pre-promotion-rollback.json) launches, one per role.
+CLAUDE_ROLLBACK_PROFILES = (("sonnet-5", "worker", "medium"), ("opus-5", "readonly", "high"),
+                            ("fable-5", "readonly", "high"))
 _CLAUDE_HOST_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)\Z")
 _CLAUDE_BINARY_VERSION = re.compile(r"(\d+\.\d+\.\d+) \(Claude Code\)\Z")
 _TRANSCRIPT_TAIL_BYTES = 1 << 20
@@ -977,6 +984,9 @@ def claude_pin_profile_documents(plugin_root) -> dict[str, str]:
         efforts = (None,) if canonical.startswith("haiku-4.5") else tuple(sorted(CLAUDE_EXECUTABLE_EFFORTS))
         for capability in ("readonly", "worker"):
             for effort in efforts:
+                if canonical not in CLAUDE_SHIPPED_PINS and (
+                        canonical, capability, effort) not in CLAUDE_ROLLBACK_PROFILES:
+                    continue
                 name, text = claude_pin_profile_text(wire, capability, effort, plugin_root=plugin_root)
                 result[name] = text
     return result
