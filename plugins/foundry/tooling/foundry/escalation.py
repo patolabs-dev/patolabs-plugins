@@ -35,6 +35,11 @@ RISK_FLOORS = {
     "adr_reconsideration": "apex",
 }
 MAX_ESCALATIONS_PER_ISSUE = 2
+# PLP-408: bounds the written reason of a coordinator tier request.
+MAX_COORDINATOR_REASON_CHARS = 300
+_REVIEW_KINDS = ("review_blocking", "review_blocking_after_fix")
+_REVIEW_OUTCOME_VERDICTS = ("pass", "fail", "not_covered", "contradicted")
+_REVIEW_QUALITIES = ("mergeable", "blocked")
 MAX_PARALLEL_AGENTS = 4
 MAX_REMEDIATION_CREDITS = 3
 MAX_DIAGNOSTIC_ATTEMPTS = 3
@@ -98,8 +103,9 @@ _LEDGER_OPTIONAL_KEYS = {
     "failure_receipts", "campaign_review_retry_receipts", "terminal_outcome",
     "terminal_reclassification", "technical_remediation_audit",
     "legacy_blocking_proof_attestations", "credited_correction_claim_audit",
-    "technical_completion_audit",
+    "technical_completion_audit", "coordinator_request_audit",
 }
+_COORDINATOR_AUDIT_KEYS = {"at", "role", "from_tier", "to_tier", "reason"}
 _FAILURE_RECEIPT_KEYS = {"role", "kind", "current_tier", "decision"}
 # PLP-326: observed UTC time of an escalated decision; absent from older receipts.
 _FAILURE_RECEIPT_OPTIONAL_KEYS = {"decided_at"}
@@ -831,6 +837,61 @@ def _timestamp_after(*values: object) -> str:
     return current.isoformat().replace("+00:00", "Z")
 
 
+def review_verdict_is_failed_attempt(verdict: object) -> bool:
+    """Classify a reviewer JSON verdict from its structured fields only (PLP-408).
+
+    True when an outcome is ``fail`` or ``contradicted`` or ``quality`` is not
+    ``mergeable``; False when every outcome is ``pass`` or ``not_covered`` and
+    ``quality`` is ``mergeable``. Prose and confidence are never read. A malformed
+    verdict is refused (RoutingConfigError) rather than guessed: nothing is recorded.
+    """
+    outcomes = verdict.get("outcomes") if isinstance(verdict, dict) else None
+    if (not isinstance(outcomes, list) or not outcomes
+            or verdict.get("quality") not in _REVIEW_QUALITIES
+            or any(
+                not isinstance(item, dict)
+                or item.get("verdict") not in _REVIEW_OUTCOME_VERDICTS
+                for item in outcomes
+            )):
+        raise RoutingConfigError(
+            "verdict de review malformé : outcomes[].verdict et quality attendus ; refus fermé."
+        )
+    return (
+        verdict["quality"] != "mergeable"
+        or any(item["verdict"] in {"fail", "contradicted"} for item in outcomes)
+    )
+
+
+def _validate_coordinator_reason(reason: object) -> str:
+    if (not isinstance(reason, str) or not reason.strip()
+            or len(reason.strip()) > MAX_COORDINATOR_REASON_CHARS
+            or any(ord(char) < 32 or ord(char) == 127 for char in reason)):
+        raise RoutingConfigError(
+            "motif de demande coordinateur : texte non vide d'une ligne, "
+            f"{MAX_COORDINATOR_REASON_CHARS} caractères au plus."
+        )
+    return reason.strip()
+
+
+def _normalize_coordinator_audit(value: object, issue_id: str) -> list:
+    if not isinstance(value, list) or len(value) > MAX_ESCALATIONS_PER_ISSUE:
+        raise _invalid_ledger(issue_id)
+    events = []
+    for event in value:
+        if (not isinstance(event, dict) or set(event) != _COORDINATOR_AUDIT_KEYS
+                or _utc_timestamp(event["at"]) is None
+                or event["role"] != "implementer"
+                or event["from_tier"] not in LEVELS or event["to_tier"] not in LEVELS
+                or LEVELS.index(event["to_tier"]) <= LEVELS.index(event["from_tier"])):
+            raise _invalid_ledger(issue_id)
+        try:
+            _validate_coordinator_reason(event["reason"])
+        except RoutingConfigError:
+            raise _invalid_ledger(issue_id) from None
+        events.append(dict(event))
+    return events
+
+
 def _invalid_ledger(issue_id: str) -> RoutingConfigError:
     """Build the sole redacted error for an untrusted version-1 ledger."""
     return RoutingConfigError(f"état d'escalade invalide pour {issue_id}.")
@@ -1172,6 +1233,7 @@ class EscalationStore:
             "legacy_blocking_proof_attestations": [],
             "credited_correction_claim_audit": [],
             "technical_completion_audit": [],
+            "coordinator_request_audit": [],
             "failure_receipts": {},
             "campaign_review_retry_receipts": {},
         }
@@ -2456,6 +2518,9 @@ class EscalationStore:
             ),
             "failure_receipts": failure_receipts,
             "campaign_review_retry_receipts": campaign_receipts,
+            "coordinator_request_audit": _normalize_coordinator_audit(
+                raw.get("coordinator_request_audit", []), issue_id,
+            ),
         }
         if "halted_role" in raw:
             state["halted_role"] = halted_role
@@ -2984,6 +3049,9 @@ class EscalationStore:
             ],
             "technical_completion_audit": [
                 dict(event) for event in state["technical_completion_audit"]
+            ],
+            "coordinator_request_audit": [
+                dict(event) for event in state["coordinator_request_audit"]
             ],
             "max_escalations_per_issue": MAX_ESCALATIONS_PER_ISSUE,
             "max_parallel_agents": MAX_PARALLEL_AGENTS,
@@ -4218,6 +4286,26 @@ class EscalationStore:
             signal=signal, reason=reason,
         )
 
+    def _not_counted(
+        self, issue_id: str, role: str, current_tier: str, kind: str,
+    ) -> EscalationDecision:
+        """Read-only decision: a verdict that is not a failed attempt records nothing."""
+        def mutate(state):
+            role_state = self._role_state_view(state, role)
+            current = _higher(current_tier, role_state["minimum_tier"] or current_tier)
+            return self._decision(
+                state, role, role_state, action="not_counted",
+                initial_tier=current, final_tier=current, signal=kind,
+                reason=(
+                    "Verdict de review sans critère fail/contradicted et qualité mergeable : "
+                    "aucun échec enregistré, aucun crédit consommé ; il reste bloquant "
+                    "pour la fusion."
+                ),
+            ), False
+
+        _, decision = self._locked(issue_id, mutate)
+        return decision
+
     def record_failure(
         self,
         issue_id: str,
@@ -4228,10 +4316,18 @@ class EscalationStore:
         idempotency_key: str | None = None,
         authorization_aware: bool = False,
         validated_blocking_proof: Callable[[], object] | None = None,
+        review_verdict: Mapping | None = None,
     ) -> EscalationDecision:
         issue_id = _validate_issue_id(issue_id)
         role = _validate_role(role)
         current_tier = _validate_tier(current_tier)
+        if review_verdict is not None:
+            if kind not in _REVIEW_KINDS:
+                raise RoutingConfigError(
+                    "verdict de review accepté uniquement pour un échec de review."
+                )
+            if not review_verdict_is_failed_attempt(review_verdict):
+                return self._not_counted(issue_id, role, current_tier, kind)
         if kind not in FAILURE_KINDS:
             raise RoutingConfigError(
                 f"échec non déterministe '{kind}' refusé ; attendu : "
@@ -4569,6 +4665,77 @@ class EscalationStore:
                 "explicit_user_request", "L'utilisateur a demandé une escalade explicite.",
             )
             return decision, decision.action in {"escalated", "technical_blocked"}
+
+        _, decision = self._locked(issue_id, mutate)
+        return decision
+
+    def record_coordinator_request(
+        self,
+        issue_id: str,
+        role: str,
+        current_tier: str,
+        reason: str,
+    ) -> EscalationDecision:
+        """Raise the implementer by one tier at launch, on the coordinator's written reason.
+
+        PLP-408. Counts in MAX_ESCALATIONS_PER_ISSUE. A refusal (ceiling, target not
+        above an existing floor, apex, halted ticket, active remediation window)
+        changes nothing and never halts: the spawn proceeds at the current tier.
+        """
+        issue_id = _validate_issue_id(issue_id)
+        role = _validate_role(role)
+        current_tier = _validate_tier(current_tier)
+        if role != "implementer":
+            raise RoutingConfigError(
+                "demande coordinateur : réservée au rôle implementer."
+            )
+        reason = _validate_coordinator_reason(reason)
+        signal = "coordinator_request"
+
+        def mutate(state):
+            role_state = self._role_state_view(state, role)
+            floor = role_state["minimum_tier"]
+            current = _higher(current_tier, floor or current_tier)
+
+            def refused(why: str, changed: bool = False):
+                return self._decision(
+                    state, role, role_state, action="refused",
+                    initial_tier=current, final_tier=current, signal=signal,
+                    reason=f"Demande coordinateur refusée : {why} Lancement au tier {current}.",
+                ), changed
+
+            if state["halted"]:
+                terminal = self._terminal_outcome(state)
+                return self._decision(
+                    state, role, role_state, action=terminal["action"],
+                    initial_tier=current, final_tier=current, signal=signal,
+                    reason=state["halted_reason"],
+                ), False
+            if self._remediation(state)["state"] == "active":
+                return refused("fenêtre de remédiation active.")
+            index = LEVELS.index(current_tier)
+            if index == len(LEVELS) - 1:
+                return refused("aucun tier au-dessus de apex.")
+            target = LEVELS[index + 1]
+            if floor is not None and LEVELS.index(target) <= LEVELS.index(floor):
+                return refused(f"la cible {target} n'est pas au-dessus du plancher {floor}.")
+            if state["total_escalations"] >= MAX_ESCALATIONS_PER_ISSUE:
+                return refused("plafond d'escalades du ticket atteint.")
+            role_state = self._role_state(state, role)
+            role_state["minimum_tier"] = target
+            role_state["escalations"] += 1
+            role_state["failures_since_escalation"] = 0
+            state["total_escalations"] += 1
+            # Audit only: no routing or escalation decision reads this list.
+            state["coordinator_request_audit"].append({
+                "at": _now_utc(), "role": role, "from_tier": current_tier,
+                "to_tier": target, "reason": reason,
+            })
+            return self._decision(
+                state, role, role_state, action="escalated",
+                initial_tier=current_tier, final_tier=target, signal=signal,
+                reason=f"Demande du coordinateur : {reason}",
+            ), True
 
         _, decision = self._locked(issue_id, mutate)
         return decision

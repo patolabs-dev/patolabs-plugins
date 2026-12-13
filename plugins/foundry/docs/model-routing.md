@@ -355,8 +355,19 @@ under the shared Foundry data directory. It never reads agent prose or confidenc
 only failure signals are:
 
 - `test_red`: a test run concluded red;
-- `review_blocking`: a reviewer returned a blocking verdict;
-- `review_blocking_after_fix`: a correction was reviewed and blocked again.
+- `review_blocking`: a reviewer returned a blocking verdict that is a failed attempt;
+- `review_blocking_after_fix`: a correction was reviewed and blocked again, by a verdict that
+  is a failed attempt.
+
+A review verdict is a failed attempt (PLP-ADR-0068) when an outcome is `fail` or `contradicted`
+or `quality` is not `mergeable`; it is read from `outcomes[].verdict` and `quality` only
+(`review_verdict_is_failed_attempt`, `escalation.py`). A verdict whose outcomes are all `pass` or
+`not_covered` with `quality` = `mergeable` is not: pass the verdict JSON with
+`routing escalation failure ... --review-verdict-file <PATH>` and the command returns
+`action=not_counted`, records no failure, consumes no escalation or remediation credit, and
+leaves the verdict blocking for merge (merge gates and review proofs are unchanged). A malformed
+verdict file is refused (`RoutingConfigError`) and nothing is recorded. Without the option,
+every blocking verdict is recorded as before.
 
 Two ordinary deterministic failures for the same role raise its minimum tier once. The
 `review_blocking_after_fix` signal raises it immediately because the earlier blocking
@@ -367,6 +378,27 @@ a different issue starts with empty state, so no explicit destructive reset is n
 Explicit issue/ADR/user metadata may also record a deterministic trigger. Security,
 data migration, concurrency, public API, and release impose at least `frontier`; ADR
 creation or reconsideration imposes `apex`; an explicit user escalation raises one tier.
+
+### Coordinator tier request
+
+The coordinator may raise the implementer by one tier at launch, before the spawn, with a
+written reason (PLP-ADR-0068; `EscalationStore.record_coordinator_request`):
+
+```bash
+python3 tooling/foundry_cli.py routing escalation coordinator-request FOUNDRY-42 implementer \
+  --current-tier balanced --reason "<one line, at most 300 characters, no secret>"
+```
+
+The signal is `coordinator_request`, distinct from `explicit_user_request`. It is limited to
+the `implementer` role and to one tier above `--current-tier`, and counts in the two-escalation
+ceiling (`MAX_ESCALATIONS_PER_ISSUE`). The reason is bounded by `MAX_COORDINATOR_REASON_CHARS`.
+It is refused with `action=refused`, state unchanged and the ticket not halted, when the ceiling
+is reached, when the target is not above the role's existing floor, at `apex`, or during an active
+remediation window; the spawn then proceeds at the current tier. An accepted request is appended
+to `coordinator_request_audit` in the ledger (time, tiers, reason), shown by `routing escalation show`;
+no decision reads that list. No human validation is added. Because it consumes a credit before
+any failure, counts of failures and escalations recorded after PLP-ADR-0068 are not comparable
+with earlier ones.
 Signals are supplied deliberately by the workflow, never inferred silently.
 
 ```bash

@@ -285,7 +285,8 @@ and the merge output and exit code are the same either way. After a warning, cat
 python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" edit transition <ISSUE-ID> in-progress review
 ```
 Record the blocking verdict for the role that must correct it (normally implementer)
-with `routing escalation failure ... --kind review_blocking --idempotency-key <STABLE-REVIEW-EFFECT-ID>`.
+with `routing escalation failure ... --kind review_blocking --idempotency-key <STABLE-REVIEW-EFFECT-ID>`
+(with `--review-verdict-file <PATH>` as in `foundry:review-pr`: a verdict of only `pass`/`not_covered` criteria and `quality` = `mergeable` is not counted).
 Reuse the identifier only for a replay of that exact observed review. If the correction is
 reviewed and blocked again, use the deterministic
 `review_blocking_after_fix` signal with `--root <ROOT> --base <BASE-SHA>` from the
