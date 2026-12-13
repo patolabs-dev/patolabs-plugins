@@ -260,10 +260,10 @@ the tag and the host update each need the maintainer's explicit authorization, a
 are recorded on the release ticket (`skills/release/SKILL.md`, steps 6 to 9). Not
 verified: the Foundry 2.3.0 / Ship-iOS 0.3.0 pair on a host.
 
-**Release 2.13.0, minor source candidate prepared under PLP-406:** both Foundry
-manifests declare **2.13.0**. See the [release note](docs/release-2.13.0.md) and the
-[migration guide](docs/migration-2.13.0.md). 2.12.1 is published and tagged
-(`foundry-v2.12.1`). The tag `foundry-v2.13.0`, the GitHub Release, host installation and
+**Release 2.14.0, minor source candidate prepared under PLP-411:** both Foundry
+manifests declare **2.14.0**. See the [release note](docs/release-2.14.0.md) and the
+[migration guide](docs/migration-2.14.0.md). 2.13.0 is published and tagged
+(`foundry-v2.13.0`). The tag `foundry-v2.14.0`, the GitHub Release, host installation and
 listed/installed/loaded-version readbacks are not done or claimed here.
 
 ## Why
@@ -391,7 +391,7 @@ from 2.7.0 to 2.8.0 is in [`docs/migration-2.8.0.md`](docs/migration-2.8.0.md); 
 from 2.8.1 to 2.9.0 is in [`docs/migration-2.9.0.md`](docs/migration-2.9.0.md); the 2.9.1 patch has no migration guide; the upgrade
 from 2.9.1 to 2.10.0 is in [`docs/migration-2.10.0.md`](docs/migration-2.10.0.md); the upgrade
 from 2.10.0 to 2.11.0 is in [`docs/migration-2.11.0.md`](docs/migration-2.11.0.md); the 2.11.1 patch has no migration guide; the upgrade
-from 2.11.1 to 2.12.0 is in [`docs/migration-2.12.0.md`](docs/migration-2.12.0.md); the 2.12.1 patch has no migration guide; from 2.12.1 to 2.13.0 is in [`docs/migration-2.13.0.md`](docs/migration-2.13.0.md). The former
+from 2.11.1 to 2.12.0 is in [`docs/migration-2.12.0.md`](docs/migration-2.12.0.md); the 2.12.1 patch has no migration guide; from 2.12.1 to 2.13.0 is in [`docs/migration-2.13.0.md`](docs/migration-2.13.0.md); the upgrade from 2.13.0 to 2.14.0 is in [`docs/migration-2.14.0.md`](docs/migration-2.14.0.md). The former
 [`0.9.0 migration`](docs/migration-0.9.0.md),
 [`0.8.0 migration`](docs/migration-0.8.0.md) and
 [`0.7.0 migration`](docs/migration-0.7.0.md) remain historical release evidence.
@@ -931,7 +931,7 @@ Which CI jobs run on a pull request is decided by `scripts/ci_plan.py` (unit-tes
   `.codex-plugin` or `.agents/plugins` directory, at any depth (so also a fixture or a
   combination such as `.codex-plugin/marketplace.json`, matched on the safe side). It is
   derived from the release pull requests of this repository (Foundry 0.9.0, 1.0.0, 1.1.0,
-  1.1.1, 1.2.0, 1.3.0, 1.4.0, 1.5.0, 2.0.0, 2.1.0, 2.1.1, 2.2.0, 2.3.0, 2.4.0, 2.5.0, 2.6.0, 2.7.0, 2.8.0, 2.8.1, 2.9.0, 2.9.1, 2.10.0, 2.11.0, 2.11.1, 2.12.0 and 2.12.1, all published and tagged, and the prepared 2.13.0), which all changed `plugins/foundry/.claude-plugin/plugin.json`; the title or
+  1.1.1, 1.2.0, 1.3.0, 1.4.0, 1.5.0, 2.0.0, 2.1.0, 2.1.1, 2.2.0, 2.3.0, 2.4.0, 2.5.0, 2.6.0, 2.7.0, 2.8.0, 2.8.1, 2.9.0, 2.9.1, 2.10.0, 2.11.0, 2.11.1, 2.12.0, 2.12.1 and 2.13.0, all published and tagged, and the prepared 2.14.0), which all changed `plugins/foundry/.claude-plugin/plugin.json`; the title or
   the branch name is not used. The rule is deliberately broader than "version bumped": a
   manifest edit that is not a release also runs everything (safe side).
 - Freeze rule: the pull request that publishes a version must carry its entry in
