@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- PLP-405: skill descriptions drop the Codex invocation syntax.
+
 ## 0.3.1 — 2026-10-18
 
 Settles the non-blocking remarks deferred from the reviews of PAT-252, PAT-253 and PAT-260 (PAT-259). No new verb.

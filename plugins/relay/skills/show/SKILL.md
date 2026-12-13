@@ -3,7 +3,7 @@ name: show
 description: >
   Prints the last resume state written by relay:write, with the verification results
   recorded at write time. USE WHEN the user asks what the saved session state says, or
-  invokes /relay:show (Claude Code) or $relay:show (Codex).
+  invokes /relay:show.
 argument-hint: "[--json]"
 allowed-tools: Bash(python3:*)
 ---

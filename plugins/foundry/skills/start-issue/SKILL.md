@@ -3,7 +3,7 @@ name: start-issue
 description: >
   Starts an issue: sets its state to in-progress and creates the branch (feat/fix/chore
   by Type), then hands off to the inner implementation loop. USE WHEN the user invokes
-  /foundry:start-issue (Claude Code), $foundry:start-issue (Codex), "start ORFEO-42",
+  /foundry:start-issue, "start ORFEO-42",
   or "on attaque FOUNDRY-42".
 argument-hint: "<ISSUE-ID>"
 allowed-tools: Bash(python3:*), Bash(git:*)

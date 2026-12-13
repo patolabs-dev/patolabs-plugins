@@ -4,7 +4,7 @@ description: >
   Reasons about backlog HEALTH, not just missing fields: is the estimate plausible (vs
   similar closed issues), is there scope creep, are there duplicates, is an issue too big
   to split, are AC testable, is WIP stale. Proposes concrete fixes. USE WHEN the user
-  invokes /foundry:groom (Claude Code), $foundry:groom (Codex), "grooming", "nettoie
+  invokes /foundry:groom, "grooming", "nettoie
   le backlog", or "audit backlog".
 allowed-tools: Bash(python3:*)
 ---

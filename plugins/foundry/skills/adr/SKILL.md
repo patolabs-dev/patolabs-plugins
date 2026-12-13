@@ -3,8 +3,7 @@ name: adr
 description: >
   Records an Architecture Decision Record in the tracker's knowledge base (ticker derived
   from the current project), or accepts an existing one. USE WHEN a durable architectural
-  decision is made, or the user invokes /foundry:adr (Claude Code), $foundry:adr
-  (Codex), "note une ADR", or "on décide que".
+  decision is made, or the user invokes /foundry:adr, "note une ADR", or "on décide que".
 argument-hint: "<title> | accept <ADR-ID> | supersede <ADR-ID> <REPLACEMENT-ID> | link-issue <ADR-ID> <ISSUE-ID>"
 allowed-tools: Bash(python3:*)
 ---

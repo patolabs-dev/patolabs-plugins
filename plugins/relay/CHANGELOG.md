@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- PLP-405: skill descriptions drop the Codex invocation syntax.
+
 ## 0.2.1 — 2026-10-18
 
 Closes the remarks deferred from the reviews of PAT-248 and PAT-249 (PAT-257). Behaviour

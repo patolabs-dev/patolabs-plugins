@@ -5,8 +5,7 @@ description: >
   ADRs (the frame) + an epic + precise, unambiguous issues with testable acceptance
   criteria, each citing the ADRs that constrain it. Loads existing ADRs first so settled
   decisions are never reopened. USE WHEN starting a new product / feature / epic from a
-  rough idea, or when the user invokes /foundry:frame (Claude Code), $foundry:frame
-  (Codex), "cadrons ça", or "transforme en issues".
+  rough idea, or when the user invokes /foundry:frame, "cadrons ça", or "transforme en issues".
 argument-hint: "[rough idea or feature title]"
 allowed-tools: Bash(python3:*)
 ---

@@ -3,8 +3,7 @@ name: merge-pr
 description: >
   Merges a PR through the exit gates — code review, GREEN CI (enforced in code, not
   prose), human test — then squash-merges via REST, sets the issue done, and accepts the
-  ADRs it framed. USE WHEN the user invokes /foundry:merge-pr (Claude Code),
-  $foundry:merge-pr (Codex), "merge la PR", or "on merge".
+  ADRs it framed. USE WHEN the user invokes /foundry:merge-pr, "merge la PR", or "on merge".
 argument-hint: "<ISSUE-ID> <PR-NUMBER>"
 allowed-tools: Bash(python3:*), Bash(git:*), Bash(gh:*)
 ---

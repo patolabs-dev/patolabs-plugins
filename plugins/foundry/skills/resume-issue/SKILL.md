@@ -4,7 +4,7 @@ description: >
   Resumes work on an issue mid-flight without a human re-briefing: reloads the issue
   (AC state, ADR constraints, progress notes), the git state (branch, log, diff), and
   the PR if one exists, then continues from where the last session stopped. USE WHEN
-  the user invokes /foundry:resume-issue (Claude Code), $foundry:resume-issue (Codex),
+  the user invokes /foundry:resume-issue,
   "reprends FOUNDRY-42", "où on en était", or a session restarts mid-issue.
 argument-hint: "<ISSUE-ID>"
 allowed-tools: Bash(python3:*), Bash(git:*), Bash(gh:*)

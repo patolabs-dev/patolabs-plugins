@@ -3,7 +3,7 @@ name: cleanup
 description: >
   Proposes the removal of local branches whose PR is merged and of worktrees with no local
   change, then removes only what the maintainer confirms. USE WHEN the user invokes
-  /foundry:cleanup (Claude Code), $foundry:cleanup (Codex), "cleanup", "ménage des branches",
+  /foundry:cleanup, "cleanup", "ménage des branches",
   or "nettoyer les worktrees".
 allowed-tools: Bash(python3:*), Bash(git:*)
 ---

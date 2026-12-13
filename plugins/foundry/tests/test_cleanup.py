@@ -180,7 +180,7 @@ def test_cli_verb_is_registered_and_skill_is_documented():
     from foundry import query
     assert "cleanup" in query._CMDS
     text = open(os.path.join(_SKILLS_DIR, "cleanup", "SKILL.md")).read()
-    assert "/foundry:cleanup" in text and "$foundry:cleanup" in text
+    assert "/foundry:cleanup" in text
     assert "query cleanup" in text and "AGENTS.md#R6" in text
     readme = open(os.path.join(_SKILLS_DIR, "..", "README.md")).read()
     assert "`foundry:cleanup`" in readme

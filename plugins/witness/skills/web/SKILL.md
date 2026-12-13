@@ -3,7 +3,7 @@ name: web
 description: >
   Proves a local web page change: opens a localhost URL in a headless Chromium-family browser with a fresh
   temporary profile, takes a screenshot at a fixed viewport and writes a dated report. USE WHEN the user asks
-  to screenshot or prove a local web app change, or invokes /witness:web (Claude Code) or $witness:web (Codex).
+  to screenshot or prove a local web app change, or invokes /witness:web.
 argument-hint: "--project DIR --url http://localhost:PORT/PATH [--viewport 1280x800] [--label before|after]"
 allowed-tools: Bash(python3:*)
 ---

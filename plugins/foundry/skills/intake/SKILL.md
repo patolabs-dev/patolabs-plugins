@@ -4,7 +4,7 @@ description: >
   Captures an idea that surfaced mid-flight WITHOUT re-validating settled ground: brief
   brainstorm, then decide — new issue, refine an existing one, new ADR, or rejected
   because an accepted ADR already settled it (cite it). USE WHEN the user has a new idea,
-  invokes /foundry:intake (Claude Code), $foundry:intake (Codex), "j'ai une idée", "et
+  invokes /foundry:intake, "j'ai une idée", "et
   si on ajoutait", or "note ça".
 argument-hint: "[the idea]"
 allowed-tools: Bash(python3:*)
