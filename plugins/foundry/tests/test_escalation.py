@@ -5266,12 +5266,15 @@ def test_coordinator_request_is_not_applied_once_the_remediation_window_is_cance
     store.cancel_remediation("PLP-407", generation)
     before = store.status("PLP-407")
     assert before["remediation_authorization"]["state"] == "cancelled"
+    assert before["halted"] is True
 
     decision = store.record_coordinator_request(
         "PLP-407", "implementer", "balanced", "cross-module change",
     )
-    # a cancelled window always leaves the ticket halted: the terminal decision is returned
-    assert decision.action != "escalated"
+    # A cancelled window leaves the ticket halted, so the halted check answers first and the
+    # terminal decision is returned: this test does not reach the remediation-state refusal.
+    assert decision.action not in {"escalated", "refused"}
+    assert decision.final_tier == decision.initial_tier
     after = store.status("PLP-407")
     assert after == before
     assert after["coordinator_request_audit"] == []

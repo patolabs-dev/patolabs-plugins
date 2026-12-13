@@ -455,7 +455,14 @@ The signal is `coordinator_request`, distinct from `explicit_user_request`. It i
 the `implementer` role and counts in the two-escalation ceiling (`MAX_ESCALATIONS_PER_ISSUE`).
 The reason is bounded by `MAX_COORDINATOR_REASON_CHARS`. The target is one tier above the
 higher of `--current-tier` (the resolved launch tier, which a project may set below the Foundry
-default) and the role's existing floor, so a request never lands on or below a floor: the refusal "target below a floor" named by PLP-ADR-0068 cannot happen by construction (`record_coordinator_request` takes the target one tier above `_higher(current_tier, floor)`). `--current-tier` is taken as given: the command does not compare it with the tier the implementer is really launched at, because that tier depends on the user's tier request, on the models available on the host and on the ledger floor (`RoutingPolicy.resolve`, `routing.py`), none of which the command receives; a value higher than the real launch tier yields a jump of more than one tier. There is at most one request per issue, whichever of
+default) and the role's existing floor, so a request never lands on or below a floor: the refusal
+"target below a floor" named by PLP-ADR-0068 cannot happen by construction
+(`record_coordinator_request` takes the target one tier above `_higher(current_tier, floor)`).
+`--current-tier` is taken as given: the command does not compare it with the tier the implementer is
+really launched at, because that tier depends on the user's tier request, on the models available on
+the host and on the ledger floor (`RoutingPolicy.resolve`, `routing.py`), none of which the command
+receives; a value higher than the real launch tier yields a jump of more than one tier. There is at
+most one request per issue, whichever of
 `foundry:start-issue` or `foundry:resume-issue` makes it: a second one is refused, and a ledger
 holding more than one entry is invalid (`_normalize_coordinator_audit`). It is refused with
 `action=refused`, state unchanged and the ticket not halted, when a request was already made, when
