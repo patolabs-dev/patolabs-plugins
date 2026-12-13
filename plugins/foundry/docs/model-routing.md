@@ -379,26 +379,6 @@ Explicit issue/ADR/user metadata may also record a deterministic trigger. Securi
 data migration, concurrency, public API, and release impose at least `frontier`; ADR
 creation or reconsideration imposes `apex`; an explicit user escalation raises one tier.
 
-### Coordinator tier request
-
-The coordinator may raise the implementer by one tier at launch, before the spawn, with a
-written reason (PLP-ADR-0068; `EscalationStore.record_coordinator_request`):
-
-```bash
-python3 tooling/foundry_cli.py routing escalation coordinator-request FOUNDRY-42 implementer \
-  --current-tier balanced --reason "<one line, at most 300 characters, no secret>"
-```
-
-The signal is `coordinator_request`, distinct from `explicit_user_request`. It is limited to
-the `implementer` role and to one tier above `--current-tier`, and counts in the two-escalation
-ceiling (`MAX_ESCALATIONS_PER_ISSUE`). The reason is bounded by `MAX_COORDINATOR_REASON_CHARS`.
-It is refused with `action=refused`, state unchanged and the ticket not halted, when the ceiling
-is reached, when the target is not above the role's existing floor, at `apex`, or during an active
-remediation window; the spawn then proceeds at the current tier. An accepted request is appended
-to `coordinator_request_audit` in the ledger (time, tiers, reason), shown by `routing escalation show`;
-no decision reads that list. No human validation is added. Because it consumes a credit before
-any failure, counts of failures and escalations recorded after PLP-ADR-0068 are not comparable
-with earlier ones.
 Signals are supplied deliberately by the workflow, never inferred silently.
 
 ```bash
@@ -430,6 +410,27 @@ signal, its consumed credits, forfeited credits, and audits remain intact and in
 Each following `technical_blocked` generation can still open its one exact,
 contiguous `resume-technical` diagnostic; this preserves history without reviving that
 window or granting a campaign, provider, reservation, PR, CI, or merge effect.
+
+### Coordinator tier request
+
+The coordinator may raise the implementer by one tier at launch, before the spawn, with a
+written reason (PLP-ADR-0068; `EscalationStore.record_coordinator_request`):
+
+```bash
+python3 tooling/foundry_cli.py routing escalation coordinator-request FOUNDRY-42 implementer \
+  --current-tier balanced --reason "<one line, at most 300 characters, no secret>"
+```
+
+The signal is `coordinator_request`, distinct from `explicit_user_request`. It is limited to
+the `implementer` role and to one tier above `--current-tier`, and counts in the two-escalation
+ceiling (`MAX_ESCALATIONS_PER_ISSUE`). The reason is bounded by `MAX_COORDINATOR_REASON_CHARS`.
+It is refused with `action=refused`, state unchanged and the ticket not halted, when the ceiling
+is reached, when the target is not above the role's existing floor, at `apex`, or during an active
+remediation window; the spawn then proceeds at the current tier. An accepted request is appended
+to `coordinator_request_audit` in the ledger (time, tiers, reason), shown by `routing escalation show`;
+no decision reads that list. No human validation is added. Because it consumes a credit before
+any failure, counts of failures and escalations recorded after PLP-ADR-0068 are not comparable
+with earlier ones.
 
 ### PAT-22 generation-4 strategy recovery
 

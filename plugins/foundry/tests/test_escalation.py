@@ -632,6 +632,19 @@ def test_coordinator_request_below_an_existing_floor_is_refused(tmp_path):
     assert after["coordinator_request_audit"] == []
 
 
+def test_ledger_without_coordinator_request_omits_the_audit_key(tmp_path):
+    # A ledger an older Foundry must still read: the key appears only with a request.
+    store = EscalationStore("owner/repo", state_dir=tmp_path)
+    store.record_failure("PLP-408", "implementer", "test_red", "balanced")
+    (ledger,) = tmp_path.rglob("PLP-408.json")
+    assert "coordinator_request_audit" not in json.loads(ledger.read_text())
+
+    store.record_coordinator_request(
+        "PLP-408", "implementer", "balanced", "cross-module change",
+    )
+    assert len(json.loads(ledger.read_text())["coordinator_request_audit"]) == 1
+
+
 def test_coordinator_request_cli(tmp_path, capsys):
     main([
         "escalation", "coordinator-request", "PLP-408", "implementer",

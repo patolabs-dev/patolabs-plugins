@@ -892,6 +892,13 @@ def _normalize_coordinator_audit(value: object, issue_id: str) -> list:
     return events
 
 
+def _persisted_state(state: dict) -> dict:
+    """Drop the empty coordinator audit so an older Foundry still reads the ledger."""
+    if state.get("coordinator_request_audit"):
+        return state
+    return {k: v for k, v in state.items() if k != "coordinator_request_audit"}
+
+
 def _invalid_ledger(issue_id: str) -> RoutingConfigError:
     """Build the sole redacted error for an untrusted version-1 ledger."""
     return RoutingConfigError(f"état d'escalade invalide pour {issue_id}.")
@@ -1233,7 +1240,6 @@ class EscalationStore:
             "legacy_blocking_proof_attestations": [],
             "credited_correction_claim_audit": [],
             "technical_completion_audit": [],
-            "coordinator_request_audit": [],
             "failure_receipts": {},
             "campaign_review_retry_receipts": {},
         }
@@ -2952,8 +2958,8 @@ class EscalationStore:
                         )
                         handle.seek(0)
                         json.dump(
-                            state, handle, ensure_ascii=False, indent=2,
-                            sort_keys=True,
+                            _persisted_state(state), handle, ensure_ascii=False,
+                            indent=2, sort_keys=True,
                         )
                         handle.write("\n")
                         handle.truncate()
@@ -2963,7 +2969,10 @@ class EscalationStore:
                 if changed or created:
                     state = self._normalize_state(state, issue_id)
                     handle.seek(0)
-                    json.dump(state, handle, ensure_ascii=False, indent=2, sort_keys=True)
+                    json.dump(
+                        _persisted_state(state), handle, ensure_ascii=False,
+                        indent=2, sort_keys=True,
+                    )
                     handle.write("\n")
                     handle.truncate()
                     handle.flush()
