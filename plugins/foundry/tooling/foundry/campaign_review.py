@@ -401,6 +401,9 @@ def plan_review(runtime, epic: str, ticket, attempts: Path, cwd=None) -> dict:
     return {**plan, "role": "reviewer", "mode": mode}
 
 
+VERDICT_SUFFIX = ".verdict.json"  # PLP-408: outcomes and quality of a review, beside its summary
+
+
 def plan_correct(runtime, decision, epic: str, ticket, attempts: Path, tracker,
                  ceilings: tuple[int, int | None] | None = None, cwd=None) -> dict:
     """Escalation failure first (it decides whether and at which tier), then the prompt."""
@@ -452,6 +455,9 @@ def plan_correct(runtime, decision, epic: str, ticket, attempts: Path, tracker,
                 "--current-tier", base_tier, "--idempotency-key",
                 f"campaign-{epic}-{ticket.id}-{kind}-{pr.head_sha[:16]}",
                 "--root", str(worktree), "--base", pr.base_sha]
+        verdict_file = Path(report_record["summary_file"]).with_suffix(VERDICT_SUFFIX)
+        if verdict_file.is_file():  # PLP-408 / PLP-ADR-0068: a not_covered-only block is not counted
+            args += ["--review-verdict-file", str(verdict_file)]
         done = fx._run(runtime, runtime.command(*args), worktree)
         try:
             outcome = json.loads(done.stdout)
@@ -463,6 +469,9 @@ def plan_correct(runtime, decision, epic: str, ticket, attempts: Path, tracker,
             return {"suspend": ("human_required", {"action": outcome.get("action")})}
         if outcome.get("action") == "technical_blocked":
             return {"suspend": ("technical_blocked", {})}
+        if outcome.get("action") == "not_counted":
+            # PLP-408: not a failed attempt: no correction, no failure, blocked for merge
+            return {"suspend": ("review_not_counted", {})}
         if outcome.get("action") not in CONTINUE_ACTIONS:
             return {"suspend": (str(outcome.get("action"))[:64], {})}
         route, policy = _session_route(runtime, "implementer", ticket.id,
@@ -768,8 +777,10 @@ def launch_review(runtime, plan: dict, epic: str, ticket, attempt: str, attempts
     verdict["remarks"] = scrub_remarks(verdict["remarks"], hidden)
     saved = fx._save_summary(attempts, attempt, _scrub(report, hidden))
     outcomes = workdir / "outcomes.json"
-    _write_private(outcomes, json.dumps(
-        {"outcomes": verdict["outcomes"], "quality": verdict["quality"]}))
+    outcomes_text = json.dumps({"outcomes": verdict["outcomes"], "quality": verdict["quality"]})
+    _write_private(outcomes, outcomes_text)
+    # PLP-408: kept beside the summary, so that `plan_correct` can classify the blocked review
+    _write_private(Path(saved).with_suffix(VERDICT_SUFFIX), outcomes_text)
     done, err = _foundry(runtime, [
         "routing", "record-review-proof", "--root", str(root), "--base", pr.base_sha,
         "--issue", ticket.id, "--diff-hash", diff_hash, "--claim-id", claim_id,

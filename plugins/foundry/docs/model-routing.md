@@ -367,7 +367,19 @@ or `quality` is not `mergeable`; it is read from `outcomes[].verdict` and `quali
 `action=not_counted`, records no failure, consumes no escalation or remediation credit, and
 leaves the verdict blocking for merge (merge gates and review proofs are unchanged). A malformed
 verdict file is refused (`RoutingConfigError`) and nothing is recorded. Without the option,
-every blocking verdict is recorded as before.
+every blocking verdict is recorded as before. A replay of an idempotency key already recorded
+returns the earlier decision; on a halted ticket the current terminal decision is returned, not
+`not_counted`.
+
+In a campaign, the verdict is passed to the same command: `campaign_review.plan_correct` adds
+`--review-verdict-file` when the verdict kept beside the review summary (`VERDICT_SUFFIX`)
+exists, and `EscalationRetryAuthorizer` takes an optional `review_verdict` provider. On
+`not_counted` the issue is suspended with the reason `review_not_counted` (blocked for merge,
+waiting on the uncovered criteria): no correction is relaunched and no failure is recorded.
+Limit (observed in `campaign_review.parse_result`): a campaign reviewer verdict with `quality`
+`mergeable` and a criterion other than `pass` is refused as invalid output, so a campaign review
+can reach `not_counted` only if that rule is relaxed; and no `review_verdict` provider is wired in
+`campaign_runtime.py`, so the coordinator path counts every blocking review as before.
 
 Two ordinary deterministic failures for the same role raise its minimum tier once. The
 `review_blocking_after_fix` signal raises it immediately because the earlier blocking
@@ -378,7 +390,6 @@ a different issue starts with empty state, so no explicit destructive reset is n
 Explicit issue/ADR/user metadata may also record a deterministic trigger. Security,
 data migration, concurrency, public API, and release impose at least `frontier`; ADR
 creation or reconsideration imposes `apex`; an explicit user escalation raises one tier.
-
 Signals are supplied deliberately by the workflow, never inferred silently.
 
 ```bash
@@ -422,13 +433,18 @@ python3 tooling/foundry_cli.py routing escalation coordinator-request FOUNDRY-42
 ```
 
 The signal is `coordinator_request`, distinct from `explicit_user_request`. It is limited to
-the `implementer` role and to one tier above `--current-tier`, and counts in the two-escalation
-ceiling (`MAX_ESCALATIONS_PER_ISSUE`). The reason is bounded by `MAX_COORDINATOR_REASON_CHARS`.
-It is refused with `action=refused`, state unchanged and the ticket not halted, when the ceiling
-is reached, when the target is not above the role's existing floor, at `apex`, or during an active
-remediation window; the spawn then proceeds at the current tier. An accepted request is appended
-to `coordinator_request_audit` in the ledger (time, tiers, reason), shown by `routing escalation show`;
-no decision reads that list. No human validation is added. Because it consumes a credit before
+the `implementer` role and counts in the two-escalation ceiling (`MAX_ESCALATIONS_PER_ISSUE`).
+The reason is bounded by `MAX_COORDINATOR_REASON_CHARS`. The target is one tier above the
+effective tier, the highest of `--current-tier`, the role's existing floor and the role default
+(`ROLE_DEFAULTS`, `routing.py`), so a request never lands on or below a floor and never pays for a
+tier the implementer would reach anyway. There is at most one request per issue, whichever of
+`foundry:start-issue` or `foundry:resume-issue` makes it: a second one is refused, and a ledger
+holding more than one entry is invalid (`_normalize_coordinator_audit`). It is refused with
+`action=refused`, state unchanged and the ticket not halted, when a request was already made, when
+the ceiling is reached, at `apex`, or during an active remediation window; the spawn then proceeds
+at the current tier. On a halted ticket the command returns the current terminal decision. An
+accepted request is appended to `coordinator_request_audit` in the ledger (time, tiers, reason),
+shown by `routing escalation show`; no decision reads that list. No human validation is added. Because it consumes a credit before
 any failure, counts of failures and escalations recorded after PLP-ADR-0068 are not comparable
 with earlier ones.
 

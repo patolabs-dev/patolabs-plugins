@@ -1986,3 +1986,53 @@ def test_approval_identity_and_active_state_are_revalidated(tmp_path):
         "suspended", "approval_not_active",
     )
     assert executor.calls == []
+
+
+def test_not_covered_only_review_verdict_suspends_without_failure_or_relaunch(tmp_path):
+    """PLP-408 / PLP-ADR-0068: a pass/not_covered + mergeable verdict is not a failed attempt."""
+    from foundry.escalation import EscalationStore
+
+    spec = campaign(
+        campaign_id="campaign-not-counted", waves=(("APP-2",),),
+        dependencies=(), max_concurrency=1, minimum_tier="apex",
+    )
+    escalation = EscalationStore("campaign-test", state_dir=tmp_path / "routing")
+    verdict = {
+        "outcomes": [
+            {"id": "ac-1", "digest": "0" * 64, "verdict": "pass"},
+            {"id": "ac-2", "digest": "0" * 64, "verdict": "not_covered"},
+        ],
+        "quality": "mergeable",
+    }
+
+    class NotCountedPipeline(FakePipeline):
+        def __init__(self, campaign_spec):
+            super().__init__(campaign_spec)
+            self.authorizer = EscalationRetryAuthorizer(
+                escalation, review_verdict=lambda _envelope: verdict,
+            )
+
+        def authorize_retry(self, envelope, signal, current_tier):
+            self.calls.append((envelope.issue_id, envelope.attempt, f"retry:{signal}"))
+            return self.authorizer.authorize(envelope, signal, current_tier)
+
+    pipeline = NotCountedPipeline(spec)
+    pipeline.results[("APP-2", 1, "review")] = "blocked"
+    pipeline.observation_changes = {
+        index: {"minimum_tier": "apex"} for index in range(1, 100)
+    }
+    engine, store, _pipeline, executor = coordinator(
+        tmp_path / "campaign", spec, pipeline=pipeline,
+    )
+
+    outcome = engine.run(spec)
+
+    assert (outcome.state, outcome.reason) == ("suspended", "review_not_counted")
+    status = escalation.status("APP-2")
+    assert status["total_escalations"] == 0
+    assert status["roles"].get("implementer", {}).get("deterministic_failures", 0) == 0
+    assert executor.calls == [("APP-2", 1)]  # no correction relaunched
+    with sqlite3.connect(store.path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*), SUM(allowed) FROM campaign_retry_decisions"
+        ).fetchone() == (1, 0)

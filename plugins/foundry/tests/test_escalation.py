@@ -616,20 +616,118 @@ def test_coordinator_request_at_ceiling_is_refused_without_halting(tmp_path):
     assert status["coordinator_request_audit"] == []
 
 
-def test_coordinator_request_below_an_existing_floor_is_refused(tmp_path):
+def test_coordinator_request_targets_one_tier_above_the_effective_tier(tmp_path):
+    # An existing floor is never undercut: the target is one tier above max(given, floor).
     store = EscalationStore("owner/repo", state_dir=tmp_path)
     store.record_risk("PLP-408", "implementer", "security", "balanced")
-    before = store.status("PLP-408")
-
     decision = store.record_coordinator_request(
         "PLP-408", "implementer", "balanced", "cross-module change",
     )
-    assert decision.action == "refused"
-    assert decision.final_tier == "frontier"
-    after = store.status("PLP-408")
+    assert decision.action == "escalated"
+    assert (decision.initial_tier, decision.final_tier) == ("frontier", "apex")
+    assert store.active_floor("PLP-408", "implementer") == "apex"
+
+    # At apex (the floor here) there is nothing above: refused, state unchanged.
+    refused_store = EscalationStore("owner/repo", state_dir=tmp_path / "other")
+    refused_store.record_risk("PLP-409", "implementer", "adr_creation", "balanced")
+    before = refused_store.status("PLP-409")
+    refused = refused_store.record_coordinator_request(
+        "PLP-409", "implementer", "balanced", "cross-module change",
+    )
+    assert refused.action == "refused" and refused.final_tier == "apex"
+    after = refused_store.status("PLP-409")
     assert after["total_escalations"] == before["total_escalations"]
     assert after["roles"] == before["roles"]
-    assert after["coordinator_request_audit"] == []
+    assert after["coordinator_request_audit"] == [] and after["halted"] is False
+
+
+def test_coordinator_request_counts_from_the_role_default_not_a_lower_given_tier(tmp_path):
+    store = EscalationStore("owner/repo", state_dir=tmp_path)
+    decision = store.record_coordinator_request(
+        "PLP-408", "implementer", "economy", "cross-module change",
+    )
+    assert (decision.initial_tier, decision.final_tier) == ("balanced", "frontier")
+    (event,) = store.status("PLP-408")["coordinator_request_audit"]
+    assert (event["from_tier"], event["to_tier"]) == ("balanced", "frontier")
+
+
+def test_a_second_coordinator_request_is_refused_and_changes_nothing(tmp_path):
+    store = EscalationStore("owner/repo", state_dir=tmp_path)
+    first = store.record_coordinator_request(
+        "PLP-408", "implementer", "balanced", "cross-module change",
+    )
+    assert first.action == "escalated"
+    before = store.status("PLP-408")
+
+    for tier in ("balanced", "frontier"):  # also a replay of the first one
+        second = store.record_coordinator_request(
+            "PLP-408", "implementer", tier, "again",
+        )
+        assert second.action == "refused"
+        assert second.final_tier == second.initial_tier == "frontier"
+    after = store.status("PLP-408")
+    assert after == before
+    assert after["halted"] is False and len(after["coordinator_request_audit"]) == 1
+
+
+def test_ledger_with_two_coordinator_requests_is_invalid(tmp_path):
+    store = EscalationStore("owner/repo", state_dir=tmp_path)
+    store.record_coordinator_request(
+        "PLP-408", "implementer", "balanced", "cross-module change",
+    )
+    (ledger,) = tmp_path.rglob("PLP-408.json")
+    raw = json.loads(ledger.read_text())
+    raw["coordinator_request_audit"].append(dict(raw["coordinator_request_audit"][0]))
+    ledger.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(RoutingConfigError, match="état d'escalade invalide"):
+        EscalationStore("owner/repo", state_dir=tmp_path).status("PLP-408")
+
+
+def _halted_store(tmp_path):
+    store = EscalationStore("owner/repo", state_dir=tmp_path)
+    for tier in ("economy", "balanced", "frontier", "apex"):
+        for _ in range(2):
+            decision = store.record_failure("PLP-408", "implementer", "test_red", tier)
+            if store.status("PLP-408")["halted"]:
+                return store, decision
+    raise AssertionError("ticket not halted")
+
+
+def test_not_counted_verdict_on_a_halted_ticket_returns_the_terminal_decision(tmp_path):
+    store, _ = _halted_store(tmp_path)
+    before = store.status("PLP-408")
+    expected = store.record_failure("PLP-408", "implementer", "test_red", "apex")
+    decision = store.record_failure(
+        "PLP-408", "implementer", "review_blocking", "apex",
+        review_verdict=_verdict(["pass", "not_covered"]),
+    )
+    assert decision.action != "not_counted"
+    assert decision.action == expected.action
+    assert decision.human_required == expected.human_required
+    assert store.status("PLP-408") == before
+
+
+def test_coordinator_request_on_a_halted_ticket_returns_the_terminal_decision(tmp_path):
+    store, _ = _halted_store(tmp_path)
+    decision = store.record_coordinator_request(
+        "PLP-408", "implementer", "balanced", "cross-module change",
+    )
+    assert decision.action not in {"escalated", "refused"}
+
+
+def test_not_counted_does_not_mask_the_replay_of_a_recorded_key(tmp_path):
+    store = EscalationStore("owner/repo", state_dir=tmp_path)
+    first = store.record_failure(
+        "PLP-408", "implementer", "review_blocking", "balanced",
+        idempotency_key="plp-408-replay",
+    )
+    assert first.action == "failure_recorded"
+    replay = store.record_failure(
+        "PLP-408", "implementer", "review_blocking", "balanced",
+        idempotency_key="plp-408-replay",
+        review_verdict=_verdict(["pass", "not_covered"]),
+    )
+    assert replay == first
 
 
 def test_ledger_without_coordinator_request_omits_the_audit_key(tmp_path):

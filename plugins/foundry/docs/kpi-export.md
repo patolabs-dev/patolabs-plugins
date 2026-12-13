@@ -368,6 +368,9 @@ lock and not modified, through the module's own validation (`_normalize_state`).
 exported are `test_red`, `review_blocking`, `review_blocking_after_fix` (`FAILURE_KINDS`). `attempt_id` = `es-` + 32
 hex of sha256 of issue, role and rank. No free-text reason.
 
+The coordinator tier request (signal `coordinator_request`, PLP-ADR-0068) is not exported: `ESCALATION_SIGNALS` in
+`kpi_export.py` lists only the three `FAILURE_KINDS`, and the request writes `coordinator_request_audit`, not a failure receipt.
+
 Limits: a receipt exists only for a failure recorded with an idempotency key, and an escalation by risk floor
 (`RISK_FLOORS`) or explicit request leaves no per-event receipt (observed: ledgers with `total_escalations` above zero
 and no receipt), so those are not exported. A failure receipt of an `escalated` decision written since PLP-326 carries

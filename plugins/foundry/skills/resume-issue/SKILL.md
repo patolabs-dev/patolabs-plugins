@@ -73,9 +73,10 @@ by one tier, never more, with a written one-line reason and no secret:
 python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" routing escalation coordinator-request <ISSUE-ID> implementer --current-tier <SELECTED-TIER> --reason "<WRITTEN-REASON>"
 ```
 
-It is never required. It counts in the two-escalation ceiling of the issue; a decision with
-`action=refused` (ceiling reached, or the target not above an existing floor) changes nothing and
-does not stop the ticket: launch at the current tier. Use the returned floor for the spawn.
+It is never required and is made at most once per issue, by this skill or by the other one. It
+counts in the two-escalation ceiling of the issue; a decision with `action=refused` (request
+already made, ceiling reached, or apex) changes nothing and does not stop the ticket: launch at the
+current tier. Use the returned floor for the spawn.
 
 If implementation remains, Claude Code invokes `foundry:eiffel` exactly once with
 a bounded packet containing the literal `Goal:`, `Inputs:`, `Constraints:`, and
