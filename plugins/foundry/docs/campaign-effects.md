@@ -806,9 +806,10 @@ returns `suspend` `corrections_exhausted` (also for remarks to fix: they are nev
 `decide` stays pure: the counts are facts of the observation (`TicketFacts`). These two are not the
 only suspensions: the others are `human_required`, `technical_blocked` and any other `action`
 outside `CONTINUE_ACTIONS` (correction effect), `description_correction_not_settled`,
-`description_worktree_head_moved`, `review_not_counted` (PLP-408: the escalation returned `not_counted`; the issue is blocked for
-merge and no correction is relaunched; not reachable by a campaign review today and without a
-resume path, see `model-routing.md`, "Deterministic issue escalation"), `attempt_already_made` (`claim`, and `plan_correct` through
+`description_worktree_head_moved`, `review_not_counted` (PLP-408: the escalation returned
+`not_counted`; the issue is blocked for merge and no correction is relaunched; not reachable by
+a campaign review today and without a resume path, see `model-routing.md`, "Deterministic
+issue escalation"), `attempt_already_made` (`claim`, and `plan_correct` through
 `refusal`), `attempts_journal_invalid`, `ci_failing_not_executed`, `worktree_branch_mismatch`, and
 those of `campaign_cadence.decide` (`deferral_retries_exhausted`, `node_unreadable`,
 `structure_changed`, `dependency_state_behind`, `several_in_progress`, `merged_pr_state_behind`,

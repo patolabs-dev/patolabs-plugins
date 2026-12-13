@@ -1189,7 +1189,7 @@ def test_write_private_survives_a_lone_surrogate(tmp_path):
 
 
 def test_a_not_counted_escalation_action_suspends_the_issue_instead_of_correcting(env):
-    """PLP-408: the verdict file is passed to the escalation; the action `not_counted` is a suspension.
+    """PLP-408: the verdict file reaches the escalation; `not_counted` is a suspension.
 
     The verdict is a real blocked one (`quality` `blocked`, a `fail`): `parse_result` refuses a
     `mergeable` verdict with a criterion other than `pass`, so no campaign review can produce a

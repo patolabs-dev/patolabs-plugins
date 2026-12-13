@@ -4699,7 +4699,7 @@ class EscalationStore:
         PLP-408. At most one request per issue; counts in MAX_ESCALATIONS_PER_ISSUE. The
         target is one tier above the higher of the given tier and the floor. A refusal (second
         request, ceiling, apex, any remediation state other than none: active, exhausted,
-        cancelled, invalidated or invalid) changes nothing and never halts; a halted ticket
+        cancelled or invalidated) changes nothing and never halts; a halted ticket
         returns its terminal decision. The spawn then proceeds at the current tier.
         """
         issue_id = _validate_issue_id(issue_id)
