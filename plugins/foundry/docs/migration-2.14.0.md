@@ -10,7 +10,8 @@ established by this preparation.
 Preserve `~/.config/foundry` (or the explicit `FOUNDRY_DATA` directory), including ledgers,
 receipts and review history; the existing [data and rollback
 rules](migration-1.0.0.md#overrides-and-rollback-scope) remain the reference. PLP-408 adds one
-CLI verb, `routing escalation coordinator-request`, and no configuration key.
+CLI verb (`routing escalation coordinator-request`), one option
+(`routing escalation failure --review-verdict-file`) and no configuration key.
 
 ## What changes for a user
 
