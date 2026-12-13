@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 2.13.0 — 2026-12-13
+
+Minor release. Behaviour changes (PLP-405): a declared Claude pin with no shipped profile now fails closed at launch, four skills are user-invoked only, the session-start message no longer states the process contract, and part of `merge-pr` and `resume-issue` moved to files read on demand.
+
+- PLP-405: lighter permanent context and skills. `agents/` ships only the profiles of `CLAUDE_SHIPPED_PINS` (Haiku 4.5, Sonnet 5.5, Opus 5.5, Haiku 5.5), the `CLAUDE_ROLLBACK_PROFILES` and the generic ones: another declared pin, for example `fable-5.1`, now fails closed at launch (add it to `routing_facades.py` and run `tooling/generate_claude_profiles.py`). Skill descriptions drop the Codex invocation syntax; `blockers`, `local-scout`, `configure` and `new-project` are user-invoked only (`disable-model-invocation`). The session-start message names the project, the tracker and the ADR commands. `merge-pr` moves the grouped deferral to `deferral.md` and `resume-issue` moves the stop recovery to `escalation.md`; prose that repeats a coded check is condensed.
+
 ## 2.12.1 — 2026-12-01
 
 Patch release with no new CLI verb, skill or configuration key and no routing change. Behaviour changes: `list_prs` reads `merged` from `merged_at` when the list endpoint returns `merged` as null, so `query cleanup` proposes merged branches, and `_codehost_coordinates` (`campaign_runtime.py`) prefers the single open PR over a merged one (PLP-392); on Dev Hub, `edit transition` to a state other than `review` or `done` prints a one-line refusal and exits non-zero, without a traceback, when that state does not admit the transition context, and the `roadmap` skill uses the bare `ready` form, the one Dev Hub accepts (PLP-397); `pricing-v1.json` gains entries from 2027-01-01 to 2027-06-30 and a first `gpt-6.2-sol` entry from 2026-12-01, and the new Codex entries carry the over-272K tier, so in `routing kpi-export` a Codex row priced from them without per-request counts gets a `null` amount with `threshold_pricing_needs_per_request_tokens` (PLP-396, `docs/kpi-export.md`); four refusal messages of `registry rebind` name the registry and the marker (PLP-391). PLP-394 adds a qualification contract and result only: the three `gpt-6.2-sol` trials were refused before any model answer, and nothing is established about that model.
