@@ -4,7 +4,7 @@ Proves a change of an iOS app in the simulator, or of a local web page in a head
 and Codex. iOS uses `xcodebuild`, `xcrun simctl` and `xcrun xcresulttool`; web uses a Chromium-family
 browser command line; both platforms also run read-only `git` (`rev-parse`, `status`; `checkout.py`). No tool
 specific to an agent host is used on either platform: in particular no agent-host browser tool. Stdlib-only
-Python. Version 0.2.1 (PAT-254, PAT-255, PAT-262, decision of PAT-182).
+Python. Version 0.2.2 (PLP-405, PAT-254, PAT-255, PAT-262, decision of PAT-182).
 
 ```
 python3 plugins/witness/tooling/witness_cli.py prove --project P --scheme S --simulator NAME [--runtime R] [--label L] [--out DIR] [--skip-tests] [--test-plan NAME] [--only-testing T]... [--reset | --state-description TEXT] [--navigation FILE.json]
