@@ -174,7 +174,8 @@ anonymised recorded shapes (placeholders for account, login, token, repository).
   `reason`, `entries` (`Reading.as_dict` in `tooling/gauge/readers.py`). A quantity that
   could not be read is `null` in an entry, never `0`; for GitHub Actions a month field
   with no numeric value in the response is `null`. Entry keys per counter are those
-  built in `readers.py`; they are not a frozen schema (version 0.2.1). Since 0.2.1 GitHub gross and net amounts
+  built in `readers.py`; they are not a frozen schema (stated at 0.2.1; 0.3.0 changed
+  only the `GAUGE_VERSION` constant of `readers.py`, not the keys). Since 0.2.1 GitHub gross and net amounts
   cover the `Minutes` items only, and a present but unreadable Codex window is an entry with
   `used_percent` null.
 - Foundry docs: `plugins/foundry/README.md` (CI jobs list) updated for the fifth job

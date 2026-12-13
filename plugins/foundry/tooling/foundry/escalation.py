@@ -4697,9 +4697,10 @@ class EscalationStore:
         """Raise the implementer by one tier at launch, on the coordinator's written reason.
 
         PLP-408. At most one request per issue; counts in MAX_ESCALATIONS_PER_ISSUE. The
-        target is one tier above the higher of the given tier and the floor. A refusal (second request, ceiling, apex, active remediation
-        window) changes nothing and never halts; a halted ticket returns its terminal
-        decision. The spawn then proceeds at the current tier.
+        target is one tier above the higher of the given tier and the floor. A refusal (second
+        request, ceiling, apex, any remediation state other than none: active, exhausted,
+        cancelled, invalidated or invalid) changes nothing and never halts; a halted ticket
+        returns its terminal decision. The spawn then proceeds at the current tier.
         """
         issue_id = _validate_issue_id(issue_id)
         role = _validate_role(role)
@@ -4729,8 +4730,9 @@ class EscalationStore:
                 return self._halted_decision(state, role, role_state, current, signal), False
             if state["coordinator_request_audit"]:
                 return refused("une demande a déjà été faite pour ce ticket.")
-            if self._remediation(state)["state"] == "active":
-                return refused("fenêtre de remédiation active.")
+            remediation_state = self._remediation(state)["state"]
+            if remediation_state != "none":
+                return refused(f"fenêtre de remédiation non vide (état {remediation_state}).")
             index = LEVELS.index(current)
             if index == len(LEVELS) - 1:
                 return refused("aucun tier au-dessus de apex.")

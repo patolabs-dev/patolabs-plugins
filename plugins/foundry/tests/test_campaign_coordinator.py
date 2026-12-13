@@ -2036,3 +2036,25 @@ def test_not_covered_only_review_verdict_suspends_without_failure_or_relaunch(tm
         assert connection.execute(
             "SELECT COUNT(*), SUM(allowed) FROM campaign_retry_decisions"
         ).fetchone() == (1, 0)
+
+
+def test_a_malformed_review_verdict_is_a_campaign_error_and_records_nothing(tmp_path):
+    from foundry.campaign_coordinator import EffectEnvelope
+    from foundry.escalation import EscalationStore
+
+    spec = campaign(waves=(("APP-2",),), dependencies=(), max_concurrency=1)
+    effect_id, work_id = CampaignCoordinator._identity(spec, "APP-2", 1, "review")
+    envelope = EffectEnvelope(
+        spec.campaign_id, spec.command_id, spec.project, spec.epic_id, "APP-2", 1,
+        "review", effect_id, work_id, "lease-1", 20_000,
+        spec.binding_digest, spec.snapshot_digest, spec.policy_digest, "balanced", 80,
+    )
+    escalation = EscalationStore("campaign-test", state_dir=tmp_path / "routing")
+    authorizer = EscalationRetryAuthorizer(
+        escalation, review_verdict=lambda _envelope: {"quality": "mergeable"},
+    )
+
+    with pytest.raises(CampaignError, match="verdict de review malformé"):
+        authorizer.authorize(envelope, "review_blocking", "balanced")
+
+    assert escalation.status("APP-2")["total_escalations"] == 0
