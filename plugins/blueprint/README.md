@@ -7,7 +7,7 @@ inventory with REA evidence, groups it into candidate screens and features, deco
 points of one group, runs one Ghidra analysis reused by every decompilation, measures coverage and extracts
 constants, the persistent data model, bundle resources and screens (PAT-260), and turns a
 product-language specification into Foundry payloads.
-Stdlib-only Python. Version 0.3.1 (PAT-252, PAT-253, PAT-260, PAT-259, decisions of PAT-181).
+Stdlib-only Python. Version 0.3.2 (PLP-405, PAT-252, PAT-253, PAT-260, PAT-259, decisions of PAT-181).
 
 ```
 python3 plugins/blueprint/tooling/blueprint_cli.py setup [--plan|--yes]

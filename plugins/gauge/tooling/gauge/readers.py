@@ -30,7 +30,7 @@ CODEX_TIMEOUT_S = 15.0
 SUBPROCESS_TIMEOUT_S = 30.0
 PROBE_TIMEOUT_S = 180.0
 PROBE_PROMPT = "Reply with the single word: ok"
-GAUGE_VERSION = "0.2.1"  # must equal both manifests: tests/test_gauge.py::VersionTest
+GAUGE_VERSION = "0.3.0"  # must equal both manifests: tests/test_gauge.py::VersionTest
 
 
 @dataclass

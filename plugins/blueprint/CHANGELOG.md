@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.2 — 2026-12-13
+
 - PLP-405: skill descriptions drop the Codex invocation syntax.
 
 ## 0.3.1 — 2026-10-18
