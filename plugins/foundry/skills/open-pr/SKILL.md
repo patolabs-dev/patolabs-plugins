@@ -3,7 +3,7 @@ name: open-pr
 description: >
   Opens the PR for the current branch via REST (never gh pr create), sets the tracker
   state to review, and records the PR link on the issue. USE WHEN the user invokes
-  /foundry:open-pr (Claude Code), $foundry:open-pr (Codex), "ouvre la PR", "PR ready",
+  /foundry:open-pr, "ouvre la PR", "PR ready",
   after implementation is green.
 argument-hint: "[ISSUE-ID] [base-branch]"
 allowed-tools: Bash(python3:*), Bash(git:*), Bash(gh:*)

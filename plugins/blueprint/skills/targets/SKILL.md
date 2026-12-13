@@ -2,8 +2,7 @@
 name: targets
 description: >
   Lists or extends the registry of targets the maintainer authorised for analysis.
-  USE WHEN the user asks which targets are authorised, or invokes /blueprint:targets (Claude Code)
-  or $blueprint:targets (Codex).
+  USE WHEN the user asks which targets are authorised, or invokes /blueprint:targets.
 argument-hint: "list | add <target> --reason TEXT"
 allowed-tools: Bash(python3:*)
 ---

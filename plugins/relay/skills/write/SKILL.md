@@ -4,8 +4,7 @@ description: >
   Writes the verified, secret-free resume state of the current session (summary,
   decisions, blockers, pitfalls, file pointers, next step) to a local owner-only file
   outside git tracking. USE WHEN the user asks to save, hand over or prepare the resume
-  state of a session, ends a session, or invokes /relay:write (Claude Code) or
-  $relay:write (Codex).
+  state of a session, ends a session, or invokes /relay:write.
 argument-hint: "[draft JSON path]"
 allowed-tools: Bash(python3:*)
 ---

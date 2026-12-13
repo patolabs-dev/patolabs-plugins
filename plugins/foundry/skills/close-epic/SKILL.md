@@ -3,7 +3,7 @@ name: close-epic
 description: >
   Closes a non-code Epic without a PR only through a qualified audited tracker capability that
   verifies its own AC and the exact terminal child graph. USE WHEN the user invokes
-  /foundry:close-epic (Claude Code), $foundry:close-epic (Codex), or asks to close a
+  /foundry:close-epic, or asks to close a
   completed non-code Epic.
 argument-hint: "<EPIC-ID>"
 allowed-tools: Bash(python3:*)

@@ -6,6 +6,7 @@ description: >
   keychain, and verifies the resolved configuration. USE WHEN installing Foundry,
   migrating hosts, rotating credentials, or when configuration is missing.
 allowed-tools: Bash(python3:*)
+disable-model-invocation: true
 ---
 
 # configure — one setup for Claude Code and Codex

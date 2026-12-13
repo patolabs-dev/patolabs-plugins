@@ -5,6 +5,7 @@ description: >
   Disabled by default and never a routing role, gate, or autonomous fallback. USE WHEN
   the user explicitly asks to run the configured local preprocessor.
 allowed-tools: Bash(python3:*)
+disable-model-invocation: true
 ---
 
 # local-scout — untrusted diff and code preprocessing only

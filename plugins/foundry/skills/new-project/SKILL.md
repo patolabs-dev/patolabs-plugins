@@ -3,10 +3,10 @@ name: new-project
 description: >
   Starts a fresh repository under Foundry: preflight of the provider and key, explicit
   confirmation, `setup_project`, the marker committed on a branch with a PR, then `doctor`.
-  USE WHEN the user invokes /foundry:new-project (Claude Code), $foundry:new-project
-  (Codex), "new project", "nouveau projet", or "démarrer un dépôt sous Foundry".
+  USE WHEN the user invokes /foundry:new-project, "new project", "nouveau projet", or "démarrer un dépôt sous Foundry".
 argument-hint: "<Name> <KEY> [--tracker <name>]"
 allowed-tools: Bash(python3:*), Bash(git:*)
+disable-model-invocation: true
 ---
 
 # new-project

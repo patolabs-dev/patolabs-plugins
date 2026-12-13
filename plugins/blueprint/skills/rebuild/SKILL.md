@@ -4,7 +4,7 @@ description: >
   Runs one Ghidra analysis of an authorised target, links screens to Witness captures, and builds the
   rebuild-grade analysis (measured coverage, constants, persistent data model, resources, screens), then helps write
   the format 2 spec. USE WHEN the user asks for a spec detailed enough to rebuild an app, a coverage report, constants,
-  a data model or a resource inventory, or invokes /blueprint:rebuild (Claude Code) or $blueprint:rebuild (Codex).
+  a data model or a resource inventory, or invokes /blueprint:rebuild.
 argument-hint: "<target> --inventory FILE"
 allowed-tools: Bash(python3:*)
 ---

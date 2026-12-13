@@ -4,8 +4,7 @@ description: >
   Recommends the single most valuable issue to start next by REASONING over the backlog
   graph (dependencies, what's half-done, what unblocks the most, milestone focus, AC
   state) — not by a rigid priority sort. The deterministic priority rank is one signal it
-  can override with a stated reason. USE WHEN the user invokes /foundry:next-issue
-  (Claude Code), $foundry:next-issue (Codex), "quoi faire maintenant", "next", or asks
+  can override with a stated reason. USE WHEN the user invokes /foundry:next-issue, "quoi faire maintenant", "next", or asks
   what to pick up.
 argument-hint: "[status, default: ready]"
 allowed-tools: Bash(python3:*)

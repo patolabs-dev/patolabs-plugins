@@ -3,8 +3,7 @@ name: compare
 description: >
   Compares a before and an after proof report of witness (iOS or web): same platform, navigation and
   simulator/runtime/starting state or viewport/browser, both commits and screenshots. USE WHEN the user asks to compare two
-  proofs, or invokes /witness:compare
-  (Claude Code) or $witness:compare (Codex).
+  proofs, or invokes /witness:compare.
 argument-hint: "--before REPORT.json --after REPORT.json"
 allowed-tools: Bash(python3:*)
 ---

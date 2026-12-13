@@ -4,8 +4,7 @@ description: >
   Builds a value-first roadmap: reasons over the backlog graph to find the smallest slice
   that demonstrates the product's value and the order to ship it in, respecting
   dependencies and ADRs — not a done/open count. Narrates risk, WIP, blocked work and
-  trajectory. USE WHEN the user invokes /foundry:roadmap (Claude Code),
-  $foundry:roadmap (Codex), "roadmap", "quelle v1", "par où démontrer la valeur", or
+  trajectory. USE WHEN the user invokes /foundry:roadmap, "roadmap", "quelle v1", "par où démontrer la valeur", or
   wants milestone/sprint planning.
 allowed-tools: Bash(python3:*)
 ---

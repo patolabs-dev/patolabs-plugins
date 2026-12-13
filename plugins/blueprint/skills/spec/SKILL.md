@@ -4,7 +4,7 @@ description: >
   Writes a product-language specification from groups and decompiled entry points, every point
   citing REA evidence or saying unknown, then turns it into Foundry Epic and ticket payloads
   after the maintainer confirms. USE WHEN the user asks for a specification of an authorised
-  target, or invokes /blueprint:spec (Claude Code) or $blueprint:spec (Codex).
+  target, or invokes /blueprint:spec.
 argument-hint: "<spec.json> <inventory.json> [decompilation.json ...]"
 allowed-tools: Bash(python3:*)
 ---

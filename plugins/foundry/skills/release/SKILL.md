@@ -5,7 +5,7 @@ description: >
   release contract (freeze entry included), then four separate STOPs for merge, tag, GitHub Release
   and host update (each needs its own explicit agreement), and the readback record on the
   release ticket. USE WHEN the user invokes
-  /foundry:release (Claude Code), $foundry:release (Codex), "publie Foundry", "prépare la
+  /foundry:release, "publie Foundry", "prépare la
   release", or "release 1.4.0".
 argument-hint: "<RELEASE-ISSUE-ID> <VERSION>"
 allowed-tools: Bash(python3:*), Bash(git rm:*), Bash(git status:*), Bash(git diff:*), Bash(git log:*), Bash(git add:*), Bash(git commit:*), Bash(git fetch:*), Bash(git ls-remote:*), Bash(gh release view:*), Bash(gh release list:*), Bash(gh repo view:*)

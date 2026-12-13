@@ -3,7 +3,7 @@ name: inventory
 description: >
   Produces a reproducible inventory (modules, types, UI strings, resources) of an authorised
   target with pinned REA evidence. USE WHEN the user asks to inventory an authorised target, or
-  invokes /blueprint:inventory (Claude Code) or $blueprint:inventory (Codex).
+  invokes /blueprint:inventory.
 argument-hint: "<target> [--output FILE]"
 allowed-tools: Bash(python3:*)
 ---

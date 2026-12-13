@@ -4,8 +4,7 @@ description: >
   Health-checks the Foundry wiring (read-only): config + secrets resolve, the tracker
   authenticates, registered projects are reachable, the code-host resolves, the
   current repo maps to a project, and model-aware routing resolves for Claude and
-  Codex. USE WHEN the user invokes /foundry:doctor (Claude
-  Code), $foundry:doctor (Codex), "check setup", "diagnostique", or something in the
+  Codex. USE WHEN the user invokes /foundry:doctor, "check setup", "diagnostique", or something in the
   pipeline misbehaves.
 allowed-tools: Bash(python3:*)
 ---
@@ -49,7 +48,7 @@ the corresponding presence flag—never its value—to keep the diagnostic redac
 python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" doctor --profile-model-active --profile-effort-active
 ```
 
-- Red on config → run `foundry:configure`, set Claude install options, or provide
+- Red on config → ask the user to run `/foundry:configure`, set Claude install options, or provide
   environment variables.
 - Red on `Hook Python` → make the `python3` that the host resolves for hooks point to
   Python 3.11 or later first on `PATH`, then start a new session so the record is refreshed.

@@ -5,7 +5,7 @@ description: >
   working tree, pointed files, tickets, pull requests), listing every divergence since it
   was written. USE WHEN a session starts or resumes (on Codex, where no session-start hook
   is confirmed, run it first), the user asks to pick up where the last session stopped, or
-  invokes /relay:load (Claude Code) or $relay:load (Codex).
+  invokes /relay:load.
 allowed-tools: Bash(python3:*)
 ---
 

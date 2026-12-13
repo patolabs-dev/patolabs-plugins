@@ -354,6 +354,8 @@ def validate_skill_paths() -> None:
         allowed_keys = {
             "name", "description", "license", "allowed-tools", "metadata",
             "argument-hint",
+            # Claude Code only (PLP-405): a manual-only skill; Codex's own cached plugins carry it.
+            "disable-model-invocation",
         }
         assert {"name", "description"} <= keys, (
             f"{skill.relative_to(ROOT)}: name and description are required"

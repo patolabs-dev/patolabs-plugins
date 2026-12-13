@@ -632,9 +632,18 @@ class CheckTests(unittest.TestCase):
                                   capture_output=True, text=True, env=env, timeout=30, check=False)
         self.assertEqual(done.returncode, 0)
         doc = json.loads(done.stdout)
-        self.assertIn("inconnu", doc["systemMessage"])
+        self.assertIn("gauge config:", doc["systemMessage"])
+        self.assertNotIn(": inconnu (", doc["systemMessage"])
         self.assertIn("SessionStart", doc["hookSpecificOutput"]["hookEventName"])
         self.assertFalse(has_found(done.stdout + done.stderr))
+
+    def test_hook_is_silent_when_every_counter_is_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"PATH": "", "HOME": tmp}
+            done = subprocess.run([sys.executable, str(HERE.parent / "hooks" / "session_start.py")],
+                                  capture_output=True, text=True, env=env, timeout=30, check=False)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, "")
 
     def test_github_only_current_month_is_judged(self):
         from datetime import datetime, timezone

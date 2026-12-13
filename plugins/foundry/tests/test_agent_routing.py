@@ -314,10 +314,10 @@ def test_user_request_wins_over_project_policy_at_invocation(tmp_path):
     config.parent.mkdir()
     config.write_text(json.dumps({
         "roles": {"implementer": "frontier"},
-        "mappings": {"claude": {"economy": {"model": "sonnet-5"}}},
+        "mappings": {"claude": {"economy": {"model": "sonnet-5.5"}}},
     }), encoding="utf-8")
     prompt = (
-        'FOUNDRY_ROUTE_REQUEST={"tier":"economy","model":"claude-sonnet-5",'
+        'FOUNDRY_ROUTE_REQUEST={"tier":"economy","model":"claude-sonnet-5-5",'
         '"effort":"max"}\n' + _packet()
     )
 
@@ -327,7 +327,7 @@ def test_user_request_wins_over_project_policy_at_invocation(tmp_path):
         environ={},
     )
 
-    assert _transmitted_model(updated) == "claude-sonnet-5"
+    assert _transmitted_model(updated) == "claude-sonnet-5-5"
     assert _base_profile(updated) == "foundry:routed-worker-max"
     assert "FOUNDRY_ROUTE_REQUEST=" not in updated["prompt"]
     assert '"tier": "user"' in context
@@ -341,9 +341,9 @@ def test_user_request_wins_over_project_policy_at_invocation(tmp_path):
         (configured, available, canonical, wire)
         for canonical, wire, spellings in (
             ("haiku-4.5", "claude-haiku-4-5", ("haiku-4.5", "claude-haiku-4-5")),
-            ("sonnet-5", "claude-sonnet-5", ("sonnet-5", "claude-sonnet-5")),
-            ("opus-5", "claude-opus-5", ("opus-5", "claude-opus-5")),
-            ("fable-5", "claude-fable-5", ("fable-5", "claude-fable-5")),
+            ("sonnet-5.5", "claude-sonnet-5-5", ("sonnet-5.5", "claude-sonnet-5-5")),
+            ("opus-5.5", "claude-opus-5-5", ("opus-5.5", "claude-opus-5-5")),
+            ("haiku-5.5", "claude-haiku-5-5", ("haiku-5.5", "claude-haiku-5-5")),
         )
         for configured in spellings
         for available in spellings
@@ -451,13 +451,13 @@ def test_agent_model_input_is_an_explicit_user_override(tmp_path):
         {
             "subagent_type": "foundry:implementer",
             "prompt": _packet(),
-            "model": "claude-opus-5",
+            "model": "claude-opus-5-5",
         },
         cwd=tmp_path,
         environ={},
     )
 
-    assert _transmitted_model(updated) == "claude-opus-5"
+    assert _transmitted_model(updated) == "claude-opus-5-5"
     assert '"model": "user"' in context
 
     updated, _ = route_agent.route_tool_input(
@@ -1221,7 +1221,7 @@ def _frontmatter(path):
 def test_agent_frontmatter_keeps_models_dynamic_and_effort_boundary_explicit():
     logical = {identity.lower() for identity in AGENT_IDENTITIES.values()}
     profiles = list((PLUGIN_ROOT / "agents").glob("routed-*.md"))
-    assert len(profiles) == 86
+    assert len(profiles) == 52
 
     for path in (PLUGIN_ROOT / "agents").glob("*.md"):
         frontmatter = _frontmatter(path)

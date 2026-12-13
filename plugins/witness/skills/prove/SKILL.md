@@ -3,7 +3,7 @@ name: prove
 description: >
   Proves an iOS app change in a named simulator: tests, build, install, launch, screenshot and a dated
   report, with xcodebuild and xcrun (simctl, xcresulttool) and a read-only git check. USE WHEN the user asks to prove, check or screenshot an
-  iOS change in the simulator, or invokes /witness:prove (Claude Code) or $witness:prove (Codex).
+  iOS change in the simulator, or invokes /witness:prove.
 argument-hint: "--project P --scheme S --simulator NAME [--label before|after] [--reset | --state-description TEXT] [--navigation FILE.json]"
 allowed-tools: Bash(python3:*)
 ---

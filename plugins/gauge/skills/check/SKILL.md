@@ -3,10 +3,10 @@ name: check
 description: >
   Warns when a quota counter (Codex, Claude, Linear, GitHub Actions) reaches its configured
   threshold; an unreadable counter is reported as inconnu, never as below threshold. Never
-  blocks. USE WHEN the user asks to check quota thresholds, or before starting a campaign,
-  or invokes /gauge:check (Claude Code) or $gauge:check (Codex).
+  blocks. USE WHEN the user invokes /gauge:check.
 argument-hint: "[--config PATH]"
 allowed-tools: Bash(python3:*)
+disable-model-invocation: true
 ---
 
 # gauge:check

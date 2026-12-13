@@ -2,7 +2,8 @@
 """SessionStart hook (PAT-247): warn about quota thresholds. Never blocks: always exit 0.
 
 Bounded by ``check.HOOK_DEADLINE_S``; a reader still running then is reported inconnu.
-Prints nothing when every monitored counter is read and below its threshold.
+Prints only threshold crossings and configuration problems: an unreadable counter
+prints nothing here.
 """
 import contextlib
 import json
@@ -19,7 +20,9 @@ def main() -> None:
 
         cfg, problems = check.load_config(check.config_path(), check.explicit_config())
         warnings, _ = check.check(cfg, check.HOOK_DEADLINE_S, check.HOOK_CODEX_TIMEOUT_S)
-        lines = [f"gauge config: {p}" for p in problems] + [f"gauge: {w}" for w in warnings]
+        # an unreadable counter is left to /gauge:status and /gauge:check
+        lines = [f"gauge config: {p}" for p in problems]
+        lines += [f"gauge: {w}" for w in warnings if ": inconnu (" not in w]
         if lines:
             text = "Quota alert (gauge, non blocking):\n" + "\n".join(lines)
             print(json.dumps({

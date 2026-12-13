@@ -3,9 +3,10 @@ name: blockers
 description: >
   Surfaces what's stuck and why: blocked issues, stale in-progress work with an open PR,
   dependency cycles, and decisions still `proposed` that gate work. USE WHEN the user
-  invokes /foundry:blockers (Claude Code), $foundry:blockers (Codex), "qu'est-ce qui
+  invokes /foundry:blockers, "qu'est-ce qui
   coince", "blockers", or "what's stuck".
 allowed-tools: Bash(python3:*)
+disable-model-invocation: true
 ---
 
 # blockers — what's stuck and why

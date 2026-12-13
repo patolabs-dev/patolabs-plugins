@@ -3,8 +3,7 @@ name: merge-pr
 description: >
   Merges a PR through the exit gates — code review, GREEN CI (enforced in code, not
   prose), human test — then squash-merges via REST, sets the issue done, and accepts the
-  ADRs it framed. USE WHEN the user invokes /foundry:merge-pr (Claude Code),
-  $foundry:merge-pr (Codex), "merge la PR", or "on merge".
+  ADRs it framed. USE WHEN the user invokes /foundry:merge-pr, "merge la PR", or "on merge".
 argument-hint: "<ISSUE-ID> <PR-NUMBER>"
 allowed-tools: Bash(python3:*), Bash(git:*), Bash(gh:*)
 ---
@@ -18,33 +17,15 @@ derive `<foundry-root>` from this skill's absolute path by removing
 `/skills/merge-pr/SKILL.md`. Never pass the placeholder literally.
 
 ### 1. Acceptance criteria
-Load the issue. On every provider, whether AC are checked or not, the mechanical merge
-gate accepts the merge only with a current structured AC proof, `mergeable` with every
-criterion `pass`, read from the local proof store (PLP-ADR-0064): checked boxes never
-replace it, and a review recorded on another machine or under another data directory is
-not seen: the merge is refused until the review of step 2 records one here. It revalidates the current issue AC digest, local `HEAD`,
-exact diff, and immutable PR base SHA. Resuming a PR that is already merged calls no
-merge and, with every AC checked, needs no new proof; with unchecked AC the gate still asks
-for the proof or the override, and on that path, except YouTrack with a binding, the override needs no completed proof. If AC are unchecked, for a tracker with an atomic acceptance-sync
-contract, Foundry then changes only unchecked Markdown markers whose structured verdict
-is `pass`, behind the provider's exact body/version boundary. It reports this
-administrative synchronization separately from CI and writes an audit note containing
-only the proof identifier before attempting the code-host merge. A stale proof, a body
-or version conflict, an unsupported provider, a malformed/mixed/legacy proof, or any
-silent truncation fails closed before merge. For a provider without this concurrency
-contract (currently YouTrack), check the boxes manually and rerun. The explicit human fallback is
-`--allow-incomplete-ac --ac-override-reason=<public-audit-code>`; it still requires a
-completed review proof on the same exact coordinates, whatever its quality (`mergeable` or
-`blocked`) and its per-criterion verdicts (`current_for_sync`), and is refused without one.
-It records an audit note but never changes tracker checkboxes or AC text. On a tracker with the typed
-override port (currently Linear and DevHub), the authority is instead a deterministic append-only
-`acceptance-override` lifecycle receipt bound to the current review generation, PR URL,
-head/base SHAs, diff digest and reason code, written before the code-host merge; the
-issue then reads `done` with AC still incomplete. If an issue was merged under override
-without that receipt and now fails with “done proof lacks matching acceptance”, re-run
-exactly the same `issue merge <ID> <PR> --allow-incomplete-ac --ac-override-reason=<code>`:
-it appends only the missing receipt bound to the existing done receipt, never merges or
-rewrites anything, and a second replay is a no-op (Linear only; DevHub has no such recovery, `docs/devhub-tracker.md`). YouTrack keeps the prose note.
+Load the issue. The merge gate itself (`merge` in `<foundry-root>/tooling/foundry/issue.py`)
+requires a current AC proof for the exact diff (PLP-ADR-0064), synchronises the unchecked boxes
+where the tracker supports it, and refuses otherwise with its reason. What to know: the proof is
+local (a review recorded on another machine or data directory is not seen); a tracker without
+atomic acceptance sync (currently YouTrack) needs the boxes checked by hand; the only fallback,
+an explicit human decision, is `--allow-incomplete-ac --ac-override-reason=<public-audit-code>`,
+which still needs a completed review proof. If an issue merged under override later fails with
+“done proof lacks matching acceptance”, re-run the same `issue merge` command with the same flags
+(Linear only; DevHub has no such recovery, `docs/devhub-tracker.md`).
 ```bash
 python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" query issue <ISSUE-ID>
 ```
@@ -217,14 +198,9 @@ failure classification, do not fabricate a proof or mark the claim completed, an
 the human recovery protocol if work later resumes. Do not run a second reviewer workflow
 on the same diff.
 
-After a terminal `blocked` proof the same diff stays deduplicated: no new round is possible
-on it. `prepare-review` then refuses with "active private claim required", because the claim
-has `should_run=false` (with the same HEAD; with a different HEAD `claim-review` refuses earlier,
-"le HEAD a changé depuis le claim : réservez le nouveau diff avant de relancer un reviewer.",
-`_assert_current_head` in `routing.py`); `recover-review` refuses a completed review. A new round needs a
-correction that changes the diff (a new commit; the diff hash is that of the diff bytes, not
-of the PR description). A block that needs no diff change is described in
-`docs/review-rounds.md` ("A blocked diff stays deduplicated").
+A terminal `blocked` proof keeps the same diff deduplicated. A new round needs a correction that
+changes the diff; a block that needs no diff change is described in `docs/review-rounds.md`
+("A blocked diff stays deduplicated").
 
 ### 2b. After integrating the main branch into the PR (PAT-173)
 
@@ -252,143 +228,10 @@ For any UI/runtime surface: derive a 3-5 step test procedure from the diff, rebu
 deploy, and STOP for explicit validation. Exception: pure refactor (justify in the merge).
 
 ### Grouped deferral of non-blocking remarks (rule R9 (b))
-This is the behaviour of the Foundry skills in every repository where the plugin is
-installed (maintainer decision of 2026-10-10); it is recorded as rule R9 in the Foundry
-monorepo's `AGENTS.md` / `CLAUDE.md` and decided by its PAT-ADR-0018 and PAT-ADR-0029, and this skill's
-text is what applies it. The `docs/…` paths in this section are relative to
-`<foundry-root>`.
-After a review round that is fully validated (`AC: PASS` and `QUALITY: OK to merge`),
-non-blocking remarks are not corrected in the PR. The remarks deferred from the issues
-of an Epic go to a companion Epic, named `Nits` followed by the identifier of the origin
-Epic (`Nits <ORIGIN-EPIC-ID>`). The origin Epic of an issue is its direct parent Epic:
-an issue under a sub-Epic uses that sub-Epic. Give the two Epics no tracker link: no
-parent, no dependency, no relation. What relates them is that name and a mention in text,
-nothing else. The remarks deferred from an issue with no origin Epic go to the companion
-Epic of the project, named exactly `Nits` (PAT-ADR-0029, which amends the maintainer
-decision of 2026-10-10 that gave such an issue no deferral); the rules of this section
-apply to it unchanged. Inside the companion Epic, put the remarks in a single follow-up issue,
-which gathers all the deferred remarks of the origin Epic (in `Nits`, which has no origin
-Epic, those of every issue of the project with no origin Epic), and cite that issue in the PR
-description before the merge. If that issue is already started or closed, create a new
-follow-up issue: never add a remark to a started or closed issue (maintainer decision of
-2026-10-11). A follow-up issue is also full once it holds 30 remarks or more (PLP-ADR-0065,
-which amends PAT-ADR-0018): treat it like a started one and create a new follow-up issue in the
-same companion Epic. A remark is one `- ` list item of a deferral comment, a deferral comment opens
-with the line `Non-blocking review remarks deferred from <ISSUE-ID> (AGENTS.md#R9 (b)).`
-(`DEFERRAL_HEADER`, `comment_text` in `tooling/foundry/campaign_defer.py`), and a manual deferral
-uses that same header and `- ` items so that it is counted. A deferral is never split: if it would
-cross 30, it still goes whole into an issue that is not yet full. A full issue stays open. These three cases are still corrected before the merge; the rest of this
-section adds two more (the PR of an issue of a companion Epic, `Nits` included, and a
-durable refusal of one of the writes), corrected the same way. The first three
-cases are:
-
-- a remark the reviewer marks "fix before merge" (see `foundry:review-pr`);
-- a remark on a page frozen after publication (release note, migration guide, a
-  CHANGELOG section of a published version);
-- a missing or generic documentation status under FOUNDRY-ADR-0018 (rule R5 where the
-  repository's contract carries it).
-
-There is no second-level deferral: when the PR belongs to an issue of a companion Epic,
-`Nits` included, correct its non-blocking remarks before the merge. On every pull request, the review that
-follows the correction of the non-blocking remarks of a validated round (every criterion
-`pass` and quality `mergeable`, even with remarks marked "fix before merge") covers what
-changed since that round, not the whole diff (PAT-ADR-0022). It stays full after a
-blocking round, when the change since the previous round goes beyond correcting the
-remarks it carried, and when the reviewer asks for it with a reason. This holds for every
-non-blocking remark, the three cases above included. The partial-review packet gives the
-reviewer the previous round's verdict and remarks, the commit range since that round, and
-the full diff through the shared verifier (`foundry:review-pr`); the reviewer checks that
-each correction settles its remark without a new defect and that nothing else changed,
-and returns a verdict on all criteria for the exact diff. The previous round's verdict
-and remarks are declarations of the coordinator that the reviewer cannot confront with
-any byte. The commit range is read from the bytes: pass `--previous-head <PREVIOUS-HEAD-SHA>`
-to `routing prepare-review` (the head the previous round saw, 40 lowercase hex characters);
-`reviewer-send.txt` then says that the review is partial and gives the `--since <PREVIOUS-HEAD-SHA>`
-argument to add to the `routing read-review` command of the reviewer's role contract (`foundry:review-pr`). On every provider, whether AC are checked or not (step 1 above;
-`valid_for_merge`, called once by `merge` in `<foundry-root>/tooling/foundry/issue.py`; under
-the human override, any completed proof on the same coordinates, `current_for_sync`),
-the merge gate asks for a review proof covering all criteria for the exact diff, so
-after such a partial review that proof relies on the previous round for the unchanged
-parts, and the PR description says so; no mechanical check distinguishes a partial from
-a full review, and the merge gate and the proof format are not modified by this rule. After a
-validated round the reviewer's mark "fix before merge" decides the first case and the
-coordinator applies the two other cases (a frozen page, a missing or generic documentation
-status): no reviewer re-reads that second
-step before the merge, and no gate checks it. This is an accepted risk (maintainer
-decision of 2026-10-11).
-
-Four writes are authorized in advance by this skill's rule, without human confirmation,
-inside and outside an Epic campaign (FOUNDRY-ADR-0013, FOUNDRY-ADR-0016), in every
-repository where the plugin is installed, as an exception to the confirmation
-`foundry:intake` requires before a write (they apply to `Nits` as to any companion Epic):
-
-1. create the companion Epic, the first time: look for an existing one first (see
-   "Commands to look and to read back" below), then `edit create-issue` (command in
-   `foundry:intake`, section 3) with the title `Nits <ORIGIN-EPIC-ID>` (`Nits` for an issue
-   with no origin Epic), the field
-   `"Type": "Epic"` and no `parent`;
-2. create a follow-up issue in it: `edit create-issue` with `parent` set to the
-   companion Epic;
-3. add deferred remarks to such an issue: `edit comment` (command in `foundry:open-pr`);
-4. attach to the companion Epic a follow-up issue whose creation succeeded but whose
-   parent link was not set: `edit link <FOLLOW-UP-ID> subtask-of <COMPANION-EPIC-ID>`.
-
-If `edit create-issue` (writes 1 and 2) exits nonzero with a partial-effect error on stderr, do
-not rerun it: read the effect with `edit reconcile-create` (procedure in `foundry:intake` and
-`docs/linear-tracker.md`, "Issue creation validation and explicit reconciliation") before any
-retry.
-
-Perform them without asking and report them in the PR description: the companion Epic
-when this PR created it, the follow-up issue ID and the number of deferred remarks.
-Nothing else is pre-authorized: the companion Epic and its issues are neither
-prioritized nor started without the maintainer (a human verdict under FOUNDRY-ADR-0014),
-and every other intake write keeps its confirmation.
-
-Commands to look and to read back. To find an existing `Nits <ORIGIN-EPIC-ID>` (or `Nits`) Epic,
-run `query backlog` (the lean list of the project's issues, with `id`, `title`, `type`
-and `state`) and look for an issue whose `type` is `Epic` and whose `title` is exactly
-that name. To read the tracker back after a write, run `query issue <ISSUE-ID>`: its
-`issue` object carries `comments` and `links` (an adapter may return only the most
-recent comments). No command searches by title. No `query` command compares a posted comment
-with the text that was sent: the comparison is made by reading the outputs of
-`query backlog` and `query issue`. (The write `edit comment` may check its own comment,
-depending on the adapter.)
-
-The rule names no tracker. Its writes are operations of the portable contract
-`docs/tracker-contract.md`, whose table "Core journey" marks the three rows below `supported`
-in each of its provider columns:
-
-- row "Frame/intake/groom: create, comment" (`create_issue`, `add_comment`) carries
-  writes 1 and 3;
-- row "Epics/enfants/dépendances: child creation, relations" (`create_issue(parent=…)`,
-  `link(depends-on|blocks|relates)`) carries write 2;
-- row "Epics/enfants/dépendances: reparent an existing issue" (`link(subtask-of|parent-of)`)
-  carries write 4.
-
-When one of the four writes does not go through, tell two cases apart:
-
-- durable refusal (the project cannot carry the write, for example it has no `Epic`
-  type): make no substitute write: correct the remarks of that round before the merge,
-  re-review as stated above, and report the refusal in the PR description;
-- transient failure (request quota exhausted, network failure): wait and retry the write
-  before the merge; the merge waits for it. Do not correct the remarks instead and do not
-  merge first. When the failure leaves the effect of the write unknown (a network
-  failure), first read the tracker to see whether the write happened, and retry only if
-  it did not, so that a retry creates no duplicate. If the adapter itself refuses the
-  retry (it cannot replay the write safely), treat the case as a durable refusal:
-  correct the remarks of that round before the merge, re-review as stated above, and report the
-  refusal in the PR description.
-
-An issue that has no origin Epic defers to `Nits` as stated above; that includes an issue
-whose direct parent is not an Epic, the chain of parents not being walked up (maintainer
-decision of 2026-10-11).
-Inside an Epic campaign run by the Foundry cadencer, the cadencer makes these four writes
-itself after a validated review, so do not repeat them by hand (for an issue with no origin
-Epic it defers to `Nits`, `docs/campaign-effects.md`): it keeps the reviewer's
-remarks in a local receipt that the merge gate never reads, defers the ones that are not
-marked "fix before merge", cites the follow-up issue in the PR description, and has the
-others corrected by its correction loop (`docs/review-rounds.md`, "What is not mechanical
-and how a campaign carries the remarks", and `docs/campaign-effects.md`).
+When the review returned a non-blocking remark, or the PR belongs to an issue of a companion
+Epic, read `deferral.md` next to this file (`<foundry-root>/skills/merge-pr/deferral.md`) before
+going on: what is corrected before the merge, what is deferred, the four pre-authorized writes and
+the partial review. Otherwise skip it.
 
 The PR description carries one line per review round, kept current through
 `foundry:open-pr` (that skill describes how a supplied summary replaces the PR body):
@@ -410,24 +253,15 @@ release PR carries its fragment `changelog.d/<ISSUE-ID>.md` and did not edit
 ```bash
 python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" issue merge <ISSUE-ID> <PR-NUMBER>
 ```
-`foundry.issue merge` enforces the CI gate in code (ADR-0002) — an invariant, not an
-instruction you could skip. It reads BOTH sources (check-runs + legacy commit-statuses,
-so a red Jenkins blocks too) and refuses unless at least one check concluded `success`
-with nothing red or pending (`neutral`/`skipped` are fine alongside a success, never
-alone). Zero checks right after a push means the CI is queued — WAIT with the read-only
-`issue wait-ci` (exit 0 green, 2 red or not provably green, 3 timeout; `docs/ci-wait.md`):
+`issue merge` enforces the CI gate in code (`write.ci_gate`, ADR-0002), squash-merges pinned to
+the gated sha, sets the issue `done` and cleans up; on an already merged PR it repairs only the
+tracker transition. A refusal names its reason. Zero checks right after a push means the CI is
+queued: wait with the read-only `issue wait-ci` (exit 0 green, 2 red or not provably green,
+3 timeout; `docs/ci-wait.md`). `--allow-no-ci` is only for a repository with no CI at all, and only
+after asking the human.
 ```bash
 python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" issue wait-ci <PR-NUMBER> [--timeout=S] [--interval=S]
 ```
-never `gh pr checks` or `gh run watch`, and don't override; the gate refuses
-`--allow-no-ci` while a fresh check-suite is queued.
-`--allow-no-ci` is only for a repo that genuinely has no CI at all, and only after
-asking the human. It squash-merges (REST, pinned to the CI-gated sha — if the head
-moved since the verdict, it refuses and you re-run the gate), sets the issue `done`,
-then deletes the branch and cleans up local. If GitHub already reports the exact PR
-merged, it repairs only the missing tracker transition and never calls the merge endpoint
-again.
-
 The `issue merge` exit code 3 (`EXIT_LOCAL_CLEANUP_FAILED`, `tooling/foundry/issue.py`, PAT-272;
 not the `issue wait-ci` "3 timeout") means the merge and the `done` transition are durable and
 announced (`✅ PR #<n> mergée …`, or `✅ Reprise PR #<n> … déjà done` on the resume path of an
@@ -488,7 +322,6 @@ until the conflict or unavailable ADR is resolved (`query adr`/`query adrs` stil
 closed on either); say so explicitly rather than silently skipping this step.
 
 ## Anti-rules
-- Never GraphQL (`gh pr create/merge/checks`); wait for CI with `issue wait-ci`. REST only — the adapter enforces it.
-- Never bypass the CI gate. Never transition workflow state before `merged=true`.
-  The only pre-merge administrative exception is the proof-bound, provider-audited AC
-  checkbox synchronization defined in step 1; it grants no transition or merge authority.
+- Wait for CI with `issue wait-ci`, not `gh pr checks` or `gh run watch` (no hook denies them).
+- Do not set the issue `done` by hand: `issue merge` does it after the merge (only some trackers
+  refuse it in code, `write.transition`).

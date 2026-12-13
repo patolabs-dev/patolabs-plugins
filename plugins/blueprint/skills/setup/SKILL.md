@@ -2,8 +2,7 @@
 name: setup
 description: >
   Prepares the pinned REA, JDK and Ghidra in the blueprint data directory, never globally.
-  USE WHEN the user asks to prepare the reverse-engineering tooling, or invokes /blueprint:setup
-  (Claude Code) or $blueprint:setup (Codex).
+  USE WHEN the user asks to prepare the reverse-engineering tooling, or invokes /blueprint:setup.
 argument-hint: "[--plan|--yes]"
 allowed-tools: Bash(python3:*)
 ---

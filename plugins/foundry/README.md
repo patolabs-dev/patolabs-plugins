@@ -966,7 +966,7 @@ Benchmark-campaign and proof-of-concept tests (evidence under `benchmarks/`) car
 for why they are out of the default suite (FOUNDRY-ADR-0019).
 
 The pipeline invariants are enforced by **plugin hooks** in registered repos: a
-`SessionStart` hook injects the Foundry contract into every session, and `PreToolUse`
+`SessionStart` hook names the tracker project and the ADR commands, and `PreToolUse`
 hooks route logical Claude agents and deny `gh pr create` / `gh pr merge` and direct
 pushes to the default branch
 (pointing to the `foundry:open-pr` / `foundry:merge-pr` skills instead). The workflow

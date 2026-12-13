@@ -3,8 +3,7 @@ name: status
 description: >
   Shows the current quota counters (Codex, Claude, Linear, GitHub Actions) with source and
   read time; unreadable data is reported as unknown, never zero. USE WHEN the user asks
-  for their quotas, rate limits or remaining usage, invokes /gauge:status (Claude Code) or
-  $gauge:status (Codex).
+  for their quotas, rate limits or remaining usage, invokes /gauge:status.
 argument-hint: "[--json] [--claude-stream PATH] [--claude-statusline-json PATH]"
 allowed-tools: Bash(python3:*)
 ---

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- PLP-405: the session-start hook prints only threshold crossings and configuration problems, no `inconnu` line; `check` is user-invoked only; skill descriptions drop the Codex invocation syntax.
+
 ## 0.2.1 — 2026-10-18
 
 Deferred review remarks of PAT-246 and PAT-247 (PAT-251). No new CLI verb, option,

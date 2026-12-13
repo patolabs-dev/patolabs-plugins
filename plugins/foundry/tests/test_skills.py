@@ -132,6 +132,16 @@ def test_merge_pr_normal_review_materializes_proof_before_terminal_completion():
     assert "routing complete-review" not in text
 
 
+@pytest.mark.parametrize("path", sorted(
+    os.path.relpath(os.path.join(root, name), _SKILLS_DIR)
+    for root, _, names in os.walk(_SKILLS_DIR) for name in names if name.endswith(".md")))
+def test_code_fences_of_every_skill_file_open_and_close_in_turn(path):
+    with open(os.path.join(_SKILLS_DIR, path)) as handle:
+        fences = [line.strip() for line in handle if line.lstrip().startswith("```")]
+    # an opening fence may name a language, a closing one is bare
+    assert len(fences) % 2 == 0 and all(fence == "```" for fence in fences[1::2])
+
+
 def _skill_text(name: str) -> str:
     return open(os.path.join(_SKILLS_DIR, name, "SKILL.md")).read()
 
@@ -179,8 +189,9 @@ def test_merge_pr_applies_r9_to_every_correction_commit_including_the_coordinato
 
 
 def _merge_pr_deferral_section() -> str:
-    raw = _skill_text("merge-pr")
-    return _flat(raw[raw.index("### Grouped deferral"):raw.index("### 4. Merge")])
+    with open(os.path.join(_SKILLS_DIR, "merge-pr", "deferral.md")) as handle:
+        raw = handle.read()
+    return _flat(raw[raw.index("### Grouped deferral"):])
 
 
 def test_merge_pr_describes_the_grouped_deferral_and_its_three_exceptions():
@@ -190,8 +201,9 @@ def test_merge_pr_describes_the_grouped_deferral_and_its_three_exceptions():
     assert "missing or generic documentation status" in text
     assert "recorded as rule R9 in the Foundry monorepo" in text
     assert "cite that issue in the PR description before the merge" in text
-    # the rule is read after the review and before the merge command
+    # the skill points to the rule after the review and before the merge command
     flat_raw = _skill_text("merge-pr")
+    assert "skills/merge-pr/deferral.md" in flat_raw
     assert (flat_raw.index("### Grouped deferral") < flat_raw.index("### 4. Merge")
             < flat_raw.index("### Correction commits"))
 
@@ -513,7 +525,7 @@ def test_open_pr_and_merge_pr_state_the_changelog_fragment_rule():
 def test_new_project_skill_is_wired_and_never_bypasses_the_pr_flow():
     """PLP-384: the skill is documented for both hosts and opens its PR through Foundry (R1)."""
     text = open(os.path.join(_SKILLS_DIR, "new-project", "SKILL.md")).read()
-    assert "/foundry:new-project" in text and "$foundry:new-project" in text
+    assert "/foundry:new-project" in text
     assert "--dry-run" in text and "issue openpr" in text
     assert "gh pr create" in text and "never `gh pr create`" in text
     readme = open(os.path.join(_SKILLS_DIR, "..", "README.md")).read()

@@ -3,8 +3,7 @@ name: decompile
 description: >
   Groups an inventory into candidate screens and features, then decompiles the entry points of
   one group of an authorised target with REA evidence. USE WHEN the user asks to group an
-  inventory or decompile a screen or feature, or invokes /blueprint:decompile (Claude Code) or
-  $blueprint:decompile (Codex).
+  inventory or decompile a screen or feature, or invokes /blueprint:decompile.
 argument-hint: "<target> --inventory FILE (--group NAME | --entry ADDR) [--analysis FILE] [--list] [--max N] [--budget SECONDS]"
 allowed-tools: Bash(python3:*)
 ---
