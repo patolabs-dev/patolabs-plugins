@@ -366,7 +366,22 @@ or `quality` is not `mergeable`; it is read from `outcomes[].verdict` and `quali
 `routing escalation failure ... --review-verdict-file <PATH>` and the command returns
 `action=not_counted`, records no failure, consumes no escalation or remediation credit, and
 leaves the verdict blocking for merge (merge gates and review proofs are unchanged). A malformed
-verdict file is refused (`RoutingConfigError`) and nothing is recorded. Without the option,
+verdict file is refused (`RoutingConfigError`) and nothing is recorded.
+
+Trust model of `--review-verdict-file`. The command reads the file as JSON (`routing.py`,
+`escalation failure`; unreadable or invalid JSON is refused, JSON `null` becomes `{}` and is then
+refused as malformed) and passes it to `EscalationStore.record_failure`, which accepts it only for
+`review_blocking` and `review_blocking_after_fix` (`_REVIEW_KINDS`). Of that file it reads
+`outcomes[].verdict` and `quality`, nothing else (`review_verdict_is_failed_attempt`,
+`escalation.py`). It does not compare the file with the terminal review proof: the proof check
+of `review_blocking_after_fix` (`validated_blocking_proof` in `routing.py`) does not receive the
+verdict, and `review_blocking` has no such check. It does not compare it with the ticket's
+criteria either: the outcome ids and digests are not read. The file is therefore trusted as the
+coordinator gives it: a file that says `mergeable` with only `pass`/`not_covered` outcomes makes
+the failure `not_counted` whatever the real review said. The merge gates do not read it:
+no module of `tooling/` outside `routing.py`, `escalation.py`, `campaign_review.py` and
+`campaign_coordinator.py` refers to the verdict file (observed by search), so merge gates and
+review proofs are unchanged. Without the option,
 every blocking verdict is recorded as before. A replay of an idempotency key already recorded
 returns the earlier decision; on a halted ticket the current terminal decision is returned, not
 `not_counted`.
@@ -379,7 +394,11 @@ waiting on the uncovered criteria): no correction is relaunched and no failure i
 Limit (observed in `campaign_review.parse_result`): a campaign reviewer verdict with `quality`
 `mergeable` and a criterion other than `pass` is refused as invalid output, so a campaign review
 can reach `not_counted` only if that rule is relaxed; and no `review_verdict` provider is wired in
-`campaign_runtime.py`, so the coordinator path counts every blocking review as before.
+`campaign_runtime.py`, so the coordinator path counts every blocking review as before. The
+campaign path is wired but not reachable today. A `review_not_counted` suspension also has no
+resume path: `_REVALIDATABLE_GATE_REASONS` (`campaign_coordinator.py`) does not list it, so
+`revalidate_paused_projection` returns `False` for it (`else: return False` after the listed
+reasons).
 
 Two ordinary deterministic failures for the same role raise its minimum tier once. The
 `review_blocking_after_fix` signal raises it immediately because the earlier blocking
@@ -436,16 +455,25 @@ The signal is `coordinator_request`, distinct from `explicit_user_request`. It i
 the `implementer` role and counts in the two-escalation ceiling (`MAX_ESCALATIONS_PER_ISSUE`).
 The reason is bounded by `MAX_COORDINATOR_REASON_CHARS`. The target is one tier above the
 higher of `--current-tier` (the resolved launch tier, which a project may set below the Foundry
-default) and the role's existing floor, so a request never lands on or below a floor. There is at most one request per issue, whichever of
-`foundry:start-issue` or `foundry:resume-issue` makes it: a second one is refused, and a ledger
-holding more than one entry is invalid (`_normalize_coordinator_audit`). It is refused with
-`action=refused`, state unchanged and the ticket not halted, when a request was already made, when
-the ceiling is reached, at `apex`, or during an active remediation window; the spawn then proceeds
-at the current tier. On a halted ticket the command returns the current terminal decision. An
-accepted request is appended to `coordinator_request_audit` in the ledger (time, tiers, reason),
-shown by `routing escalation show`; no decision reads that list. No human validation is added. Because it consumes a credit before
-any failure, counts of failures and escalations recorded after PLP-ADR-0068 are not comparable
-with earlier ones.
+default) and the role's existing floor, so a request never lands on or below a floor: the refusal
+"target below a floor" named by PLP-ADR-0068 cannot happen by construction
+(`record_coordinator_request` takes the target one tier above `_higher(current_tier, floor)`).
+`--current-tier` is taken as given: the command does not compare it with the tier the implementer is
+really launched at, because that tier also depends on the user's tier request and on the models
+available on the host (`RoutingPolicy.resolve`, `routing.py`), which the command does not receive;
+it reads the ledger floor itself. A value higher than the real launch tier yields a jump of more
+than one tier. There is at most one request per issue, whichever of `foundry:start-issue` or
+`foundry:resume-issue` makes it: a second one is refused, and a ledger holding more than one entry
+is invalid (`_normalize_coordinator_audit`). It is refused with `action=refused`, state unchanged
+and the ticket not halted, when a request was already made, when the ceiling is reached, at `apex`,
+or whenever the remediation state is not `none` (`active`, `exhausted`, `cancelled` or
+`invalidated`; `invalid` is a defensive value the code tests for, and no assignment of it was
+found); the spawn then proceeds at the current tier. On a halted ticket the command returns the
+current terminal decision, before those checks. An accepted request is appended to
+`coordinator_request_audit` in the ledger (time, tiers, reason), shown by `routing escalation show`;
+no decision reads that list. No human validation is added. Because it consumes a credit before any
+failure, counts of failures and escalations recorded after PLP-ADR-0068 are not comparable with
+earlier ones.
 
 ### PAT-22 generation-4 strategy recovery
 

@@ -306,8 +306,8 @@ no gain. Statuses:
   2.2.0 through an official manager (not tried, PAT-162).
 
 **Release 2.13.0, minor source candidate prepared under PLP-406:** both Foundry
-manifests declare **2.13.0**, gauge **0.3.0**, relay **0.2.2**, witness **0.2.2** and blueprint
-**0.3.2**. The Foundry [CHANGELOG](plugins/foundry/CHANGELOG.md), the
+manifests declare **2.13.0**. The other manifests declare gauge **0.3.0**, relay **0.2.2**,
+witness **0.2.2** and blueprint **0.3.2**. The Foundry [CHANGELOG](plugins/foundry/CHANGELOG.md), the
 [release note](plugins/foundry/docs/release-2.13.0.md) and the
 [migration guide](plugins/foundry/docs/migration-2.13.0.md) carry PLP-405. 2.12.1 is published
 and tagged (`foundry-v2.12.1`). The tag `foundry-v2.13.0`, the GitHub Release, host installation

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Mapping, Protocol
 
 from foundry.escalation import review_verdict_is_failed_attempt
-from foundry.routing import LEVELS
+from foundry.routing import LEVELS, RoutingConfigError
 
 
 CAMPAIGN_CONTRACT = "foundry-epic-campaign.v1"
@@ -786,9 +786,12 @@ class EscalationRetryAuthorizer:
             and self.review_verdict is not None else None
         )
         # a verdict that is not a failed attempt consumes no authorization: the store decides
-        not_covered_only = (
-            verdict is not None and not review_verdict_is_failed_attempt(verdict)
-        )
+        try:
+            not_covered_only = (
+                verdict is not None and not review_verdict_is_failed_attempt(verdict)
+            )
+        except RoutingConfigError as exc:
+            raise CampaignError("verdict de review malformé : refus fermé") from exc
         authorization = (
             self.review_authorization(envelope)
             if signal == "review_blocking" and self.review_authorization is not None
@@ -3657,7 +3660,6 @@ class CampaignCoordinator:
         self.lease_ms = lease_ms
         self._lease_id: str | None = None
         self._lease_expires_at = 0
-        self._last_retry_reason: str | None = None
 
     def request_pause(self, campaign_id: str) -> None:
         self.store.request_control(campaign_id, "pause-requested", now_ms=self.now_ms())
@@ -4554,10 +4556,10 @@ class CampaignCoordinator:
 
     def _retry(
         self, spec: CampaignSpec, issue_id: str, issue_row: dict, signal: str,
-    ) -> bool:
-        self._last_retry_reason = None
+    ) -> tuple[bool, str | None]:
+        """Apply one retry decision; return (retried, the decision's reason, if any)."""
         if issue_row["attempt"] >= spec.max_attempts_per_issue:
-            return False
+            return False, None
         self._control_before_effect(spec)
         self._lease(spec)
         observation = self._observe(spec)
@@ -4570,10 +4572,9 @@ class CampaignCoordinator:
         decision = self.pipeline.authorize_retry(envelope, signal, current_tier)
         if not isinstance(decision, RetryDecision):
             raise CampaignError("décision retry provider invalide")
-        self._last_retry_reason = decision.reason
         return self.store.apply_retry_decision(
             envelope, decision, current_tier=current_tier,
-        )
+        ), decision.reason
 
     def _suspend(self, spec: CampaignSpec, reason: str) -> None:
         self.store.set_state(
@@ -4598,7 +4599,7 @@ class CampaignCoordinator:
                 if proposal.outcome == "failed" and self._retry(
                     spec, issue_id, self.store.issue(spec.campaign_id, issue_id),
                     proposal.failure_signal or "test_red",
-                ):
+                )[0]:
                     continue
                 reason = {
                     "blocked": "blocker", "host-unavailable": "host_unavailable",
@@ -4609,18 +4610,21 @@ class CampaignCoordinator:
 
             receipt = self._perform_step(spec, issue_id, attempt, step)
             if receipt.status != "completed":
-                if step == "review" and receipt.status == "blocked" and self._retry(
-                    spec, issue_id, self.store.issue(spec.campaign_id, issue_id),
-                    self.store.review_failure_signal(
-                        spec.campaign_id, issue_id, attempt,
-                    ),
-                ):
-                    continue
+                retry_reason = None
+                if step == "review" and receipt.status == "blocked":
+                    retried, retry_reason = self._retry(
+                        spec, issue_id, self.store.issue(spec.campaign_id, issue_id),
+                        self.store.review_failure_signal(
+                            spec.campaign_id, issue_id, attempt,
+                        ),
+                    )
+                    if retried:
+                        continue
                 reason = {
                     ("human-gate", "waiting"): "human_gate",
                     ("review", "blocked"): (
                         "review_not_counted"
-                        if self._last_retry_reason == "review_not_counted"
+                        if retry_reason == "review_not_counted"
                         else "review_blocking"
                     ),
                     ("merge", "unknown"): "merge_ambiguous",

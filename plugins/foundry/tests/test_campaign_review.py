@@ -1188,8 +1188,14 @@ def test_write_private_survives_a_lone_surrogate(tmp_path):
     assert target.read_bytes().decode("utf-8") == "a?b"
 
 
-def test_a_not_counted_verdict_suspends_the_issue_instead_of_correcting(env):
-    """PLP-408: the reviewer verdict is passed to the escalation; `not_counted` is a suspension."""
+def test_a_not_counted_escalation_action_suspends_the_issue_instead_of_correcting(env):
+    """PLP-408: the verdict file reaches the escalation; `not_counted` is a suspension.
+
+    The verdict is a real blocked one (`quality` `blocked`, a `fail`): `parse_result` refuses a
+    `mergeable` verdict with a criterion other than `pass`, so no campaign review can produce a
+    not-counted verdict. The action `not_counted` is simulated; the classification itself is
+    tested on `review_verdict_is_failed_attempt`.
+    """
     ticket = _blocked_ticket(env)
     env.world.escalation_action = "not_counted"
     decision = cc.Decision("correct", "APP-2", "review_blocked")

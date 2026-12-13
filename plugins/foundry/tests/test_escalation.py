@@ -5240,3 +5240,42 @@ def test_human_retry_after_technical_diagnostics_consumes_bound_review_proof(tmp
     status = store.status(issue)
     assert status["remediation_authorization"]["remaining_credits"] == 0
     assert status["consumption_audit"][-1]["blocking_proof"]["diff_hash"] == diff_hash
+
+
+def test_coordinator_request_is_refused_once_the_remediation_window_is_exhausted(tmp_path):
+    store = EscalationStore("owner/repo", state_dir=tmp_path)
+    _exhaust_remediation_window(store, "PLP-407")
+    before = store.status("PLP-407")
+    assert before["remediation_authorization"]["state"] == "exhausted"
+    assert before["halted"] is False
+
+    decision = store.record_coordinator_request(
+        "PLP-407", "implementer", "balanced", "cross-module change",
+    )
+    assert decision.action == "refused"
+    assert (decision.initial_tier, decision.final_tier) == ("apex", "apex")
+    assert "exhausted" in decision.reason
+    assert store.status("PLP-407") == before  # unchanged ledger, not halted
+
+
+def test_coordinator_request_is_not_applied_once_the_remediation_window_is_cancelled(tmp_path):
+    store = EscalationStore("owner/repo", state_dir=tmp_path)
+    _human_stop(store, "PLP-407", "implementer")
+    generation = store.status("PLP-407")["halt_generation"]
+    store.resume("PLP-407", "manual_retry_approved", generation, 1)
+    store.cancel_remediation("PLP-407", generation)
+    before = store.status("PLP-407")
+    assert before["remediation_authorization"]["state"] == "cancelled"
+    assert before["halted"] is True
+
+    decision = store.record_coordinator_request(
+        "PLP-407", "implementer", "balanced", "cross-module change",
+    )
+    # A cancelled window leaves the ticket halted, so the halted check answers first and the
+    # terminal decision is returned: this test does not reach the remediation-state refusal.
+    assert decision.action not in {"escalated", "refused"}
+    assert decision.final_tier == decision.initial_tier
+    after = store.status("PLP-407")
+    assert after == before
+    assert after["coordinator_request_audit"] == []
+    assert after["halt_generation"] == before["halt_generation"]
