@@ -24,8 +24,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Callable, Iterator, Protocol
+from typing import Callable, Iterator, Mapping, Protocol
 
+from foundry.escalation import review_verdict_is_failed_attempt
 from foundry.routing import LEVELS
 
 
@@ -766,9 +767,12 @@ class EscalationRetryAuthorizer:
             [EffectEnvelope], ReviewRemediationAuthorization | None
         ] | None = None,
         now_ms: Callable[[], int] | None = None,
+        review_verdict: Callable[[EffectEnvelope], Mapping | None] | None = None,
     ):
         self.store = escalation_store
         self.review_authorization = review_authorization
+        # PLP-408: the reviewer verdict of the blocked effect, when the host can supply it
+        self.review_verdict = review_verdict
         self.now_ms = now_ms or (lambda: int(time.time() * 1000))
 
     def authorize(
@@ -776,10 +780,19 @@ class EscalationRetryAuthorizer:
     ) -> RetryDecision:
         if signal not in RETRY_SIGNALS or current_tier not in LEVELS:
             raise CampaignError("signal retry hors politique existante")
+        verdict = (
+            self.review_verdict(envelope)
+            if signal in {"review_blocking", "review_blocking_after_fix"}
+            and self.review_verdict is not None else None
+        )
+        # a verdict that is not a failed attempt consumes no authorization: the store decides
+        not_covered_only = (
+            verdict is not None and not review_verdict_is_failed_attempt(verdict)
+        )
         authorization = (
             self.review_authorization(envelope)
             if signal == "review_blocking" and self.review_authorization is not None
-            else None
+            and not not_covered_only else None
         )
         if authorization is not None:
             if (
@@ -821,9 +834,10 @@ class EscalationRetryAuthorizer:
                 result["audit_digest"], result["action"],
                 result.get("authorization_digest") if result["allowed"] else None,
             )
+        extra = {} if verdict is None else {"review_verdict": verdict}
         decision = self.store.record_failure(
             envelope.issue_id, "implementer", signal, current_tier,
-            idempotency_key=envelope.effect_id, authorization_aware=True,
+            idempotency_key=envelope.effect_id, authorization_aware=True, **extra,
         )
         if (not hasattr(decision, "to_dict")
                 or decision.final_tier not in LEVELS
@@ -831,6 +845,11 @@ class EscalationRetryAuthorizer:
                 or LEVELS.index(decision.final_tier) < LEVELS.index(current_tier)
                 or LEVELS.index(decision.final_tier) < LEVELS.index(decision.initial_tier)):
             raise CampaignError("décision d'escalade existante invalide")
+        if decision.action == "not_counted":
+            # PLP-408: not a failed attempt: no relaunch, no credit; the issue is suspended
+            return RetryDecision(
+                False, decision.final_tier, _digest(decision.to_dict()), "review_not_counted",
+            )
         allowed = (
             decision.action == "remediation_continued"
             and not decision.human_required
@@ -3638,6 +3657,7 @@ class CampaignCoordinator:
         self.lease_ms = lease_ms
         self._lease_id: str | None = None
         self._lease_expires_at = 0
+        self._last_retry_reason: str | None = None
 
     def request_pause(self, campaign_id: str) -> None:
         self.store.request_control(campaign_id, "pause-requested", now_ms=self.now_ms())
@@ -4535,6 +4555,7 @@ class CampaignCoordinator:
     def _retry(
         self, spec: CampaignSpec, issue_id: str, issue_row: dict, signal: str,
     ) -> bool:
+        self._last_retry_reason = None
         if issue_row["attempt"] >= spec.max_attempts_per_issue:
             return False
         self._control_before_effect(spec)
@@ -4549,6 +4570,7 @@ class CampaignCoordinator:
         decision = self.pipeline.authorize_retry(envelope, signal, current_tier)
         if not isinstance(decision, RetryDecision):
             raise CampaignError("décision retry provider invalide")
+        self._last_retry_reason = decision.reason
         return self.store.apply_retry_decision(
             envelope, decision, current_tier=current_tier,
         )
@@ -4596,7 +4618,11 @@ class CampaignCoordinator:
                     continue
                 reason = {
                     ("human-gate", "waiting"): "human_gate",
-                    ("review", "blocked"): "review_blocking",
+                    ("review", "blocked"): (
+                        "review_not_counted"
+                        if self._last_retry_reason == "review_not_counted"
+                        else "review_blocking"
+                    ),
                     ("merge", "unknown"): "merge_ambiguous",
                 }.get((step, receipt.status))
                 if reason is None:

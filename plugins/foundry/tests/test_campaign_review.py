@@ -1186,3 +1186,16 @@ def test_write_private_survives_a_lone_surrogate(tmp_path):
     target = tmp_path / "x.txt"
     cr._write_private(target, "a\ud800b")
     assert target.read_bytes().decode("utf-8") == "a?b"
+
+
+def test_a_not_counted_verdict_suspends_the_issue_instead_of_correcting(env):
+    """PLP-408: the reviewer verdict is passed to the escalation; `not_counted` is a suspension."""
+    ticket = _blocked_ticket(env)
+    env.world.escalation_action = "not_counted"
+    decision = cc.Decision("correct", "APP-2", "review_blocked")
+    plan = cr.plan_correct(env.runtime, decision, "APP-1", ticket, env.kwargs["attempts"],
+                           env.tracker, None)
+    assert plan == {"suspend": ("review_not_counted", {})}
+    signal, = _escalations(env)
+    verdict_file = Path(signal[signal.index("--review-verdict-file") + 1])
+    assert json.loads(verdict_file.read_text())["quality"] == "blocked"

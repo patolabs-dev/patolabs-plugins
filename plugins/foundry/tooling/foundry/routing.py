@@ -3104,6 +3104,12 @@ def main(
         "--repository",
         help="namespace du dépôt de review ; par défaut, identité du root Git",
     )
+    escalation_failure.add_argument(
+        "--review-verdict-file", metavar="PATH",
+        help=("JSON du verdict reviewer (outcomes[].verdict, quality), pour review_blocking "
+              "et review_blocking_after_fix : un verdict sans fail/contradicted avec quality "
+              "mergeable n'enregistre rien (action not_counted) ; il reste bloquant pour la fusion"),
+    )
     escalation_failure.add_argument("--root")
     escalation_legacy_attest = escalation_actions.add_parser(
         "attest-legacy-blocking-proof",
@@ -3135,6 +3141,18 @@ def main(
     escalation_request.add_argument("role", choices=tuple(ROLE_DEFAULTS))
     escalation_request.add_argument("--current-tier", required=True, choices=LEVELS)
     escalation_request.add_argument("--root")
+    escalation_coordinator = escalation_actions.add_parser(
+        "coordinator-request",
+        help="relève l'implementer d'un tier au lancement, sur motif écrit du coordinateur",
+    )
+    escalation_coordinator.add_argument("issue")
+    escalation_coordinator.add_argument("role", choices=("implementer",))
+    escalation_coordinator.add_argument("--current-tier", required=True, choices=LEVELS)
+    escalation_coordinator.add_argument(
+        "--reason", required=True,
+        help="motif écrit, une ligne, 300 caractères au plus ; ne jamais y mettre de secret",
+    )
+    escalation_coordinator.add_argument("--root")
     escalation_verdict = escalation_actions.add_parser(
         "verdict", help="journalise une demande humaine explicitement catégorisée",
     )
@@ -3498,6 +3516,18 @@ def main(
                 payload = store.cancel_remediation(args.issue, args.halt_generation)
                 human_required = False
             elif args.escalation_action == "failure":
+                review_verdict = None
+                if args.review_verdict_file is not None:
+                    try:
+                        review_verdict = json.loads(
+                            Path(args.review_verdict_file).read_text(encoding="utf-8")
+                        )
+                    except (OSError, ValueError) as exc:
+                        raise RoutingConfigError(
+                            f"verdict de review illisible '{args.review_verdict_file}'."
+                        ) from exc
+                    if review_verdict is None:  # JSON null must not mean "no verdict"
+                        review_verdict = {}
                 validated_blocking_proof = None
                 if args.kind == "review_blocking_after_fix":
                     if args.root is None or args.base is None:
@@ -3537,6 +3567,7 @@ def main(
                     idempotency_key=args.idempotency_key,
                     authorization_aware=True,
                     validated_blocking_proof=validated_blocking_proof,
+                    review_verdict=review_verdict,
                 )
                 payload = decision.to_dict()
                 human_required = decision.human_required
@@ -3628,6 +3659,12 @@ def main(
                     root=args.root, base=args.base,
                 )
                 human_required = False
+            elif args.escalation_action == "coordinator-request":
+                decision = store.record_coordinator_request(
+                    args.issue, args.role, args.current_tier, args.reason,
+                )
+                payload = decision.to_dict()
+                human_required = decision.human_required
             else:
                 decision = store.record_explicit_request(
                     args.issue, args.role, args.current_tier,

@@ -54,6 +54,21 @@ contains a listed signal (`security`, `data_migration`, `concurrency`, `public_a
 `routing escalation risk` and use the returned floor for the first spawn. Never infer a
 risk silently from agent confidence.
 
+Optional coordinator request (PLP-ADR-0068, `docs/model-routing.md` "Coordinator tier request"),
+for Claude Code and Codex alike: before the first spawn of the implementer, when the
+issue's own content shows a difficulty the `balanced` tier is unlikely to handle (for example
+a change across several modules or a large estimate), the coordinator may raise the implementer
+by one tier, never more, with a written one-line reason and no secret:
+
+```bash
+python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" routing escalation coordinator-request <ISSUE-ID> implementer --current-tier <SELECTED-TIER> --reason "<WRITTEN-REASON>"
+```
+
+It is never required and is made at most once per issue, by this skill or by the other one. It
+counts in the two-escalation ceiling of the issue; a decision with `action=refused` (request
+already made, ceiling reached, apex, or active remediation window) changes nothing and does not stop the ticket: launch at the
+current tier. Use the returned floor for the spawn.
+
 Under Claude Code, invoke the logical `foundry:eiffel` agent exactly once and let
 the routing hook resolve its model/effort. Its prompt is a bounded task packet, not the
 conversation history. Put `FOUNDRY_ROUTE_REQUEST={"issue":"<ISSUE-ID>"}` on its first
@@ -132,8 +147,10 @@ alter retry, escalation, gates, results, tracker actions, or provider invocation
 
 ## 3. Deterministic escalation loop
 
-After a delegated attempt, **only** a conclusively red test run or blocking review
-verdict may increment the counter:
+After a delegated attempt, **only** a conclusively red test run or a blocking review
+verdict that is a failed attempt (a `fail` or `contradicted` criterion, or `quality` other
+than `mergeable`; see `foundry:review-pr`, which passes the verdict with
+`--review-verdict-file <PATH>` to `routing escalation failure`) may increment the counter:
 
 ```bash
 python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" routing escalation failure <ISSUE-ID> implementer --kind test_red --current-tier <SELECTED-TIER> --idempotency-key <STABLE-FAILURE-ID>

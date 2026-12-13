@@ -307,8 +307,13 @@ reviewer itself) through `routing escalation failure <ISSUE-ID> <CORRECTION-ROLE
 The exact same review replay must reuse that stable identifier. If this was the review of an
 attempted correction, use `review_blocking_after_fix` with the same immutable
 `--root <ROOT> --base <BASE-SHA>` coordinates used by the review proof; Foundry rechecks
-that the proof is terminal and blocked before consuming a credit. A non-blocking verdict does not
-touch escalation state. Stop immediately if the deterministic decision reports
+that the proof is terminal and blocked before consuming a credit. Add
+`--review-verdict-file <PATH>` (the reviewer's JSON verdict object) to that command: a blocking
+verdict made only of `not_covered` criteria (every outcome `pass` or `not_covered`) with `quality`
+= `mergeable` returns `action=not_counted`, records no failure against the implementer and
+consumes no escalation or remediation credit; it still blocks merge. Any `fail` or
+`contradicted` outcome, or a `quality` other than `mergeable`, is recorded as before. A
+non-blocking verdict does not touch escalation state. Stop immediately if the deterministic decision reports
 `human_required=true`. A `technical_blocked` result stays fail-closed for campaign
 effects and follows the bounded local diagnostic path; it is not a human-only verdict.
 Continue a correction loop only if that command's JSON (not the review prose) reports

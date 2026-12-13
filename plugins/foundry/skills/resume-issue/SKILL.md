@@ -63,6 +63,21 @@ diff, unchecked AC), and the single next action. Then CONTINUE the work — that
 point of this skill. Ask only if the reconstruction contradicts itself (e.g. branch
 missing, notes say done but AC unchecked).
 
+Optional coordinator request (PLP-ADR-0068, `docs/model-routing.md` "Coordinator tier request"),
+for Claude Code and Codex alike: before the next spawn of the implementer, when the
+issue's own content shows a difficulty the `balanced` tier is unlikely to handle (for example
+a change across several modules or a large estimate), the coordinator may raise the implementer
+by one tier, never more, with a written one-line reason and no secret:
+
+```bash
+python3 "$(test -n "${CLAUDE_PLUGIN_ROOT}" && printf %s "${CLAUDE_PLUGIN_ROOT}" || printf %s "<foundry-root>")/tooling/foundry_cli.py" routing escalation coordinator-request <ISSUE-ID> implementer --current-tier <SELECTED-TIER> --reason "<WRITTEN-REASON>"
+```
+
+It is never required and is made at most once per issue, by this skill or by the other one. It
+counts in the two-escalation ceiling of the issue; a decision with `action=refused` (request
+already made, ceiling reached, apex, or active remediation window) changes nothing and does not stop the ticket: launch at the
+current tier. Use the returned floor for the spawn.
+
 If implementation remains, Claude Code invokes `foundry:eiffel` exactly once with
 a bounded packet containing the literal `Goal:`, `Inputs:`, `Constraints:`, and
 `Done when:` sections, preceded by

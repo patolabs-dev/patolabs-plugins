@@ -264,7 +264,8 @@ def _routing(self, argv, cwd, ok):
         return ok(json.dumps({"proof_id": self.proof_id}))
     if verb == "escalation":
         self.escalations = getattr(self, "escalations", []) + [argv]
-        out = {"human_required": self.human_required, "action": "escalated",
+        out = {"human_required": self.human_required,
+               "action": getattr(self, "escalation_action", "escalated"),
                "final_tier": "frontier"}
         return SimpleNamespace(returncode=2 if self.human_required else 0,
                                stdout=json.dumps(out), stderr="")
