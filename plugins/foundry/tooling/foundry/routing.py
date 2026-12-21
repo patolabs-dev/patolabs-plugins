@@ -1075,15 +1075,32 @@ class ReviewDeduplicator:
         return claimed_head
 
     @contextmanager
-    def _locked(self):
-        self.directory.mkdir(parents=True, exist_ok=True)
+    def _locked(self, *, readonly: bool = False):
         lock_path = self.directory / ".ledger.lock"
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        if readonly:
+            try:
+                fd = os.open(lock_path, os.O_RDONLY)
+            except OSError as exc:
+                raise RoutingConfigError(
+                    "verrou de review existant illisible ; refus fermé."
+                ) from exc
+        else:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH if readonly else fcntl.LOCK_EX)
+            except OSError as exc:
+                if readonly:
+                    raise RoutingConfigError(
+                        "verrou de lecture de review inaccessible ; refus fermé."
+                    ) from exc
+                raise
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
     @staticmethod
@@ -2737,10 +2754,9 @@ def claimed_review_diff(
     coordinates = ReviewDeduplicator._validate_coordinates({
         "root": str(Path(root).resolve()), "base": base,
     })
-    # Retain the lock through every read that authorizes emitted bytes.  A
-    # recovery cannot replace the owner between the capability check and
-    # ``git diff`` while an old reviewer is still receiving output.
-    with deduplicator._locked():
+    # Hold the shared lock on the writer's existing inode until emission
+    # completes. A recovery still requires the exclusive lock.
+    with deduplicator._locked(readonly=True):
         _, record = deduplicator._record_for(expected_hash)
         deduplicator._assert_active_generation(record, claim_id)
         deduplicator._assert_coordinates(record, coordinates)

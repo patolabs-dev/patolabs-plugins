@@ -73,11 +73,13 @@ and writes/network remain forbidden (`examples/codex-reviewer.toml`).
 
 The template deliberately inherits sandbox configuration. OpenAI's
 [custom agent configuration](https://learn.chatgpt.com/docs/agent-configuration/subagents)
-documents `sandbox_mode = "read-only"` and inheritance of omitted keys. Such a native
-sandbox may deny the existing ledger lock; compatibility of that lock path is unknown
-until observed on the host. The shipped template is prompt discipline, not proof of
-native sandbox or tool enforcement. If the host refuses the verifier or its lock, stop
-and report the limitation. Never fall back to an unverified diff. No installed custom
+documents `sandbox_mode = "read-only"` and inheritance of omitted keys. The three premerge readers use the same existing ledger lock in shared,
+read-only mode and hold it through output (`routing.py::claimed_review_diff`,
+`ReviewDeduplicator._locked`, PLP-429). Ledger mutations continue to take the
+exclusive lock on that file. A missing or unreadable lock is not created by a
+reader. The shipped template is prompt discipline, not proof of native sandbox or
+tool enforcement. If the host refuses the verifier or its lock, stop and report
+the limitation. Never fall back to an unverified diff. No installed custom
 role or cache is changed by generating Claude profiles.
 
 The disposable procedure in `tests/test_review_queries.py` routes a real Claude
