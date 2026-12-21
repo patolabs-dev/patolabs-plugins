@@ -1,0 +1,153 @@
+"""PLP-414: fixture results never enable a campaign provider."""
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+TOOLING = Path(__file__).resolve().parents[1] / "tooling"
+sys.path.insert(0, str(TOOLING))
+
+from foundry.campaign_codex import (  # noqa: E402
+    MAX_PROPOSAL_BYTES,
+    PERMISSIONS,
+    REQUIRED_OBSERVATIONS,
+    qualify_fixture,
+)
+
+SESSION_ID = "00000000-0000-4000-8000-000000000001"
+OPERATION_ID = "00000000-0000-4000-8000-000000000002"
+WORKTREE_ID = "00000000-0000-4000-8000-000000000003"
+
+
+def trace(proposal="synthetic result", session_id=SESSION_ID):
+    return "".join(json.dumps(event) + "\n" for event in (
+        {"type": "thread.started", "thread_id": session_id},
+        {"type": "turn.started"},
+        {"type": "item.completed", "item": {
+            "id": "item_0", "type": "agent_message", "text": proposal,
+        }},
+        {"type": "turn.completed", "usage": {
+            "input_tokens": 9, "cached_input_tokens": 4, "output_tokens": 3,
+        }},
+    ))
+
+
+def fixture():
+    binding = {"operation_id": OPERATION_ID, "worktree_id": WORKTREE_ID, "base_sha": "a" * 40}
+    return {
+        "observations": {**dict.fromkeys(REQUIRED_OBSERVATIONS, "verified"),
+                         "permission_mode": PERMISSIONS},
+        "binding": binding,
+        "prior_receipt": {"binding": copy.deepcopy(binding), "session_id": SESSION_ID},
+        "trace": trace(),
+        "bounds": {"deadline_ms": 1000, "elapsed_ms": 200, "token_ceiling": 12, "exit_code": 0},
+    }
+
+
+class CampaignCodexTests(unittest.TestCase):
+    def assert_no_effect(self, result):
+        self.assertIs(result["adapter_enabled"], False)
+        self.assertIs(result["launch"], False)
+        self.assertIsNone(result["fallback"])
+        self.assertNotIn("synthetic result", json.dumps(result))
+
+    def test_exact_session_proposal_only_and_no_enablement(self):
+        raw = fixture()
+        result = qualify_fixture(raw)
+        self.assert_no_effect(result)
+        self.assertEqual(result["status"], "fixture_passed")
+        self.assertEqual(result["runtime_evidence"], "unknown")
+        self.assertEqual(result["session_match"], "exact")
+        self.assertEqual(result["receipt"], raw["prior_receipt"])
+
+    def test_initial_session_is_only_a_fixture(self):
+        raw = fixture()
+        raw["prior_receipt"] = None
+        result = qualify_fixture(raw)
+        self.assert_no_effect(result)
+        self.assertEqual(result["session_match"], "new_fixture")
+
+    def test_each_unknown_or_unavailable_observation_blocks(self):
+        for check in REQUIRED_OBSERVATIONS:
+            for value in (None, "unavailable"):
+                with self.subTest(check=check, value=value):
+                    raw = fixture()
+                    raw["observations"][check] = value
+                    result = qualify_fixture(raw)
+                    self.assert_no_effect(result)
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertEqual(result["reason"], check + (
+                        "_unavailable" if value == "unavailable" else "_unknown"
+                    ))
+
+    def test_different_session_worktree_base_operation_or_last_cannot_resume(self):
+        for field in ("session_id", "worktree_id", "base_sha", "operation_id"):
+            raw = fixture()
+            target = raw["prior_receipt"]
+            if field == "session_id":
+                target[field] = "--last"
+            else:
+                target["binding"][field] = "different"
+            result = qualify_fixture(raw)
+            self.assert_no_effect(result)
+            self.assertEqual(result["reason"], "resume_identity_unproven")
+        raw = fixture()
+        raw["trace"] = trace(session_id=WORKTREE_ID)
+        self.assertEqual(qualify_fixture(raw)["reason"], "native_trace_unproven")
+
+    def test_no_tool_side_effect_or_ambiguous_eof_is_accepted(self):
+        for bad in (
+            lambda s: s.replace('"agent_message"', '"command_execution"'),
+            lambda s: s.rstrip(),
+            lambda s: s + s.splitlines(keepends=True)[-1],
+            lambda s: s.replace('"turn.completed"', '"turn.failed"'),
+            lambda s: s.replace('"input_tokens": 9', '"input_tokens": true'),
+            lambda s: s.replace('"input_tokens": 9', '"input_tokens": 8, "input_tokens": 9'),
+            lambda s: s.replace('"cached_input_tokens": 4', '"cached_input_tokens": 99'),
+            lambda s: trace("a" * (MAX_PROPOSAL_BYTES + 1)),
+        ):
+            raw = fixture()
+            raw["trace"] = bad(raw["trace"])
+            result = qualify_fixture(raw)
+            self.assert_no_effect(result)
+            self.assertEqual(result["reason"], "native_trace_unproven")
+
+    def test_timeout_failed_exit_and_missing_or_exceeded_quota_never_retry(self):
+        for key, value, reason in (
+            ("elapsed_ms", 1000, "process_not_successful"),
+            ("exit_code", 1, "process_not_successful"),
+            ("token_ceiling", False, "limits_unproven"),
+            ("token_ceiling", 11, "quota_exceeded"),
+        ):
+            with self.subTest(key=key):
+                raw = fixture()
+                raw["bounds"][key] = value
+                result = qualify_fixture(raw)
+                self.assert_no_effect(result)
+                self.assertEqual(result["reason"], reason)
+
+    def test_entrypoint_reports_exit_status_without_external_effects(self):
+        for available in (True, False):
+            with self.subTest(available=available), TemporaryDirectory() as root:
+                file = Path(root) / "fixture.json"
+                raw = fixture()
+                if not available:
+                    raw["observations"]["quota_limit"] = "unavailable"
+                file.write_text(json.dumps(raw), encoding="utf-8")
+                run = subprocess.run(
+                    [sys.executable, "-m", "foundry.campaign_codex", "--fixture", str(file)],
+                    cwd=TOOLING, capture_output=True, check=False,
+                )
+                self.assertEqual(run.returncode, 0 if available else 2, run.stderr)
+                result = json.loads(run.stdout)
+                self.assert_no_effect(result)
+                self.assertEqual(result["status"], "fixture_passed" if available else "blocked")
+
+
+if __name__ == "__main__":
+    unittest.main()

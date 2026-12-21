@@ -1,0 +1,20 @@
+# PLP-414: proposal-only Codex qualification
+
+Status: fixture qualification only. The campaign adapter stays inactive
+(`tooling/foundry/campaign_codex.py::qualify_fixture`). The coordinator keeps
+its existing authority and gates (FOUNDRY-ADR-0013; see
+`tooling/foundry/campaign_coordinator.py`).
+
+| Control | Fixture assertion | Native evidence |
+| --- | --- | --- |
+| Authentication | Missing or unavailable observation blocks. | `codex login status` reports a ChatGPT login; access to a campaign turn is unknown. |
+| Permissions | Only the expected proposal-only permission label is accepted. | `codex exec --help` advertises `--sandbox read-only`; effective permissions and network/credential isolation for a campaign turn are unknown. |
+| Worktree scope and resume | The receipt binds operation, worktree, base and exact session to the observed thread start. Missing or changed evidence blocks. | `codex exec resume --help` accepts a session UUID. No native launch or resume was attempted; worktree confinement on resume is unknown. |
+| Execution and quota | Missing limits, exhausted deadline, failed exit or excess observed usage block. | `codex exec --help` exposes no spend ceiling. Post-turn token counts do not enforce a pre-effect quota. Native enforcement is unknown. |
+| Output | Proposed text is represented by its digest; tool events, duplicate terminal events and ambiguous end of stream are rejected. | The fixture parser is deliberately narrower than the general JSONL stream and does not attest a runtime boundary. |
+
+Fixture assertions refer to `tooling/foundry/campaign_codex.py::qualify_fixture`
+and `::_trace`; the executable cases are in `tests/test_campaign_codex.py`.
+No paid invocation, provider fallback, tracker write, PR operation, deployment
+or global setting is exposed by this qualifier (`::main` and
+`::qualify_fixture`). A fixture pass is not approval to turn on an adapter.
