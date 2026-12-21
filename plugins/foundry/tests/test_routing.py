@@ -2474,3 +2474,48 @@ def test_pinned_codex_reviewer_cannot_be_escalated_to_apex(pinned_reviewer):
         pinned_reviewer.resolve(
             "reviewer", "codex", minimum_tier="apex", available_models={"gpt-6.2-sol"},
         )
+
+
+def test_pinned_codex_reviewer_preview_does_not_authorize_resolution(pinned_reviewer):
+    route = pinned_reviewer.preview("reviewer", "codex")
+    assert (route.model, route.effort) == ("gpt-6.2-sol", "high")
+    assert not route.availability_probed
+    assert [warning.code for warning in route.warnings] == ["REVIEWER_AVAILABILITY_UNVERIFIED"]
+
+    with pytest.raises(TypeError, match="_preview_only"):
+        pinned_reviewer.resolve("reviewer", "codex", _preview_only=True)
+    with pytest.raises(RoutingUnavailableError, match="observation explicite"):
+        pinned_reviewer.resolve("reviewer", "codex")
+
+
+@pytest.mark.parametrize("roster", [[], ["--available-model", "gpt-6.1-sol"]])
+def test_pinned_codex_reviewer_cli_resolve_does_not_reuse_preview(pinned_reviewer, capsys, roster):
+    main(["show", "--host", "codex", "--root", str(pinned_reviewer.root)])
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as exc:
+        main(["resolve", "reviewer", "--host", "codex", "--root", str(pinned_reviewer.root), *roster])
+    assert "épinglé" in str(exc.value)
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("omitted", ["claim", "claim_id", "base"])
+def test_pinned_codex_reviewer_spawn_plan_still_requires_exact_claim_identity(
+    pinned_reviewer, omitted,
+):
+    from foundry.routing_facades import codex_spawn_plan
+
+    claim = {
+        "diff_hash": "f" * 64, "should_run": True, "state": "in_progress",
+        "generation": 1, "claim_id": "a" * 64,
+        **_review_coordinates(pinned_reviewer.root),
+    }
+    if omitted != "claim":
+        del claim[omitted]
+
+    with pytest.raises(RoutingConfigError):
+        codex_spawn_plan(
+            "reviewer", "Goal:\nReview.\nInputs:\nDiff.\nConstraints:\nRead only.\nDone when:\nVerdict.",
+            root=pinned_reviewer.root, available_models={"gpt-6.2-sol"},
+            review_claim=None if omitted == "claim" else claim, _observe=False,
+        )
