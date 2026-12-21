@@ -251,3 +251,47 @@ unrecognized ambient credential. Only the pull worker can claim/heartbeat and ap
 command events. The outer campaign identity is atomically journaled before any child
 effect, and every trusted primitive or proposal is journaled under deterministic
 campaign/issue/attempt/work coordinates.
+
+## Réveiller une seule commande après recette
+
+Sur le poste authentifié du développeur (AGENTS.md R6), après le reçu explicite
+de `campaign-gate`, la planification locale peut lancer :
+
+```bash
+python3 tooling/foundry_cli.py command-worker DEVHUB \
+  --worker-id foundry-worker-1 \
+  --root /absolute/trusted/project/root \
+  --authority-dir /absolute/private/authority-snapshots \
+  --resume-command command-123
+```
+
+L’option est un indice de réveil, pas une approbation. `CommandWorker.resume_command`
+ne choisit ni la commande par défaut, ni un ticket, ni une branche : il exige l’ID
+exact du projet et le reçu local `effect-proven` lié à son empreinte approuvée.
+Le worker réutilise `CommandWorker._execute` et les garde-fous du fournisseur ; ni
+le corps d’un signal, ni une projection étrangère, ni la seule présence d’un
+identifiant ne peuvent enregistrer une validation humaine. La recette reste liée
+aux preuves de revue et CI et au HEAD courant (`FoundryPrimitiveRunner.human_gate`,
+`FoundryPrimitiveRunner.merge_issue`).
+
+Le réveil fait au plus deux passes pour cet effet : une passe sur `paused`, qui peut
+publier le fait `running`, puis une seconde seulement si un nouveau GET confirme
+`running` sur la même commande. Timeout du readback, pause, résultat ambigu ou bail
+tenu par un autre worker n’autorisent pas une seconde passe. Un rejeu terminal
+observe seulement la clôture. Sans l’option, le scan borné intact
+(`CommandWorker.run_once`) reste le filet en cas de perte du signal.
+
+La sortie JSON ciblée comporte `wake_started_at`, `wake_observed_at` (millisecondes
+UTC) et `outcomes` (`command_runtime.main`). Le délai de reprise se mesure entre
+l’événement du reçu humain et le fait `running` du journal DevHub ; ne pas mesurer
+le délai à partir de la seule fin du processus, qui peut inclure la CI ou d’autres
+étapes. La commande ne fournit ni service de notification ni hôte permanent. Si
+le Mac est indisponible, la preuve et la commande restent en attente jusqu’au
+retour du worker qualifié, ou d’un autre hôte explicitement qualifié pour cet
+exécuteur ; un objectif de deux minutes hors CI doit être validé sur ce dernier
+trajet, pas déduit du test local.
+
+Essai synthétique de l’entrée de commande et du redémarrage du worker :
+`tests/test_devhub_command_worker.py::test_command_worker_cli_wake_uses_unchanged_ledger_and_timestamps`
+et `::test_targeted_wake_after_restart_confirms_running_before_next_effect`.
+Aucun runner réel ni déploiement n’est invoqué par ces essais.

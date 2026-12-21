@@ -2043,3 +2043,154 @@ def test_restart_reconciles_terminal_effect_after_authority_expiry_without_provi
     assert [event[2:] for event in client.launch_events] == [
         ("accepted", None, None), ("running", None, None), ("completed", 120, 2_000),
     ]
+
+
+def _record_suspended_wake(tmp_path, item, *, phase="effect-proven"):
+    store = ReceiptStore(tmp_path / "receipts.sqlite3")
+    store.record(
+        item, _binding_digest(item), phase, lease_id="old-lease",
+        effect=EffectReceipt(item.id, "paused", DIGEST_A, 0, 0), now_ms=9_000,
+    )
+
+
+class WakeProvider(FakeProvider):
+    """Two distinct phases of an already-engaged provider effect."""
+
+    def resume(self, item, receipt, authorization, *, heartbeat, reconcile_capacity):
+        reconcile_capacity(self.observe(item))
+        self.resumes += 1
+        status = "running" if item.state == "paused" else "completed"
+        return replace(receipt, status=status)
+
+
+def test_targeted_wake_after_restart_confirms_running_before_next_effect(tmp_path):
+    item = command(state="paused")
+    _record_suspended_wake(tmp_path, item)
+    client = FakeClient(item)
+    provider = WakeProvider()
+
+    # Reconstruction uses the same durable receipt store; no wake state in memory.
+    first = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+    retry = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+
+    assert [o.status for o in first] == ["running", "completed"]
+    assert [(o.status, o.detail) for o in retry] == [
+        ("completed", "terminal_observed"),
+    ]
+    assert [event[2] for event in client.launch_events] == ["running", "completed"]
+    assert provider.resumes == 2
+    assert provider.launches == 0
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"state": "pause-requested"}, "wake_not_actionable"),
+    ({"state": "cancel-requested"}, "wake_not_actionable"),
+    ({"state": "unknown"}, "wake_not_actionable"),
+    ({"projection_stale": True}, "wake_not_actionable"),
+    ({"policy_digest": DIGEST_B}, "wake_effect_unproven"),
+    ({"project": "TOOLS"}, "wake_scope_mismatch"),
+    ({"id": "command-2"}, "wake_scope_mismatch"),
+    ({"scheduled_for": 11_000}, "wake_not_due"),
+    ({"lease": CommandLease("lease-2", "worker-2", 30_000, 9_000)}, "wake_lease_held"),
+])
+def test_wake_limits_scope_before_any_claim(tmp_path, changes, reason):
+    item = command(state="paused", scheduled_for=changes.get("scheduled_for"))
+    _record_suspended_wake(tmp_path, item)
+    client = FakeClient(replace(item, **changes))
+    provider = WakeProvider()
+    result = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+    assert [o.detail for o in result] == [reason]
+    assert client.claim_calls == client.heartbeat_calls == provider.resumes == 0
+    assert provider.launches == 0
+
+
+def test_wake_never_starts_an_unproven_effect(tmp_path):
+    item = command(state="paused")
+    client = FakeClient(item)
+    provider = WakeProvider()
+    result = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+    assert [o.detail for o in result] == ["wake_effect_unproven"]
+    assert client.claim_calls == provider.launches == provider.resumes == 0
+
+
+def test_irrelevant_wake_leaves_unchanged_gate_paused(tmp_path):
+    item = command(state="paused")
+    _record_suspended_wake(tmp_path, item)
+    client = FakeClient(item)
+    provider = FakeProvider(resume_result=EffectReceipt(item.id, "paused", DIGEST_A, 0, 0))
+    result = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+    assert [o.status for o in result] == ["paused"]
+    assert client.launch_events == []
+    assert provider.resumes == 1
+    assert provider.launches == 0
+
+
+@pytest.mark.parametrize("stale_readback", [False, True])
+def test_wake_has_no_second_effect_without_running_readback(tmp_path, stale_readback):
+    class GapClient(FakeClient):
+        def get_command(self, command_id):
+            item = super().get_command(command_id)
+            if item.state == "running":
+                if stale_readback:
+                    return replace(item, state="paused")
+                raise DevHubCommandTransportError("GET", "/commands", None, "command_unavailable_service")
+            return item
+
+    item = command(state="paused")
+    _record_suspended_wake(tmp_path, item)
+    client = GapClient(item)
+    provider = WakeProvider()
+    result = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+    assert [o.status for o in result] == ["running", "deferred"]
+    assert [event[2] for event in client.launch_events] == ["running"]
+    assert provider.resumes == 1
+    assert provider.launches == 0
+
+
+def test_lost_wake_falls_back_to_two_normal_scans(tmp_path):
+    item = command(state="paused")
+    _record_suspended_wake(tmp_path, item)
+    client = FakeClient(item)
+    provider = WakeProvider()
+    for expected in ("running", "completed"):
+        assert [o.status for o in worker(tmp_path, client, provider).run_once(item.project)] == [expected]
+    assert provider.resumes == 2
+    assert provider.launches == 0
+
+
+def test_command_worker_cli_wake_uses_unchanged_ledger_and_timestamps(tmp_path, monkeypatch, capsys):
+    from foundry import command_runtime
+
+    item = command(state="paused")
+    state = tmp_path / "command-worker" / item.project
+    state.mkdir(parents=True)
+    _record_suspended_wake(state, item)
+    client = FakeClient(item)
+    provider = WakeProvider()
+    monkeypatch.setattr(command_runtime, "DevHubCommandClient", lambda: client)
+    monkeypatch.setattr(command_runtime, "CampaignCommandEffectProvider", lambda *a, **k: provider)
+    monkeypatch.setattr(command_runtime.time, "time", lambda: 10)
+
+    command_runtime.main([
+        item.project, "--worker-id", "worker-1", "--root", str(tmp_path),
+        "--authority-dir", str(tmp_path), "--state-dir", str(tmp_path),
+        "--resume-command", item.id,
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["wake_started_at"] == payload["wake_observed_at"] == 10_000
+    assert [r["status"] for r in payload["outcomes"]] == ["running", "completed"]
+    assert provider.launches == 0
+
+
+def test_command_worker_cli_rejects_bad_wake_before_opening_state(tmp_path):
+    from foundry import command_runtime
+
+    with pytest.raises(SystemExit) as exc:
+        command_runtime.main([
+            "../OTHER", "--worker-id", "worker-1", "--root", str(tmp_path),
+            "--authority-dir", str(tmp_path), "--state-dir", str(tmp_path),
+            "--resume-command", "command-1",
+        ])
+    assert exc.value.code == 2
+    assert list(tmp_path.iterdir()) == []

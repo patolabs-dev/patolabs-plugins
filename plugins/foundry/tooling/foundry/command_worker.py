@@ -2663,6 +2663,63 @@ class CommandWorker:
             if not session._stop.is_set():
                 session.stop()
 
+    def resume_command(self, project: str, command_id: str) -> tuple[WorkerOutcome, ...]:
+        """Wake one previously engaged command without conveying approval authority."""
+        if not isinstance(project, str) or re.fullmatch(r"[A-Z][A-Z0-9]{1,15}", project) is None:
+            raise ValueError("projet worker Foundry invalide")
+        if not isinstance(command_id, str) or _IDENTIFIER.fullmatch(command_id) is None:
+            raise ValueError("identité commande Foundry invalide")
+
+        outcomes: list[WorkerOutcome] = []
+        binding: str | None = None
+        for expected_running in (False, True):
+            try:
+                command = self.client.get_command(command_id)
+                if command.id != command_id or command.project != project:
+                    outcomes.append(WorkerOutcome(command_id, "refused", "wake_scope_mismatch"))
+                    break
+                if command.terminal:
+                    outcomes.append(WorkerOutcome(command_id, command.state, "terminal_observed"))
+                    break
+                if (command.projection_stale or command.state not in {"paused", "running"}
+                        or (expected_running and command.state != "running")):
+                    outcomes.append(WorkerOutcome(command_id, "deferred", "wake_not_actionable"))
+                    break
+                current_binding = _binding_digest(command)
+                durable = self.store.get(command_id)
+                if (durable is None or durable.phase != "effect-proven"
+                        or durable.binding_digest != current_binding
+                        or (binding is not None and current_binding != binding)
+                        or durable.effect is None
+                        or durable.effect.status not in {"paused", "running"}):
+                    outcomes.append(WorkerOutcome(command_id, "refused", "wake_effect_unproven"))
+                    break
+                binding = current_binding
+                if command.scheduled_for is not None and command.scheduled_for > self.now_ms():
+                    outcomes.append(WorkerOutcome(command_id, "deferred", "wake_not_due"))
+                    break
+                lease = command.lease
+                if (lease is not None and lease.expires_at > self.now_ms()
+                        and lease.worker_id != self.worker_id):
+                    outcomes.append(WorkerOutcome(command_id, "deferred", "wake_lease_held"))
+                    break
+                outcome = self._execute(command)
+                outcomes.append(outcome)
+                # A paused gate must first publish its proven running projection.
+                # Only a new GET before the second pass confirms that transition.
+                if command.state != "paused" or outcome.status != "running":
+                    break
+            except DevHubCommandError as exc:
+                outcomes.append(WorkerOutcome(command_id, "deferred", exc.code))
+                break
+            except CommandRevalidationError:
+                outcomes.append(WorkerOutcome(command_id, "refused", "revalidation_failed"))
+                break
+            except AmbiguousEffectError:
+                outcomes.append(WorkerOutcome(command_id, "unknown", "identity_unresolved"))
+                break
+        return tuple(outcomes)
+
     def run_once(self, project: str) -> tuple[WorkerOutcome, ...]:
         """Scan a bounded cursor window and process at most ``max_commands``."""
         if not isinstance(project, str) or re.fullmatch(r"^[A-Z][A-Z0-9]{1,15}$", project) is None:

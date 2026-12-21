@@ -632,7 +632,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--page-size", type=int, default=50)
     parser.add_argument("--max-pages", type=int, default=10)
     parser.add_argument("--max-commands", type=int, default=16)
+    parser.add_argument(
+        "--resume-command", metavar="ID",
+        help="réveiller un seul effet déjà prouvé ; ne transmet aucune approbation",
+    )
     args = parser.parse_args(argv)
+    if args.resume_command is not None and (
+        re.fullmatch(r"[A-Z][A-Z0-9]{1,15}", args.project) is None
+        or _IDENTIFIER.fullmatch(args.resume_command) is None
+    ):
+        parser.error("coordonnées de commande ciblée invalides")
     host_state = Path(args.state_dir or registry.data_dir()) / "command-worker"
     state = host_state / args.project
     state.mkdir(parents=True, exist_ok=True)
@@ -657,7 +666,16 @@ def main(argv: list[str] | None = None) -> None:
         ),
         execution_receipts=execution_receipts,
     )
-    print(_outcomes_json(worker.run_once(args.project)))
+    if args.resume_command is None:
+        print(_outcomes_json(worker.run_once(args.project)))
+    else:
+        started_at = int(time.time() * 1000)
+        outcomes = worker.resume_command(args.project, args.resume_command)
+        print(json.dumps({
+            "wake_started_at": started_at,
+            "wake_observed_at": int(time.time() * 1000),
+            "outcomes": json.loads(_outcomes_json(outcomes)),
+        }, sort_keys=True))
 
 
 if __name__ == "__main__":
