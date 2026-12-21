@@ -2373,3 +2373,104 @@ def test_read_review_cli_holds_claim_until_stdout_write_and_flush(monkeypatch, t
     assert flushed.is_set()
     assert result["flushed_before_recovery"] is True
     assert result["recovered"].generation == 2
+
+
+@pytest.fixture
+def pinned_reviewer(tmp_path):
+    p = tmp_path / ".foundry" / "model-routing.json"
+    p.parent.mkdir()
+    p.write_text(json.dumps({
+        "version": 1,
+        "codex_reviewer_pin": {"model": "gpt-6.2-sol", "effort": "high"},
+    }))
+    return RoutingPolicy.load(tmp_path)
+
+
+def test_pinned_codex_reviewer_is_exact(pinned_reviewer):
+    route = pinned_reviewer.resolve(
+        "reviewer", "codex", available_models={"gpt-6.2-sol", "gpt-6.1-sol"},
+    )
+    assert (route.selected_tier, route.model, route.effort) == ("frontier", "gpt-6.2-sol", "high")
+    assert route.fallback_path == ("frontier",)
+    assert route.fallback_direction == "none"
+    assert route.availability_probed
+
+
+@pytest.mark.parametrize("roster", [None, set(), {"gpt-6.1-sol"}])
+def test_pinned_codex_reviewer_refuses_unknown_or_unavailable_model(pinned_reviewer, roster):
+    with pytest.raises(RoutingUnavailableError, match="épinglé"):
+        pinned_reviewer.resolve("reviewer", "codex", available_models=roster)
+
+
+@pytest.mark.parametrize("route_request", [
+    UserRouteRequest(model="gpt-6.1-sol"),
+    UserRouteRequest(effort="max"),
+    UserRouteRequest(tier="apex"),
+])
+def test_pinned_codex_reviewer_refuses_substitution(pinned_reviewer, route_request):
+    with pytest.raises(RoutingConfigError):
+        pinned_reviewer.resolve(
+            "reviewer", "codex", user=route_request, available_models={"gpt-6.2-sol", "gpt-6.1-sol"},
+        )
+
+
+def test_pinned_codex_reviewer_refuses_host_override(pinned_reviewer):
+    with pytest.raises(RoutingConfigError, match="override"):
+        pinned_reviewer.resolve(
+            "reviewer", "codex", available_models={"gpt-6.2-sol"},
+            active_host_overrides=("profile.model",),
+        )
+
+
+@pytest.mark.parametrize("role,host,wanted", [
+    ("implementer", "codex", "gpt-6.1-sol"),
+    ("coordinator", "codex", "gpt-6.1-sol"),
+    ("reviewer", "claude", "opus-5.5"),
+])
+def test_pinned_codex_reviewer_leaves_other_frontier_routes_alone(pinned_reviewer, role, host, wanted):
+    route = pinned_reviewer.resolve(role, host, user=UserRouteRequest(tier="frontier"))
+    assert route.model == wanted
+
+
+def test_pinned_codex_reviewer_rejects_context_fallback(pinned_reviewer):
+    from foundry.routing_facades import codex_review_preflight
+
+    with pytest.raises(RoutingUnavailableError, match="indépendant"):
+        codex_review_preflight(
+            root=pinned_reviewer.root, base=BASE_SHA, diff_hash="f" * 64,
+            issue_id="PLP-418", available_models={"gpt-6.2-sol"}, subagent_available=False,
+        )
+
+
+@pytest.mark.parametrize("pin", [
+    None,
+    {"model": "gpt-6.1-sol", "effort": "high"},
+    {"model": "gpt-6.2-sol", "effort": "medium"},
+    {"model": "gpt-6.2-sol", "effort": "high", "fallback": True},
+])
+def test_codex_reviewer_pin_schema_is_narrow(tmp_path, pin):
+    p = tmp_path / ".foundry" / "model-routing.json"
+    p.parent.mkdir()
+    p.write_text(json.dumps({"codex_reviewer_pin": pin}))
+    with pytest.raises(RoutingConfigError, match="codex_reviewer_pin"):
+        RoutingPolicy.load(tmp_path)
+
+
+def test_pinned_codex_reviewer_show_keeps_other_routes(pinned_reviewer, capsys):
+    main(["show", "--host", "codex", "--root", str(pinned_reviewer.root)])
+    routes = {
+        route["role"]: route for route in json.loads(capsys.readouterr().out)["routes"]
+    }
+    assert set(routes) == set(ROLE_DEFAULTS)
+    reviewer = routes["reviewer"]
+    assert reviewer["model"] == "gpt-6.2-sol"
+    assert not reviewer["availability_probed"]
+    assert [w["code"] for w in reviewer["warnings"]] == ["REVIEWER_AVAILABILITY_UNVERIFIED"]
+    assert routes["implementer"]["model"] == "gpt-6.1-sol"
+
+
+def test_pinned_codex_reviewer_cannot_be_escalated_to_apex(pinned_reviewer):
+    with pytest.raises(RoutingConfigError, match="frontier"):
+        pinned_reviewer.resolve(
+            "reviewer", "codex", minimum_tier="apex", available_models={"gpt-6.2-sol"},
+        )

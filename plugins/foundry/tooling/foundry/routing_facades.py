@@ -20,6 +20,7 @@ from foundry.routing import (
     ReviewDeduplicator,
     RoutingConfigError,
     RoutingPolicy,
+    RoutingUnavailableError,
     RoutingWarning,
     UserRouteRequest,
     repository_identity,
@@ -625,6 +626,11 @@ def codex_spawn_plan(
             technical_remediation_id=technical_remediation_id,
         )
     policy = RoutingPolicy.load(root)
+    if (role == "reviewer" and policy.codex_reviewer_pin is not None
+            and not subagent_available and not technical_remediation):
+        raise RoutingUnavailableError(
+            "Reviewer Codex épinglé : sous-agent indépendant requis ; aucun repli en contexte courant."
+        )
     route = policy.resolve(
         role,
         "codex",

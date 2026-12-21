@@ -459,3 +459,18 @@ def test_devhub_subgraph_transport_is_bound_and_get_only(monkeypatch):
         "GET", "/projects/APP/subgraph?root=APP-1&depth=8&nodes=100",
         {"response_contract": "devhub-application.v1"},
     )]
+
+
+def test_codex_epic_preview_reports_pinned_reviewer_without_proving_availability(tmp_path):
+    from foundry.routing import ModelTarget
+
+    routing = RoutingPolicy(
+        tmp_path, tmp_path / ".foundry" / "model-routing.json",
+        codex_reviewer_pin=ModelTarget("gpt-6.2-sol", "high"),
+    )
+    requested = policy()
+    requested["host"] = "codex"
+    preview = build_preview(graph(), requested, routing)
+    assert preview["policy"]["routing"]["roles"]["reviewer"]["model"] == "gpt-6.2-sol"
+    assert "reviewer:runtime_availability" in preview["unknowns"]
+    assert preview["authority"]["effects"] == []
