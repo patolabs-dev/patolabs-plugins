@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 2.15.1 — 2026-12-21
+
+Patch release. The canonical review readers can hold the existing ledger lock in a read-only sandbox without changing claim validation or mutating the ledger. Reservation and recovery retain the exclusive lock (PLP-429, `routing.py::claimed_review_diff`).
+
+- PLP-429: Let the canonical premerge review readers hold the existing ledger lock read-only, without changing claim validation or exclusive lock ownership for writes.
+
 ## 2.15.0 — 2026-12-21
 
 Minor release. The Codex reviewer can be pinned to Sol 6.2 / high per project (PLP-418, PLP-ADR-0071). Preview and live resolution remain separate (PLP-426); see `docs/release-2.15.0.md` and `docs/migration-2.15.0.md`.
