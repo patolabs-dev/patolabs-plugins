@@ -305,13 +305,7 @@ no gain. Statuses:
 - **Not verified:** the Foundry 2.3.0 / Ship-iOS 0.3.0 pair on a host, and the return to
   2.2.0 through an official manager (not tried, PAT-162).
 
-**Release 2.14.0, minor source candidate prepared under PLP-411:** both Foundry
-manifests declare **2.14.0**. The other manifests are unchanged: gauge **0.3.0**, relay **0.2.2**,
-witness **0.2.2** and blueprint **0.3.2**. The Foundry [CHANGELOG](plugins/foundry/CHANGELOG.md), the
-[release note](plugins/foundry/docs/release-2.14.0.md) and the
-[migration guide](plugins/foundry/docs/migration-2.14.0.md) carry PLP-408 and PLP-407. 2.13.0 is
-published and tagged (`foundry-v2.13.0`). The tag `foundry-v2.14.0`, the GitHub Release, host
-installation and listed/installed/loaded-version readbacks are not done or claimed here.
+**Release 2.15.0, minor source candidate prepared under PLP-427:** both Foundry manifests declare **2.15.0**. The [release note](plugins/foundry/docs/release-2.15.0.md) and [migration guide](plugins/foundry/docs/migration-2.15.0.md) cover PLP-418 and PLP-426. Foundry 2.14.0 is published and tagged (`foundry-v2.14.0`). The 2.15.0 tag, GitHub Release, host installation and listed/installed/loaded-version readbacks are not done or claimed here. The reviewer opt-in remains inactive.
 
 ## Public scope
 
@@ -348,7 +342,7 @@ remains separate planned work.
 
 | Plugin | Owns | In one line |
 |---|---|---|
-| [**foundry**](plugins/foundry/) | idea → merge | ADR-backed framing, roadmap and gated delivery on the four qualified tracker variants. Version 2.14.0 (both host manifests; source candidate). |
+| [**foundry**](plugins/foundry/) | idea → merge | ADR-backed framing, roadmap and gated delivery on the four qualified tracker variants. Version 2.15.0 (both host manifests; source candidate). |
 | [**ship-ios**](plugins/ship-ios/) | merge → live | The iOS release loop: locale-neutral changelog → per-locale release notes → Xcode Cloud build → TestFlight gate → App Store submit. |
 | [**gauge**](plugins/gauge/) | quotas | Read-only gauge of the Codex, Claude, Linear and GitHub Actions quota counters; unreadable data is unknown, never zero. |
 | [**relay**](plugins/relay/) | session hand-over | Writes a verified, secret-free resume state at the end of a session, as an owner-only local file outside git tracking, and reloads it re-verified at session start. |

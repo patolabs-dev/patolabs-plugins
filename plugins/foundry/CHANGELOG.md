@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 2.15.0 — 2026-12-21
+
+Minor release. The Codex reviewer can be pinned to Sol 6.2 / high per project (PLP-418, PLP-ADR-0071). Preview and live resolution remain separate (PLP-426); see `docs/release-2.15.0.md` and `docs/migration-2.15.0.md`.
+
+- PLP-426: Keep preview and live resolution separate for the pinned Codex reviewer, document the unverified-availability markers, and cover pinned preview and launch refusals with dedicated tests.
+- PLP-418: Allow a project to pin the Codex reviewer to Sol 6.2 / high with explicit availability and no fallback, without changing any other routing default.
+
 ## 2.14.0 — 2026-12-13
 
 Minor release. Behaviour changes (PLP-408): `routing escalation failure --review-verdict-file <PATH>` returns `action=not_counted` for a review verdict made only of `pass`/`not_covered` outcomes with `quality` `mergeable`, so no failure is recorded and no credit is consumed, and the verdict still blocks merge; a new verb, `routing escalation coordinator-request <ISSUE> implementer --current-tier <TIER> --reason "<...>"`, raises the implementer by one tier, once per issue, counted in the two-escalation ceiling and audited in the ledger under `coordinator_request_audit`. Known limit: the campaign path of `not_counted` is wired but not reachable today (follow-up PLP-410). Compatibility: an escalation ledger that holds an accepted coordinator request is refused by Foundry 2.13.0 and earlier, a ledger without one stays readable (deduced from `_persisted_state` and `_LEDGER_OPTIONAL_KEYS` in `tooling/foundry/escalation.py` and from the 2.13.0 source; not run against a 2.13.0 installation); update Claude Code and Codex together. Upgrade references are in `docs/release-2.14.0.md` and `docs/migration-2.14.0.md`.
