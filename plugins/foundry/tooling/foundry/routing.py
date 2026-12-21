@@ -438,7 +438,7 @@ class RoutingPolicy:
 
     def preview(self, role: str, host: str) -> ResolvedRoute:
         """Configured intent only: never use this to authorize dispatch."""
-        return self.resolve(role, host, _preview_only=True)
+        return self._resolve(role, host, preview_only=True)
 
     def resolve(
         self,
@@ -450,7 +450,25 @@ class RoutingPolicy:
         active_host_overrides: Iterable[str] = (),
         minimum_tier: str | None = None,
         minimum_source: str | None = None,
-        _preview_only: bool = False,
+    ) -> ResolvedRoute:
+        """Resolve an executable route; project pins require observed availability."""
+        return self._resolve(
+            role, host, user=user, available_models=available_models,
+            active_host_overrides=active_host_overrides, minimum_tier=minimum_tier,
+            minimum_source=minimum_source, preview_only=False,
+        )
+
+    def _resolve(
+        self,
+        role: str,
+        host: str,
+        *,
+        user: UserRouteRequest | None = None,
+        available_models: Iterable[str] | None = None,
+        active_host_overrides: Iterable[str] = (),
+        minimum_tier: str | None = None,
+        minimum_source: str | None = None,
+        preview_only: bool,
     ) -> ResolvedRoute:
         if role not in ROLE_DEFAULTS:
             raise RoutingConfigError(
@@ -503,7 +521,7 @@ class RoutingPolicy:
                 raise RoutingConfigError(
                     "Reviewer Codex épinglé : frontier / high sans override de profil est requis."
                 )
-            if available_models is None and not _preview_only:
+            if available_models is None and not preview_only:
                 raise RoutingUnavailableError(
                     "Reviewer Codex épinglé : observation explicite de la disponibilité de Sol 6.2 requise."
                 )
@@ -607,7 +625,7 @@ class RoutingPolicy:
 
         selected_tier, target = selected
         warnings = list(host_override_warnings(host, active_host_overrides))
-        if pin is not None and _preview_only:
+        if pin is not None and preview_only:
             warnings.append(RoutingWarning(
                 code="REVIEWER_AVAILABILITY_UNVERIFIED",
                 message="Aperçu de la route épinglée ; disponibilité du reviewer à vérifier avant lancement.",

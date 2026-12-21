@@ -2474,3 +2474,60 @@ def test_pinned_codex_reviewer_cannot_be_escalated_to_apex(pinned_reviewer):
         pinned_reviewer.resolve(
             "reviewer", "codex", minimum_tier="apex", available_models={"gpt-6.2-sol"},
         )
+
+
+def test_pinned_codex_reviewer_preview_does_not_authorize_resolution(pinned_reviewer):
+    route = pinned_reviewer.preview("reviewer", "codex")
+    assert (route.model, route.effort) == ("gpt-6.2-sol", "high")
+    assert not route.availability_probed
+    assert [warning.code for warning in route.warnings] == ["REVIEWER_AVAILABILITY_UNVERIFIED"]
+
+    with pytest.raises(TypeError, match="_preview_only"):
+        pinned_reviewer.resolve("reviewer", "codex", _preview_only=True)
+    with pytest.raises(RoutingUnavailableError, match="observation explicite"):
+        pinned_reviewer.resolve("reviewer", "codex")
+
+
+@pytest.mark.parametrize("roster", [[], ["--available-model", "gpt-6.1-sol"]])
+def test_pinned_codex_reviewer_cli_resolve_refuses_unavailable_model(pinned_reviewer, capsys, roster):
+    with pytest.raises(SystemExit) as exc:
+        main(["resolve", "reviewer", "--host", "codex", "--root", str(pinned_reviewer.root), *roster])
+    assert "épinglé" in str(exc.value)
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(("omitted", "message"), [
+    ("claim", "verdict commun requis"),
+    ("claim_id", "claim_id actif invalide"),
+    ("base", "base du vérificateur invalide"),
+    (None, None),
+])
+def test_codex_reviewer_spawn_plan_checks_claim_before_planning_pinned_route(
+    pinned_reviewer, omitted, message,
+):
+    from foundry.routing_facades import codex_spawn_plan
+
+    claim = {
+        "diff_hash": "f" * 64, "should_run": True, "state": "in_progress",
+        "generation": 1, "claim_id": "a" * 64,
+        **_review_coordinates(pinned_reviewer.root),
+    }
+    if omitted not in (None, "claim"):
+        del claim[omitted]
+
+    def plan():
+        return codex_spawn_plan(
+            "reviewer", "Goal:\nReview.\nInputs:\nDiff.\nConstraints:\nRead only.\nDone when:\nVerdict.",
+            root=pinned_reviewer.root, available_models={"gpt-6.2-sol"},
+            review_claim=None if omitted == "claim" else claim, _observe=False,
+        )
+
+    if message:
+        with pytest.raises(RoutingConfigError, match=message):
+            plan()
+    else:
+        rendered = plan()
+        assert rendered["mode"] == "subagent"
+        assert rendered["review_claim"]["claim_id"] == claim["claim_id"]
+        assert rendered["spawn"]["model"] == "gpt-6.2-sol"
+        assert rendered["spawn"]["reasoning_effort"] == "high"

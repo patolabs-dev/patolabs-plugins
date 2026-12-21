@@ -1724,9 +1724,15 @@ This does not change the default tier mappings or any other role or host, includ
 an implementer or coordinator promoted to frontier. Supply a current Codex model
 availability observation via the normal façade (`FOUNDRY_CODEX_AVAILABLE_MODELS`
 or `--available-model` for preflight). Without the exact model in the observation
-the reviewer refuses before reservation. `routing show` and Epic preview still
-show the configured route, but label live availability unverified; preview is not
-authority to launch. The planner refuses incompatible tier/effort, active host
+the reviewer refuses before reservation. `RoutingPolicy.preview` reports configured
+intent, not authority to launch. For an opted-in Codex reviewer, the
+`REVIEWER_AVAILABILITY_UNVERIFIED` warning in `routing show` and the
+`reviewer:runtime_availability` entry in Epic preview's `unknowns` mean that
+availability has not been verified by the preview, not that the model is absent
+(`tooling/foundry/routing.py::RoutingPolicy.preview`;
+`tooling/foundry/epic_preview.py::build_preview`). Check the live roster before
+launch instead of treating either marker as evidence of availability.
+The planner refuses incompatible tier/effort, active host
 overrides and a missing independent subagent, with no fallback to apex or current
 context. Ensure the independent subagent exists before claiming: a later refusal
 at planning leaves the claim in place. Claims, immutable diff, independent review and
