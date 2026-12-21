@@ -1707,3 +1707,22 @@ and its options; no existing public constant, routing rule or CLI surface change
 Documentation status (PAT-245, R5): section 10 of that page fixes the Codex surface, ceilings and observation before any
 Codex call; options `--codex` and `--codex-sessions-dir` of `foundry.rollback_native_trial` are documented there; the
 four Codex rows of the matrix and section 11 record the runs of 2026-10-18. No routing rule, public constant or other CLI surface changed.
+
+### Project opt-in: Codex reviewer Sol 6.2 only (PLP-418)
+
+After project approval, the project's `.foundry/model-routing.json` can pin only the
+Codex reviewer:
+
+```json
+{"version":1,"codex_reviewer_pin":{"model":"gpt-6.2-sol","effort":"high"}}
+```
+
+This does not change the default tier mappings or any other role or host, including
+an implementer or coordinator promoted to frontier. Supply a current Codex model
+availability observation via the normal façade (`FOUNDRY_CODEX_AVAILABLE_MODELS`
+or `--available-model` for preflight). Without the exact model in the observation
+the reviewer refuses before reservation. It refuses incompatible tier/effort,
+active host overrides and a missing independent subagent; it does not fall back
+to apex or the current context. Claims, immutable diff, independent review and
+receipt checks still apply. Remove only the pin to restore the prior routing policy;
+this rollback does not authorize an invocation of any other model.

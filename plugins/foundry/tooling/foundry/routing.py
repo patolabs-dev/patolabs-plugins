@@ -229,13 +229,13 @@ def _load_project_data(root: Path) -> tuple[Path, dict]:
     return path, data
 
 
-def _validate_project_data(data: dict, path: Path) -> tuple[dict, dict, dict, dict]:
-    allowed_root = {"version", "roles", "mappings", "effort_scopes", "claude_models"}
+def _validate_project_data(data: dict, path: Path) -> tuple[dict, dict, dict, dict, ModelTarget | None]:
+    allowed_root = {"version", "roles", "mappings", "effort_scopes", "claude_models", "codex_reviewer_pin"}
     unknown = sorted(set(data) - allowed_root)
     if unknown:
         raise RoutingConfigError(
             f"{path}: clés inconnues à la racine : {', '.join(unknown)} ; "
-            "attendu : version, roles, mappings, effort_scopes, claude_models."
+            "attendu : version, roles, mappings, effort_scopes, claude_models, codex_reviewer_pin."
         )
     version = data.get("version", 1)
     if type(version) is not int or version != 1:
@@ -311,7 +311,16 @@ def _validate_project_data(data: dict, path: Path) -> tuple[dict, dict, dict, di
         for model, alias in claude_models.items()
     ):
         raise RoutingConfigError(f"{path}.claude_models: objet modèle→alias non vide attendu.")
-    return clean_roles, clean_mappings, clean_scopes, dict(claude_models)
+    reviewer_pin = None
+    if "codex_reviewer_pin" in data:
+        if data["codex_reviewer_pin"] != {"model": "gpt-6.2-sol", "effort": "high"}:
+            raise RoutingConfigError(
+                f"{path}.codex_reviewer_pin : seul gpt-6.2-sol / high est admis."
+            )
+        if clean_roles.get("reviewer", "frontier") != "frontier":
+            raise RoutingConfigError(f"{path}.roles.reviewer : le pin exige frontier.")
+        reviewer_pin = ModelTarget("gpt-6.2-sol", "high")
+    return clean_roles, clean_mappings, clean_scopes, dict(claude_models), reviewer_pin
 
 
 def _validate_claude_host_policy(
@@ -389,14 +398,15 @@ class RoutingPolicy:
     mapping_overrides: Mapping[str, Mapping[str, Mapping[str, str]]] = field(default_factory=dict)
     effort_scopes: Mapping[str, Mapping[str, EffortScope]] = field(default_factory=lambda: DEFAULT_EFFORT_SCOPES)
     claude_models: Mapping[str, str] = field(default_factory=dict)
+    codex_reviewer_pin: ModelTarget | None = None
 
     @classmethod
     def load(cls, root: str | os.PathLike | None = None) -> "RoutingPolicy":
         project_root = _project_root(root)
         path, data = _load_project_data(project_root)
-        roles, mappings, scopes, claude_models = _validate_project_data(data, path)
+        roles, mappings, scopes, claude_models, reviewer_pin = _validate_project_data(data, path)
         _validate_claude_host_policy(path, mappings, scopes, claude_models)
-        return cls(project_root, path, roles, mappings, scopes, claude_models)
+        return cls(project_root, path, roles, mappings, scopes, claude_models, reviewer_pin)
 
     @property
     def has_project_config(self) -> bool:
@@ -406,6 +416,8 @@ class RoutingPolicy:
     def project_models(self) -> frozenset[str]:
         """Return exact project-declared model identifiers for telemetry validation."""
         models = set(self.claude_models)
+        if self.codex_reviewer_pin is not None:
+            models.add(self.codex_reviewer_pin.model)
         for mappings in self.mapping_overrides.values():
             for target in mappings.values():
                 model = target.get("model")
@@ -478,7 +490,26 @@ class RoutingPolicy:
 
         start = LEVELS.index(requested_tier)
         gate_floor = GATE_FLOORS.get(role)
-        if gate_floor:
+        pin = self.codex_reviewer_pin if (host, role) == ("codex", "reviewer") else None
+        if pin is not None:
+            if (requested_tier != "frontier"
+                    or user.effort not in (None, pin.effort)
+                    or tuple(active_host_overrides)):
+                raise RoutingConfigError(
+                    "Reviewer Codex épinglé : frontier / high sans override de profil est requis."
+                )
+            if available_models is None:
+                raise RoutingUnavailableError(
+                    "Reviewer Codex épinglé : observation explicite de la disponibilité de Sol 6.2 requise."
+                )
+            available_models = set(available_models)
+            if pin.model not in available_models:
+                raise RoutingUnavailableError(
+                    "Reviewer Codex épinglé : gpt-6.2-sol indisponible, aucun repli autorisé."
+                )
+            candidates = ("frontier",)
+            fallback_direction = "none"
+        elif gate_floor:
             candidates = LEVELS[start:]
             fallback_direction = "up"
         elif minimum_tier is not None:
@@ -499,6 +530,8 @@ class RoutingPolicy:
         selected_sources = None
         for index, tier in enumerate(candidates):
             target, sources = self._target(host, tier)
+            if pin is not None:
+                target, sources = pin, {"model": "project", "effort": "project"}
             # A direct model request names the first target; if unavailable, fallback
             # uses the next tier's configured model. Effort is orthogonal to model
             # availability, so an explicit user effort remains authoritative throughout
