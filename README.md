@@ -305,7 +305,7 @@ no gain. Statuses:
 - **Not verified:** the Foundry 2.3.0 / Ship-iOS 0.3.0 pair on a host, and the return to
   2.2.0 through an official manager (not tried, PAT-162).
 
-**Release 2.15.0, minor source candidate prepared under PLP-427:** both Foundry manifests declare **2.15.0**. The [release note](plugins/foundry/docs/release-2.15.0.md) and [migration guide](plugins/foundry/docs/migration-2.15.0.md) cover PLP-418 and PLP-426. Foundry 2.14.0 is published and tagged (`foundry-v2.14.0`). The 2.15.0 tag, GitHub Release, host installation and listed/installed/loaded-version readbacks are not done or claimed here. The reviewer opt-in remains inactive.
+**Release 2.15.1, patch source candidate prepared under PLP-432:** both Foundry manifests declare **2.15.1**. The changelog covers only PLP-429, the fix for the canonical review readers in a read-only sandbox. Foundry 2.15.0 is published and tagged (`foundry-v2.15.0`). The 2.15.1 tag, GitHub Release, host installation and loaded-version readback are not done or claimed here. This patch does not change model routing or project pins.
 
 ## Public scope
 
@@ -342,7 +342,7 @@ remains separate planned work.
 
 | Plugin | Owns | In one line |
 |---|---|---|
-| [**foundry**](plugins/foundry/) | idea → merge | ADR-backed framing, roadmap and gated delivery on the four qualified tracker variants. Version 2.15.0 (both host manifests; source candidate). |
+| [**foundry**](plugins/foundry/) | idea → merge | ADR-backed framing, roadmap and gated delivery on the four qualified tracker variants. Version 2.15.1 (both host manifests; patch source candidate). |
 | [**ship-ios**](plugins/ship-ios/) | merge → live | The iOS release loop: locale-neutral changelog → per-locale release notes → Xcode Cloud build → TestFlight gate → App Store submit. |
 | [**gauge**](plugins/gauge/) | quotas | Read-only gauge of the Codex, Claude, Linear and GitHub Actions quota counters; unreadable data is unknown, never zero. |
 | [**relay**](plugins/relay/) | session hand-over | Writes a verified, secret-free resume state at the end of a session, as an owner-only local file outside git tracking, and reloads it re-verified at session start. |
