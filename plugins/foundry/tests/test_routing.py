@@ -1,6 +1,8 @@
+import fcntl
 import hashlib
 import json
 import multiprocessing
+import os
 from threading import Event, Thread
 from pathlib import Path
 
@@ -998,6 +1000,129 @@ def test_old_owner_cannot_read_or_complete_after_recovery(monkeypatch, tmp_path)
     ) == diff
     with pytest.raises(RoutingConfigError, match="sans preuve AC structurée"):
         ledger.complete(current.diff_hash, current.claim_id)
+
+
+def test_claimed_read_opens_existing_lock_read_only_and_shares_with_readers(
+    monkeypatch, tmp_path,
+):
+    repository, state, diff = "owner/readonly", tmp_path / "state", b"verified read"
+    ledger = ReviewDeduplicator(repository, state)
+    claim = _git_claim_fixture(monkeypatch, ledger, diff, _review_coordinates(tmp_path))
+    lock_path = ledger.directory / ".ledger.lock"
+    lock_inode = lock_path.stat().st_ino
+    marker = ledger.directory / claim.diff_hash
+    marker_bytes = marker.read_bytes()
+    original_open = os.open
+    observed = []
+
+    def spy_open(path, flags, *args, **kwargs):
+        if path == lock_path:
+            observed.append(flags)
+        return original_open(path, flags, *args, **kwargs)
+
+    def consume(received):
+        with lock_path.open("rb") as contender:
+            assert os.fstat(contender.fileno()).st_ino == lock_inode
+            fcntl.flock(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with lock_path.open("r+b") as contender:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return received
+
+    monkeypatch.setattr("foundry.routing.os.open", spy_open)
+    assert claimed_review_diff(
+        claim.diff_hash, repository, claim_id=claim.claim_id,
+        root=tmp_path, base=BASE_SHA, state_dir=state, consume=consume,
+    ) == diff
+    assert len(observed) == 1
+    assert observed[0] & os.O_ACCMODE == os.O_RDONLY
+    assert not observed[0] & (os.O_CREAT | os.O_TRUNC)
+    assert lock_path.stat().st_ino == lock_inode
+    assert marker.read_bytes() == marker_bytes
+    with lock_path.open("r+b") as contender:
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_claimed_read_refuses_legacy_marker_without_migrating_it(monkeypatch, tmp_path):
+    repository, state = "owner/legacy-read", tmp_path / "state"
+    ledger = ReviewDeduplicator(repository, state)
+    diff_hash = "f" * 64
+    marker = ledger.directory / diff_hash
+    original = json.dumps({"diff_hash": diff_hash}).encode()
+    with ledger._locked():
+        marker.write_bytes(original)
+    before = set(ledger.directory.iterdir())
+
+    def unexpected(*_args):
+        pytest.fail("A legacy marker must not trigger writes or diff reads")
+
+    monkeypatch.setattr(ReviewDeduplicator, "_atomic_write", unexpected)
+    monkeypatch.setattr("foundry.routing.git_diff", unexpected)
+    with pytest.raises(RoutingConfigError, match="ledger de review invalide"):
+        claimed_review_diff(
+            diff_hash, repository, claim_id="a" * 64,
+            root=tmp_path, base=BASE_SHA, state_dir=state, consume=unexpected,
+        )
+    assert marker.read_bytes() == original
+    assert set(ledger.directory.iterdir()) == before
+
+
+def test_claimed_reader_waits_for_exclusive_writer(monkeypatch, tmp_path):
+    repository, state, diff = "owner/writer-first", tmp_path / "state", b"verified read"
+    ledger = ReviewDeduplicator(repository, state)
+    claim = _git_claim_fixture(monkeypatch, ledger, diff, _review_coordinates(tmp_path))
+    original_flock = fcntl.flock
+    blocked, consumed = Event(), Event()
+    result = {}
+
+    def observe_shared_attempt(fd, operation):
+        if operation == fcntl.LOCK_SH:
+            with pytest.raises(BlockingIOError):
+                original_flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            blocked.set()
+        return original_flock(fd, operation)
+
+    def consume(received):
+        consumed.set()
+        return received
+
+    def read():
+        result["diff"] = claimed_review_diff(
+            claim.diff_hash, repository, claim_id=claim.claim_id,
+            root=tmp_path, base=BASE_SHA, state_dir=state, consume=consume,
+        )
+
+    monkeypatch.setattr("foundry.routing.fcntl.flock", observe_shared_attempt)
+    reader = Thread(target=read, daemon=True)
+    with ledger._locked():
+        reader.start()
+        assert blocked.wait(timeout=2)
+        assert not consumed.is_set()
+    reader.join(timeout=2)
+    assert not reader.is_alive()
+    assert result["diff"] == diff
+
+
+@pytest.mark.parametrize("directory_exists", [False, True])
+def test_claimed_read_without_existing_lock_fails_closed_without_creating_it(
+    monkeypatch, tmp_path, directory_exists,
+):
+    repository, state = "owner/absent-lock", tmp_path / "state"
+    ledger = ReviewDeduplicator(repository, state)
+    if directory_exists:
+        ledger.directory.mkdir(parents=True)
+    before = set(state.rglob("*"))
+
+    def unexpected_read(*_args):
+        pytest.fail("A missing ledger lock must prevent diff reads and consumption")
+
+    monkeypatch.setattr("foundry.routing.git_diff", unexpected_read)
+    with pytest.raises(RoutingConfigError):
+        claimed_review_diff(
+            "f" * 64, repository, claim_id="a" * 64,
+            root=tmp_path, base=BASE_SHA, state_dir=state, consume=unexpected_read,
+        )
+    assert set(state.rglob("*")) == before
 
 
 def test_claimed_read_holds_the_ledger_lock_against_a_concurrent_recovery(
