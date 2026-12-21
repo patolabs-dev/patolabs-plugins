@@ -2454,3 +2454,23 @@ def test_codex_reviewer_pin_schema_is_narrow(tmp_path, pin):
     p.write_text(json.dumps({"codex_reviewer_pin": pin}))
     with pytest.raises(RoutingConfigError, match="codex_reviewer_pin"):
         RoutingPolicy.load(tmp_path)
+
+
+def test_pinned_codex_reviewer_show_keeps_other_routes(pinned_reviewer, capsys):
+    main(["show", "--host", "codex", "--root", str(pinned_reviewer.root)])
+    routes = {
+        route["role"]: route for route in json.loads(capsys.readouterr().out)["routes"]
+    }
+    assert set(routes) == set(ROLE_DEFAULTS)
+    reviewer = routes["reviewer"]
+    assert reviewer["model"] == "gpt-6.2-sol"
+    assert not reviewer["availability_probed"]
+    assert [w["code"] for w in reviewer["warnings"]] == ["REVIEWER_AVAILABILITY_UNVERIFIED"]
+    assert routes["implementer"]["model"] == "gpt-6.1-sol"
+
+
+def test_pinned_codex_reviewer_cannot_be_escalated_to_apex(pinned_reviewer):
+    with pytest.raises(RoutingConfigError, match="frontier"):
+        pinned_reviewer.resolve(
+            "reviewer", "codex", minimum_tier="apex", available_models={"gpt-6.2-sol"},
+        )

@@ -436,6 +436,10 @@ class RoutingPolicy:
         }
         return ModelTarget(model, effort), sources
 
+    def preview(self, role: str, host: str) -> ResolvedRoute:
+        """Configured intent only: never use this to authorize dispatch."""
+        return self.resolve(role, host, _preview_only=True)
+
     def resolve(
         self,
         role: str,
@@ -446,6 +450,7 @@ class RoutingPolicy:
         active_host_overrides: Iterable[str] = (),
         minimum_tier: str | None = None,
         minimum_source: str | None = None,
+        _preview_only: bool = False,
     ) -> ResolvedRoute:
         if role not in ROLE_DEFAULTS:
             raise RoutingConfigError(
@@ -498,12 +503,12 @@ class RoutingPolicy:
                 raise RoutingConfigError(
                     "Reviewer Codex épinglé : frontier / high sans override de profil est requis."
                 )
-            if available_models is None:
+            if available_models is None and not _preview_only:
                 raise RoutingUnavailableError(
                     "Reviewer Codex épinglé : observation explicite de la disponibilité de Sol 6.2 requise."
                 )
-            available_models = set(available_models)
-            if pin.model not in available_models:
+            available_models = None if available_models is None else set(available_models)
+            if available_models is not None and pin.model not in available_models:
                 raise RoutingUnavailableError(
                     "Reviewer Codex épinglé : gpt-6.2-sol indisponible, aucun repli autorisé."
                 )
@@ -602,6 +607,11 @@ class RoutingPolicy:
 
         selected_tier, target = selected
         warnings = list(host_override_warnings(host, active_host_overrides))
+        if pin is not None and _preview_only:
+            warnings.append(RoutingWarning(
+                code="REVIEWER_AVAILABILITY_UNVERIFIED",
+                message="Aperçu de la route épinglée ; disponibilité du reviewer à vérifier avant lancement.",
+            ))
         if selected_tier != requested_tier:
             if gate_floor:
                 warnings.insert(0, RoutingWarning(
@@ -3827,7 +3837,7 @@ def main(
             policy = _load_claude_policy(args.root)
         if args.command == "show":
             hosts = (args.host,) if args.host else HOSTS
-            routes = [policy.resolve(role, host) for host in hosts for role in ROLE_DEFAULTS]
+            routes = [policy.preview(role, host) for host in hosts for role in ROLE_DEFAULTS]
         else:
             routes = [policy.resolve(
                 args.role,
