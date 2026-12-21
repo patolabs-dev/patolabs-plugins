@@ -1337,13 +1337,17 @@ class ReviewDeduplicator:
             "reason": self._LEGACY_QUARANTINE_REASON,
         }
 
-    def _record_for(self, diff_hash: str) -> tuple[Path, dict]:
+    def _record_for(
+        self, diff_hash: str, *, migrate_bare_legacy: bool = True,
+    ) -> tuple[Path, dict]:
         marker = self.directory / diff_hash
         if not marker.is_file():
             raise RoutingConfigError(
                 f"le hash de review {diff_hash} n'est pas réservé dans le ledger partagé."
             )
-        return marker, self._read_record(marker, diff_hash)
+        return marker, self._read_record(
+            marker, diff_hash, migrate_bare_legacy=migrate_bare_legacy,
+        )
 
     @staticmethod
     def _assert_active_generation(record: Mapping[str, object], claim_id: str) -> None:
@@ -2757,7 +2761,8 @@ def claimed_review_diff(
     # Hold the shared lock on the writer's existing inode until emission
     # completes. A recovery still requires the exclusive lock.
     with deduplicator._locked(readonly=True):
-        _, record = deduplicator._record_for(expected_hash)
+        # Legacy migration writes the marker and belongs only to exclusive callers.
+        _, record = deduplicator._record_for(expected_hash, migrate_bare_legacy=False)
         deduplicator._assert_active_generation(record, claim_id)
         deduplicator._assert_coordinates(record, coordinates)
         claimed_head = deduplicator._assert_current_head(record, coordinates["root"])
