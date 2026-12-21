@@ -2489,19 +2489,21 @@ def test_pinned_codex_reviewer_preview_does_not_authorize_resolution(pinned_revi
 
 
 @pytest.mark.parametrize("roster", [[], ["--available-model", "gpt-6.1-sol"]])
-def test_pinned_codex_reviewer_cli_resolve_does_not_reuse_preview(pinned_reviewer, capsys, roster):
-    main(["show", "--host", "codex", "--root", str(pinned_reviewer.root)])
-    capsys.readouterr()
-
+def test_pinned_codex_reviewer_cli_resolve_refuses_unavailable_model(pinned_reviewer, capsys, roster):
     with pytest.raises(SystemExit) as exc:
         main(["resolve", "reviewer", "--host", "codex", "--root", str(pinned_reviewer.root), *roster])
     assert "épinglé" in str(exc.value)
     assert capsys.readouterr().out == ""
 
 
-@pytest.mark.parametrize("omitted", ["claim", "claim_id", "base"])
-def test_pinned_codex_reviewer_spawn_plan_still_requires_exact_claim_identity(
-    pinned_reviewer, omitted,
+@pytest.mark.parametrize(("omitted", "message"), [
+    ("claim", "verdict commun requis"),
+    ("claim_id", "claim_id actif invalide"),
+    ("base", "base du vérificateur invalide"),
+    (None, None),
+])
+def test_codex_reviewer_spawn_plan_checks_claim_before_planning_pinned_route(
+    pinned_reviewer, omitted, message,
 ):
     from foundry.routing_facades import codex_spawn_plan
 
@@ -2510,12 +2512,22 @@ def test_pinned_codex_reviewer_spawn_plan_still_requires_exact_claim_identity(
         "generation": 1, "claim_id": "a" * 64,
         **_review_coordinates(pinned_reviewer.root),
     }
-    if omitted != "claim":
+    if omitted not in (None, "claim"):
         del claim[omitted]
 
-    with pytest.raises(RoutingConfigError):
-        codex_spawn_plan(
+    def plan():
+        return codex_spawn_plan(
             "reviewer", "Goal:\nReview.\nInputs:\nDiff.\nConstraints:\nRead only.\nDone when:\nVerdict.",
             root=pinned_reviewer.root, available_models={"gpt-6.2-sol"},
             review_claim=None if omitted == "claim" else claim, _observe=False,
         )
+
+    if message:
+        with pytest.raises(RoutingConfigError, match=message):
+            plan()
+    else:
+        rendered = plan()
+        assert rendered["mode"] == "subagent"
+        assert rendered["review_claim"]["claim_id"] == claim["claim_id"]
+        assert rendered["spawn"]["model"] == "gpt-6.2-sol"
+        assert rendered["spawn"]["reasoning_effort"] == "high"
