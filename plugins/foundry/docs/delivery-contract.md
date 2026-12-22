@@ -1,7 +1,7 @@
 # Delivery-proof contract prototype
 
-`foundry.delivery_contract` is an opt-in, read-only prototype for observing one
-existing project-native proof after merge. It is deliberately closed to the public
+The original `foundry.delivery_contract` pilot observes one existing project-native
+proof after merge. It is deliberately closed to the public
 repository `patobiskoto/patolabs-plugins` and GitHub's check-runs REST endpoint. It has
 no CLI, hook, command execution, credential parameter, GitHub write, tracker
 transition, merge, deployment, smoke trigger, rollback, or remote receipt store.
@@ -99,3 +99,25 @@ outcome. A required null/absent fact yields `unavailable`, never true or false. 
 prototype remains distinct from merge, tracker `done`, routing, model calls, and every
 delivery authority governed by FOUNDRY-ADR-0011, FOUNDRY-ADR-0002,
 FOUNDRY-ADR-0005, and FOUNDRY-ADR-0008.
+
+## Native delivery evidence evaluator
+
+The native schema is separate from the closed check-runs pilot.
+`delivery_contract.validate_native_delivery_contract()` accepts a project, exact
+target and source identities, adapter version, and a bounded evidence age.
+`delivery_contract._NATIVE_ADAPTERS` declares two profiles: OCI runtime evidence
+requires health and smoke results; installed-build evidence requires installation and
+smoke results.
+
+`delivery_contract.observe_native_delivery()` combines this declaration with a
+ticket list, commit, immutable artifact identity, verification window and normalized
+observation. It does not read providers or append to the pilot journal. A wake event
+cannot substitute for observations read independently from the declared trusted source.
+The evaluator does not authenticate that source; the native read path owns collection
+and provenance. `delivery_contract._native_outcome()` keeps stale, wrong-target,
+unknown or failed checks distinct from a verified delivery. A merge without an
+observation stays `merged`.
+
+The evaluator is not connected to a CLI or a tracker state change. It does not perform
+build, promotion or rollback, and does not change Done or the merge gate. Native
+collection, persistence and an end-to-end live pilot are separate integration work.
