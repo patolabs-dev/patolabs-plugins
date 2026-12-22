@@ -520,7 +520,7 @@ def _proof_data_dir_note() -> str:
             "~/.config/foundry) ; une preuve enregistrée ailleurs n'est pas vue.")
 
 
-def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None):
+def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None, ci_effect_id=None):
     allow_no_ci = "--allow-no-ci" in flags
     tr, ch = foundry.tracker(), foundry.codehost()
     binding = write.issue_binding(tr, issue_id)
@@ -921,9 +921,14 @@ def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None):
             # path, but generic trackers retain their normal behavior.
             write.preflight_merge_effect(tr)
         if before_codehost_write is not None:
+            if not isinstance(ci_effect_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,119}", ci_effect_id):
+                raise SystemExit("named CI coordinates unavailable")
+            from foundry.command_worker import _digest
+
             before_codehost_write(
                 issue=issue_id, number=int(pr_number), head=pr.sha, base=pr_base_sha or pr.base_sha,
                 url=pr.url,
+                ci_digest=_digest(write.ci_proof_material(ci_effect_id, pr.sha, gate)),
             )
         try:
             # pass the gated sha: GitHub refuses if the head moved since the CI verdict

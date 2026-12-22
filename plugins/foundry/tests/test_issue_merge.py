@@ -2059,10 +2059,16 @@ def test_named_boundary_refusal_after_native_ci_never_calls_github(monkeypatch):
     def boundary(**coordinates):
         assert sequence[-2:] == ["preflight", "read"]
         assert "ci" in sequence
-        assert coordinates == dict(issue="DEMO-7", number=12, head=pr.sha, base=pr.base_sha, url=pr_url)
+        from foundry.command_worker import _digest
+
+        expected = {"passed": True, "waived": False, "total": 1, "pending": [], "failing": []}
+        assert coordinates == dict(
+            issue="DEMO-7", number=12, head=pr.sha, base=pr.base_sha, url=pr_url,
+            ci_digest=_digest(write.ci_proof_material("effect-ci-1", pr.sha, expected)),
+        )
         sequence.append("refused")
         raise SystemExit("named recipe revoked during native CI")
 
     with pytest.raises(SystemExit, match="revoked during native CI"):
-        issue.merge("DEMO-7", "12", before_codehost_write=boundary)
+        issue.merge("DEMO-7", "12", before_codehost_write=boundary, ci_effect_id="effect-ci-1")
     assert sequence[-1] == "refused" and native["state"] == "review" and posts == []

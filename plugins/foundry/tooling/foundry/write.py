@@ -2069,6 +2069,15 @@ def link_adr_issue(tracker, adr, issue_ref: str):
     )
 
 
+def ci_proof_material(effect_id: str, sha: str, verdict: dict) -> dict:
+    """Canonical evidence shared by campaign receipts and the native merge gate."""
+    return {
+        "effect_id": effect_id, "head": sha, "passed": verdict["passed"],
+        "pending": sorted(verdict["pending"]), "failing": sorted(verdict["failing"]),
+        "total": verdict["total"], "waived": verdict["waived"],
+    }
+
+
 def ci_gate(codehost, repo: str, sha: str, allow_no_ci: bool = False) -> dict:
     """The merge invariant, in code. Returns a verdict; callers MUST honor `passed`.
 

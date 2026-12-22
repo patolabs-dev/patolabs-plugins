@@ -853,6 +853,7 @@ class FoundryPrimitiveRunner:
         self, envelope: EffectEnvelope, action: str, *extra: str,
         before_dispatch: Callable[[], None] | None = None,
         merge_boundary_check: Callable[[object], None] | None = None,
+        ci_effect_id: str | None = None,
     ) -> object:
         cwd = (
             self.root if action == "close-epic"
@@ -873,7 +874,8 @@ class FoundryPrimitiveRunner:
             str(self.tooling_root) if not current else f"{self.tooling_root}{os.pathsep}{current}"
         )
         if merge_boundary_check is not None:
-            if action != "merge" or before_dispatch is not None or len(extra) != 1:
+            if (action != "merge" or before_dispatch is not None or len(extra) != 1
+                    or ci_effect_id is None or _IDENTIFIER.fullmatch(ci_effect_id) is None):
                 raise CampaignError("frontière nominative de merge invalide")
             from foundry.merge_boundary import bridge
 
@@ -883,7 +885,7 @@ class FoundryPrimitiveRunner:
                 try:
                     result = self._run(
                         [sys.executable, "-m", "foundry.merge_boundary", envelope.issue_id,
-                         extra[0], str(descriptor)], cwd=cwd, operation=action, env=environment,
+                         extra[0], str(descriptor), ci_effect_id], cwd=cwd, operation=action, env=environment,
                         pass_fds=(descriptor,),
                     )
                 except RuntimeError:
@@ -1164,15 +1166,7 @@ class FoundryPrimitiveRunner:
             status = "blocked"
         material = (
             {"effect_id": envelope.effect_id, "head": pr.sha, "status": "waiting"}
-            if status == "waiting" else {
-                "effect_id": envelope.effect_id,
-                "head": pr.sha,
-                "passed": verdict["passed"],
-                "pending": sorted(verdict["pending"]),
-                "failing": sorted(verdict["failing"]),
-                "total": verdict["total"],
-                "waived": verdict["waived"],
-            }
+            if status == "waiting" else write.ci_proof_material(envelope.effect_id, pr.sha, verdict)
         )
         return self._receipt(envelope, status, material), pr
 
@@ -1287,11 +1281,16 @@ class FoundryPrimitiveRunner:
             self._issue_command(envelope, "merge", str(pr.number), before_dispatch=engage)
         else:
             expected = dict(issue=envelope.issue_id, number=pr.number,
-                            head=pr.sha, base=pr.base_sha, url=pr.url)
+                            head=pr.sha, base=pr.base_sha, url=pr.url,
+                            ci_digest=ci[0].proof_digest)
 
             def before_write(coordinates) -> None:
-                if coordinates != expected:
+                if (not isinstance(coordinates, dict)
+                        or {key: value for key, value in coordinates.items() if key != "ci_digest"}
+                        != {key: value for key, value in expected.items() if key != "ci_digest"}):
                     raise CampaignRevalidationError("merge_recipe_coordinates_changed")
+                if coordinates.get("ci_digest") != expected["ci_digest"]:
+                    raise CampaignRevalidationError("merge_recipe_ci_changed")
 
                 def final_authority() -> None:
                     if self._read_named_authority(human_envelope, pr=pr, review=review, ci=ci) is None:
@@ -1303,6 +1302,7 @@ class FoundryPrimitiveRunner:
 
             self._issue_command(
                 envelope, "merge", str(pr.number), merge_boundary_check=before_write,
+                ci_effect_id=ci[0].effect_id,
             )
         receipt = self._receipt(
             envelope, "completed", [envelope.effect_id, pr.number, pr.sha],

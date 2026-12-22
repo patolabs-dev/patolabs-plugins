@@ -4194,16 +4194,20 @@ def test_campaign_runtime_rejects_untranslated_claude_model_before_state(tmp_pat
     assert not state.exists()
 
 
-@pytest.mark.parametrize("failure_point", ["slow_ci", "dispatch", "revoked", "head_drift"])
+@pytest.mark.parametrize("failure_point", ["slow_ci", "dispatch", "revoked", "head_drift", "ci_drift"])
 def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypatch, failure_point):
+    from foundry import write
     from foundry.devhub_recipe_consent import DevHubConsentPort
 
     events = []
     clock = [10_000]
+    initial_ci = {"passed": True, "pending": [], "failing": [], "total": 1, "waived": False}
+    approved_ci_digest = _digest(write.ci_proof_material("effect-ci-12345678", HEAD, initial_ci))
 
     class MergeReceipts:
         def coordinates(self, _campaign_id, _issue_id, _attempt, step):
-            return StepReceipt(f"effect-{step}-12345678", "completed", DIGEST_A), 7, HEAD, BASE
+            return StepReceipt(f"effect-{step}-12345678", "completed",
+                               approved_ci_digest if step == "ci" else DIGEST_A), 7, HEAD, BASE
 
         def record(self, *_args, **_kwargs):
             pytest.fail("No merge receipt may be recorded after revocation or expiry")
@@ -4230,7 +4234,7 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
     def read_ci(_):
         if failure_point == "slow_ci":
             clock[0] = 11_000
-        return StepReceipt("effect-ci-12345678", "completed", DIGEST_A), pr
+        return StepReceipt("effect-ci-12345678", "completed", approved_ci_digest), pr
 
     runner._ci_observation = read_ci
 
@@ -4239,21 +4243,24 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
 
     runner.worktree = lambda *_: tmp_path
 
-    def child_merge(issue_id, number, *, before_codehost_write):
+    def child_merge(issue_id, number, *, before_codehost_write, ci_effect_id):
         if failure_point in {"dispatch", "revoked"}:
             clock[0] = 11_000
+        native_ci = dict(initial_ci, total=2 if failure_point == "ci_drift" else 1)
+        assert initial_ci["passed"] and native_ci["passed"]
         before_codehost_write(
             issue=issue_id, number=int(number),
             head="9" * 40 if failure_point == "head_drift" else pr.sha,
             base=pr.base_sha, url=pr.url,
+            ci_digest=_digest(write.ci_proof_material(ci_effect_id, pr.sha, native_ci)),
         )
         pytest.fail("GitHub write must be unreachable after revoked consent or HEAD drift")
 
     def child(argv, **kwargs):
         assert argv[2] == "foundry.merge_boundary"
-        assert kwargs["pass_fds"] == (int(argv[-1]),)
+        assert kwargs["pass_fds"] == (int(argv[-2]),)
         with pytest.raises(SystemExit, match="named merge boundary refused"):
-            merge_boundary.main([argv[-3], argv[-2], str(os.dup(int(argv[-1])))])
+            merge_boundary.main([argv[-4], argv[-3], str(os.dup(int(argv[-2]))), argv[-1]])
         raise RuntimeError("simulated unsuccessful trusted subprocess")
 
     monkeypatch.setattr(issue, "merge", child_merge)
@@ -4267,7 +4274,8 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
         final_authority()
         pytest.fail("Do not mark an effect after expiry or changed coordinates")
 
-    expected = "merge_recipe_coordinates_changed" if failure_point == "head_drift" else "human_gate_expired"
+    expected = {"head_drift": "merge_recipe_coordinates_changed",
+                "ci_drift": "merge_recipe_ci_changed"}.get(failure_point, "human_gate_expired")
     with pytest.raises(CampaignRevalidationError, match=expected):
         runner.merge_issue(envelope, engage=engage)
-    assert events == (["live"] if failure_point in {"slow_ci", "head_drift"} else ["live", "live"])
+    assert events == (["live"] if failure_point in {"slow_ci", "head_drift", "ci_drift"} else ["live", "live"])
