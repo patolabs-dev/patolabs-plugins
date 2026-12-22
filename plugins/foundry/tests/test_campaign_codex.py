@@ -180,6 +180,21 @@ class CampaignCodexTests(unittest.TestCase):
                 else:
                     self.assertEqual(result["status"], "fixture_passed")
 
+    def test_nonempty_turn_requires_positive_input_and_output_totals(self):
+        for field in ("input_tokens", "output_tokens"):
+            with self.subTest(field=field):
+                raw = fixture()
+                events = [json.loads(line) for line in raw["trace"].splitlines()]
+                usage = events[-1]["usage"]
+                usage["cached_input_tokens"] = 0
+                usage["reasoning_output_tokens"] = 0
+                usage[field] = 0
+                raw["trace"] = "".join(json.dumps(event) + "\n" for event in events)
+                result = qualify_fixture(raw)
+                self.assert_no_effect(result)
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["reason"], "native_trace_unproven")
+
     def test_quota_includes_known_cache_writes_without_double_counting(self):
         for writes, ceiling, expected in (
             (0, 12, "fixture_passed"),
