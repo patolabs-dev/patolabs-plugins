@@ -795,11 +795,12 @@ class FoundryPrimitiveRunner:
         self.tooling_root = Path(__file__).resolve().parents[1]
         self._worktree_lock = threading.RLock()
 
-    def _run(self, argv: list[str], *, cwd: Path, operation: str, env=None):
+    def _run(self, argv: list[str], *, cwd: Path, operation: str, env=None, pass_fds=()):
         try:
             completed = self.runner(
                 argv, cwd=cwd, capture_output=True, text=True,
                 timeout=MAX_IMPLEMENTATION_SECONDS, check=False, env=env,
+                **({"pass_fds": pass_fds} if pass_fds else {}),
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError(f"primitive Foundry {operation} expirée") from None
@@ -851,6 +852,7 @@ class FoundryPrimitiveRunner:
     def _issue_command(
         self, envelope: EffectEnvelope, action: str, *extra: str,
         before_dispatch: Callable[[], None] | None = None,
+        merge_boundary_check: Callable[[object], None] | None = None,
     ) -> object:
         cwd = (
             self.root if action == "close-epic"
@@ -870,6 +872,27 @@ class FoundryPrimitiveRunner:
         environment["PYTHONPATH"] = (
             str(self.tooling_root) if not current else f"{self.tooling_root}{os.pathsep}{current}"
         )
+        if merge_boundary_check is not None:
+            if action != "merge" or before_dispatch is not None or len(extra) != 1:
+                raise CampaignError("frontière nominative de merge invalide")
+            from foundry.merge_boundary import bridge
+
+            # Receipt/lease credentials stay in the authenticated parent.
+            environment.pop("DEVHUB_COMMAND_TOKEN", None)
+            with bridge(merge_boundary_check) as (descriptor, invoked, failure):
+                try:
+                    result = self._run(
+                        [sys.executable, "-m", "foundry.merge_boundary", envelope.issue_id,
+                         extra[0], str(descriptor)], cwd=cwd, operation=action, env=environment,
+                        pass_fds=(descriptor,),
+                    )
+                except RuntimeError:
+                    if failure and isinstance(failure[0], CampaignRevalidationError):
+                        raise failure[0] from None
+                    raise
+                if not invoked:
+                    raise CampaignRevalidationError("merge_recipe_boundary_unreached")
+                return result
         if before_dispatch is not None:
             before_dispatch()
         return self._run(
@@ -1260,23 +1283,27 @@ class FoundryPrimitiveRunner:
         )
         if self._human_authority(human_envelope, pr=pr, review=review, ci=ci) is None:
             raise CampaignRevalidationError("human_gate_expired")
-        def before_dispatch() -> None:
-            if self.devhub_consent is not None:
-                # The issue primitive independently rechecks its gates. Re-read named
-                # consent and scoped lease last, after slower review/CI checks and
-                # command preparation, before marking or launching any new effect.
-                _wt, _host, _repo, current = self._codehost_coordinates(envelope)
-                if (current.number, current.sha, current.base_sha, current.url) != (
-                    pr.number, pr.sha, pr.base_sha, pr.url,
-                ):
-                    raise CampaignRevalidationError("merge_recipe_coordinates_changed")
-                if self._read_named_authority(human_envelope, pr=current, review=review, ci=ci) is None:
-                    raise CampaignRevalidationError("human_gate_expired")
-            engage()
+        if self.devhub_consent is None:
+            self._issue_command(envelope, "merge", str(pr.number), before_dispatch=engage)
+        else:
+            expected = dict(issue=envelope.issue_id, number=pr.number,
+                            head=pr.sha, base=pr.base_sha, url=pr.url)
 
-        self._issue_command(
-            envelope, "merge", str(pr.number), before_dispatch=before_dispatch,
-        )
+            def before_write(coordinates) -> None:
+                if coordinates != expected:
+                    raise CampaignRevalidationError("merge_recipe_coordinates_changed")
+
+                def final_authority() -> None:
+                    if self._read_named_authority(human_envelope, pr=pr, review=review, ci=ci) is None:
+                        raise CampaignRevalidationError("human_gate_expired")
+
+                # Coordinator performs its own control/lease/authority reads first,
+                # then validates the consent directly before marking the dispatch.
+                engage(final_authority)
+
+            self._issue_command(
+                envelope, "merge", str(pr.number), merge_boundary_check=before_write,
+            )
         receipt = self._receipt(
             envelope, "completed", [envelope.effect_id, pr.number, pr.sha],
         )

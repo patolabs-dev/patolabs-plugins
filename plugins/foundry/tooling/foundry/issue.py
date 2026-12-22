@@ -520,7 +520,7 @@ def _proof_data_dir_note() -> str:
             "~/.config/foundry) ; une preuve enregistrée ailleurs n'est pas vue.")
 
 
-def merge(issue_id, pr_number, flags=()):
+def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None):
     allow_no_ci = "--allow-no-ci" in flags
     tr, ch = foundry.tracker(), foundry.codehost()
     binding = write.issue_binding(tr, issue_id)
@@ -920,6 +920,11 @@ def merge(issue_id, pr_number, flags=()):
             # every linked issue.  No coordinate re-read is available for this legacy
             # path, but generic trackers retain their normal behavior.
             write.preflight_merge_effect(tr)
+        if before_codehost_write is not None:
+            before_codehost_write(
+                issue=issue_id, number=int(pr_number), head=pr.sha, base=pr_base_sha or pr.base_sha,
+                url=pr.url,
+            )
         try:
             # pass the gated sha: GitHub refuses if the head moved since the CI verdict
             merged = ch.merge_pr(repo, int(pr_number), sha=pr.sha)

@@ -2028,3 +2028,41 @@ def test_unreadable_issue_is_not_recovered_without_override_port(monkeypatch):
             flags={"--allow-incomplete-ac", "--ac-override-reason=human_confirmed"},
         )
     assert events == []
+
+
+def test_named_boundary_refusal_after_native_ci_never_calls_github(monkeypatch):
+    native = {"state": "review"}
+    pr_url = "https://github.com/acme/demo/pull/12"
+    tracker, posts = _youtrack_transport(monkeypatch, native, pr_url=pr_url)
+    pr = SimpleNamespace(
+        number=12, url=pr_url, sha="a"*40, base_sha="c"*40,
+        head="feat/demo-7", base="main", state="open", merged=False, merge_sha=None,
+    )
+    sequence = []
+    codehost = SimpleNamespace(
+        name="github", resolve_repo=lambda: "acme/demo",
+        get_pr=lambda *_: sequence.append("read") or pr,
+        merge_pr=lambda *_a, **_kw: pytest.fail("No GitHub merge after final consent refusal"),
+    )
+    monkeypatch.setattr(issue.foundry, "tracker", lambda: tracker)
+    monkeypatch.setattr(issue.foundry, "codehost", lambda: codehost)
+    monkeypatch.setattr(write, "issue_binding", lambda *_args: None)
+    monkeypatch.setattr(issue, "_observe_receipt", lambda *_args: None)
+    monkeypatch.setattr(write, "preflight_merge_effect", lambda *_args: sequence.append("preflight"))
+    monkeypatch.setattr(write, "ci_gate", lambda *_args, **_kwargs: sequence.append("ci") or {
+        "passed": True, "waived": False, "total": 1, "pending": [], "failing": [],
+    })
+    monkeypatch.setattr(issue, "git_head", lambda: pr.sha)
+    monkeypatch.setattr(issue, "git_diff", lambda **_kwargs: b"exact-diff")
+    _valid_review_proof(monkeypatch)
+
+    def boundary(**coordinates):
+        assert sequence[-2:] == ["preflight", "read"]
+        assert "ci" in sequence
+        assert coordinates == dict(issue="DEMO-7", number=12, head=pr.sha, base=pr.base_sha, url=pr_url)
+        sequence.append("refused")
+        raise SystemExit("named recipe revoked during native CI")
+
+    with pytest.raises(SystemExit, match="revoked during native CI"):
+        issue.merge("DEMO-7", "12", before_codehost_write=boundary)
+    assert sequence[-1] == "refused" and native["state"] == "review" and posts == []

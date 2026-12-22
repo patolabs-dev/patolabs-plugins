@@ -144,7 +144,7 @@ def test_http_reader_fresh_auth_bound_request_never_reuses_conflict(receipt, mon
     assert json.loads(observed[2][2]) == {"schema_version": SCHEMA, "binding": b}
 
 
-@pytest.mark.parametrize("shift", ["keep", "lease", "expiry", "version", "sequence", "epoch", "revoked", "receipt_expires_during_read"])
+@pytest.mark.parametrize("shift", ["keep", "lease", "expiry", "version", "sequence", "epoch", "revoked", "receipt_expires_during_read", "lease_expires_during_final_binding"])
 def test_scoped_port_rechecks_cas_before_yielding_receipt(receipt, shift):
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -161,13 +161,21 @@ def test_scoped_port_rechecks_cas_before_yielding_receipt(receipt, shift):
             lease=SimpleNamespace(id=lease, worker_id="worker", expires_at=expiry),
         )
 
-    pre = state()
+    pre = state(expiry=5500) if shift == "lease_expires_during_final_binding" else state()
     post = {"lease": state(lease="other"), "expiry": state(expiry=5000),
             "version": state(version=5), "sequence": state(sequence=9)}.get(shift, pre)
     get_command = Mock(side_effect=[pre, post])
-    get_binding = Mock(side_effect=[b, dict(b, access_epoch=4) if shift == "epoch" else b])
+    time = [5000]
+
+    def final_binding():
+        assert get_command.call_count == 1
+        if shift == "lease_expires_during_final_binding":
+            time[0] = 5500  # Receipt remains valid until 6000; only the lease expires.
+        return dict(b, access_epoch=4) if shift == "epoch" else b
+
+    get_binding = Mock(side_effect=lambda _: b if get_binding.call_count == 1 else final_binding())
     get_receipt = Mock(return_value=None if shift == "revoked" else receipt)
-    clock = Mock(side_effect=[5000, 5000, 6000 if shift == "receipt_expires_during_read" else 5000])
+    clock = Mock(side_effect=lambda: 6000 if shift == "receipt_expires_during_read" and clock.call_count == 3 else time[0])
     port = leased_consent_port(
         project="FAKE", command_id="cmd", lease_id="own", worker_id="worker",
         now_ms=clock, read_command=get_command, read_binding=get_binding,

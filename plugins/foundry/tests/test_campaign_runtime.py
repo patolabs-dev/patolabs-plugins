@@ -4194,8 +4194,8 @@ def test_campaign_runtime_rejects_untranslated_claude_model_before_state(tmp_pat
     assert not state.exists()
 
 
-@pytest.mark.parametrize("failure_point", ["slow_ci", "dispatch"])
-def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, failure_point):
+@pytest.mark.parametrize("failure_point", ["slow_ci", "dispatch", "revoked", "head_drift"])
+def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypatch, failure_point):
     from foundry.devhub_recipe_consent import DevHubConsentPort
 
     events = []
@@ -4234,18 +4234,40 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, failure_p
 
     runner._ci_observation = read_ci
 
-    def worktree(*_args):
-        assert failure_point == "dispatch"
-        clock[0] = 11_000
-        return tmp_path
+    import os
+    from foundry import issue, merge_boundary
 
-    runner.worktree = worktree
-    runner._run = lambda *_a, **_k: pytest.fail("No merge subprocess after receipt expiry")
+    runner.worktree = lambda *_: tmp_path
+
+    def child_merge(issue_id, number, *, before_codehost_write):
+        if failure_point in {"dispatch", "revoked"}:
+            clock[0] = 11_000
+        before_codehost_write(
+            issue=issue_id, number=int(number),
+            head="9" * 40 if failure_point == "head_drift" else pr.sha,
+            base=pr.base_sha, url=pr.url,
+        )
+        pytest.fail("GitHub write must be unreachable after revoked consent or HEAD drift")
+
+    def child(argv, **kwargs):
+        assert argv[2] == "foundry.merge_boundary"
+        assert kwargs["pass_fds"] == (int(argv[-1]),)
+        with pytest.raises(SystemExit, match="named merge boundary refused"):
+            merge_boundary.main([argv[-3], argv[-2], str(os.dup(int(argv[-1])))])
+        raise RuntimeError("simulated unsuccessful trusted subprocess")
+
+    monkeypatch.setattr(issue, "merge", child_merge)
+    runner._run = child
     envelope = EffectEnvelope(
         "campaign-1", "command-1", "DEVHUB", "DEVHUB-20", "DEVHUB-21", 1,
         "merge", "effect-merge-12345678", "work-merge-12345678", "lease-1",
         20_000, DIGEST_A, DIGEST_B, DIGEST_C, None, 0,
     )
-    with pytest.raises(CampaignRevalidationError, match="human_gate_expired"):
-        runner.merge_issue(envelope, engage=lambda: pytest.fail("Do not mark an effect after expiry"))
-    assert events == (["live"] if failure_point == "slow_ci" else ["live", "live"])
+    def engage(final_authority):
+        final_authority()
+        pytest.fail("Do not mark an effect after expiry or changed coordinates")
+
+    expected = "merge_recipe_coordinates_changed" if failure_point == "head_drift" else "human_gate_expired"
+    with pytest.raises(CampaignRevalidationError, match=expected):
+        runner.merge_issue(envelope, engage=engage)
+    assert events == (["live"] if failure_point in {"slow_ci", "head_drift"} else ["live", "live"])

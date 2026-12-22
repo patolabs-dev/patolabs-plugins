@@ -240,11 +240,11 @@ def leased_consent_port(
         payload = read_receipt(
             project=project, command_id=command_id, request_id=expected["request_id"],
         )
+        current_binding = read_binding(local)
         after = read_command(command_id)
-        if (not guard(after) or before.version != after.version
+        if (current_binding != expected or not guard(after) or before.version != after.version
                 or before.state != after.state
-                or before.next_event_sequence != after.next_event_sequence
-                or read_binding(local) != expected):
+                or before.next_event_sequence != after.next_event_sequence):
             return None
         if verified_receipt_id(payload, authoritative=expected, now_ms=now_ms()) is None:
             return None

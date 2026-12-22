@@ -4139,7 +4139,7 @@ class CampaignCoordinator:
             if not (recovering_engaged_merge and observe_engaged_merge):
                 self._observe(spec)
 
-        def engage_merge() -> None:
+        def engage_merge(final_authority: Callable[[], None] | None = None) -> None:
             nonlocal engaged
             if step != "merge" or engaged:
                 raise CampaignError("engagement merge contradictoire")
@@ -4147,6 +4147,8 @@ class CampaignCoordinator:
             # boundary, after its gate/PR preflight.  A control observed here wins
             # and leaves the intent explicitly not engaged.
             prepare_effect()
+            if final_authority is not None:
+                final_authority()
             self.store.mark_merge_dispatch_started(
                 spec.campaign_id, issue_id, attempt,
             )
