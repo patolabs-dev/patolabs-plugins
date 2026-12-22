@@ -492,17 +492,35 @@ class AuthorityProducer:
         if len(encoded) > MAX_AUTHORITY_BYTES:
             raise CommandWorkerError("authority snapshot too large")
         # Validate with the same reader before the only externally visible rename.
-        staging = self.directory / f".{filename}.staging"
-        staging.mkdir(mode=0o700)
+        staging = f".{filename}.staging"
+        os.mkdir(staging, mode=0o700, dir_fd=directory_fd)
+        staging_fd = None
         try:
-            staging.chmod(0o700)
-            with Path(staging, filename).open("xb") as stream:
+            # The command's lock belongs to directory_fd. Every stage path is
+            # relative to that same inode, even if a parent alias moves.
+            self._repair_private_entry(directory_fd, staging, directory=True)
+            staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            descriptor = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=staging_fd)
+            with os.fdopen(descriptor, "wb") as stream:
                 os.fchmod(stream.fileno(), 0o600)
                 stream.write(encoded)
-            FileAuthoritySource(staging, now_ms=now_ms, current_head=current_head).load(command)
+                stream.flush()
+                staged_generation = snapshot_generation(os.fstat(staging_fd), os.fstat(stream.fileno()), encoded)
+            FileAuthoritySource._validate_staging(
+                staging_fd, command, now_ms=now_ms, current_head=current_head,
+                expected_generation=staged_generation,
+            )
         finally:
-            Path(staging, filename).unlink(missing_ok=True)
-            staging.rmdir()
+            if staging_fd is not None:
+                try:
+                    try:
+                        os.unlink(filename, dir_fd=staging_fd)
+                    except FileNotFoundError:
+                        pass
+                finally:
+                    os.close(staging_fd)
+            os.rmdir(staging, dir_fd=directory_fd)
         if binding != _binding_digest(command) or lease != _lease(command):
             raise CommandWorkerError("authority command changed during production")
         unwrap_snapshot(envelope, command, now_ms(), current_head)

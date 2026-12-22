@@ -452,6 +452,11 @@ fsync. The reader matches those coordinates to its own open descriptors and
 actual bytes, not a separately resolved pathname, before accepting the
 observation. A parent path change or same-content file replacement refuses the
 refresh; standalone historical readers retain their original contract.
+Staging creation, file read/validation and cleanup use only directory
+descriptors anchored to the command lock; a parent alias change during
+validation cannot redirect a temporary write/deletion to a different lock
+holder. Staging validation borrows an open descriptor and never returns
+an authority that outlives that descriptor.
 
 For a produced snapshot composed with live DevHub recipe mode/plan, the final
 HEAD, inode/generation and expiry witness belongs to the original local read.

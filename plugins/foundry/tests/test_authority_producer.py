@@ -1210,3 +1210,56 @@ def test_refresh_checks_exact_publication_before_live_devhub_read(tmp_path, monk
         source.load(command)
     transport.mode.assert_not_called()
     transport.plan.assert_not_called()
+
+
+@pytest.mark.parametrize('validation_fails', [False, True])
+def test_staging_is_anchored_when_parent_alias_moves_during_validation(tmp_path, monkeypatch, validation_fails):
+    import fcntl
+    from foundry.command_worker import CommandRevalidationError
+
+    old_parent, new_parent = tmp_path / 'old', tmp_path / 'new'
+    old_parent.mkdir()
+    new_parent.mkdir()
+    a, b = old_parent / 'authority', new_parent / 'authority'
+    a.mkdir(mode=0o700)
+    b.mkdir(mode=0o700)
+    command, producer, _, _, _ = setup_producer(a)
+    alias = tmp_path / 'alias'
+    alias.symlink_to(old_parent, target_is_directory=True)
+    producer.directory = alias / 'authority'
+    source = RefreshingAuthoritySource(producer)
+    name = f'{command.id}.json'
+    # A legitimate independent refresh in B already owns the same per-command
+    # lock and its private stage. A's directory switch must never touch it.
+    b_lock = os.open(b / f'.{name}.lock', os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(b_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    stage_b = b / f'.{name}.staging'
+    stage_b.mkdir(mode=0o700)
+    sentinel = stage_b / name
+    sentinel.write_bytes(b'other active publisher')
+    sentinel.chmod(0o600)
+    initial_inode = sentinel.stat().st_ino
+    validate = FileAuthoritySource._validate_staging
+
+    def switched(cls, directory_fd, *args, **kwargs):
+        assert os.fstat(directory_fd).st_ino == (a / f'.{name}.staging').stat().st_ino
+        alias.unlink()
+        alias.symlink_to(new_parent, target_is_directory=True)
+        if validation_fails:
+            raise CommandRevalidationError('fixture staging validation failed')
+        return validate(directory_fd, *args, **kwargs)
+
+    monkeypatch.setattr(FileAuthoritySource, '_validate_staging', classmethod(switched))
+    try:
+        if validation_fails:
+            with pytest.raises(CommandRevalidationError, match='fixture staging validation failed'):
+                source.load(command)
+            assert not (a / name).exists()
+        else:
+            assert source.load(command).observation.host_available is True
+            assert (a / name).is_file()
+        assert not (a / f'.{name}.staging').exists()
+        assert sentinel.stat().st_ino == initial_inode and sentinel.read_bytes() == b'other active publisher'
+        assert not (b / name).exists()
+    finally:
+        os.close(b_lock)

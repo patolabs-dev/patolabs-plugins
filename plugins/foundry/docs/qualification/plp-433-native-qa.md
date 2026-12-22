@@ -272,3 +272,31 @@ All sources are synthetic and no actual campaign or provider effect ran.
 
 No production authority, host source, installation, activation or deployment
 is qualified by these fixtures.
+
+## G9: anchor staging to the locked directory
+
+The independent G8 review identified that staging could still resolve a changed
+parent alias during validation. G9 creates, opens, validates and removes the
+staging file relative to the locked directory descriptor. Validation borrows
+that exact staging descriptor rather than resolving a pathname; the existing
+publication and post-live-read generation witnesses remain in force. Regressions
+switch the alias during successful and refused validation, and ensure the
+independently locked directory B's same-name staging file is untouched.
+233 focused tests passed; the Python multithreaded fork warning remains visible.
+
+The exact G9 producer and runtime hashes in the two new receipts were tested
+against DevHub revision 50a82a3b1d7787ddb5e3705ec0d4e059554ada28.
+After an interrupted fixture left its disposable disk in emergency mode, a new
+isolated disk was initialized from the verified Ubuntu image; both cases below
+used that same new disk throughout their respective cold-restart observations.
+Both prove absent SSH/QMP, persisted consent while offline, natural expiry of
+the old lease, distinct boot identities on the same disk, automatic systemd
+recovery, zero refusal appends and one running event under a new lease.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,588 | 12,463 | 12,408 | 0 | 1 |
+| Revoked approval | 41,696 | 12,581 | 12,520 | 0 | 1 |
+
+All sources remain synthetic. Neither real campaign effects nor production
+authority, quota, installation, activation or deployment were tested.

@@ -132,21 +132,39 @@ class FileAuthoritySource:
     """Re-read one bounded, digest-bound local observation on every check."""
 
     def __init__(
-        self, directory: str | os.PathLike, *, now_ms: Callable[[], int] | None = None,
-        current_head: Callable[[], str] | None = None,
+        self, directory: str | os.PathLike | None, *, now_ms: Callable[[], int] | None = None,
+        current_head: Callable[[], str] | None = None, _staging_fd: int | None = None,
     ):
         self.current_head = current_head
-        self.directory = Path(directory).expanduser().resolve()
-        if not self.directory.is_dir():
+        self._staging_fd = _staging_fd
+        if (directory is None) == (_staging_fd is None):
+            raise ValueError("one authority directory identity required")
+        self.directory = Path(directory).expanduser().resolve() if directory is not None else None
+        if self.directory is not None and not self.directory.is_dir():
             raise ValueError("répertoire d'autorité Foundry absent")
         self.now_ms = now_ms or (lambda: int(time.time() * 1000))
+
+    def _open_directory(self):
+        if self._staging_fd is not None:
+            # Producer owns the lifetime of this fd; only staging validation
+            # uses it. No path resolution or path-derived fallback is allowed.
+            return os.dup(self._staging_fd)
+        return os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+    @classmethod
+    def _validate_staging(cls, directory_fd, command, *, now_ms, current_head, expected_generation):
+        # Do not return an authority/witness whose borrowed descriptor may be
+        # closed after this private staging validation completes.
+        cls(None, now_ms=now_ms, current_head=current_head, _staging_fd=directory_fd).load(
+            command, expected_generation=expected_generation,
+        )
 
     def load(self, command: DevHubCommand, *, expected_generation=None) -> RuntimeAuthority:
         if _IDENTIFIER.fullmatch(command.id) is None:
             raise CommandWorkerError("identité d'autorité Foundry invalide")
         name = f"{command.id}.json"
         try:
-            directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            directory_fd = self._open_directory()
             try:
                 directory = os.fstat(directory_fd)
                 descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
@@ -431,7 +449,7 @@ class FileAuthoritySource:
                 # An open descriptor can outlive unlink. No external callbacks
                 # after this generation witness.
                 try:
-                    current_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    current_fd = self._open_directory()
                     try:
                         current_dir = os.fstat(current_fd)
                         current = os.stat(name, dir_fd=current_fd, follow_symlinks=False)
