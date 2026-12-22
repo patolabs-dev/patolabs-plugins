@@ -339,7 +339,11 @@ observed by the merge gate, grouped by source and sorted by provider ID.
 Missing native identity evidence cannot authorize a named merge. Before dispatch
 the native gate observes those same sources again; different identities are a
 different proof even when both verdicts are green. The named human gate rechecks
-those proofs and PR coordinates after receipt lookup. It retains the verified
+those proofs, PR coordinates and the receipt’s exact issue version after receipt
+lookup. The review proof and version come from the same native issue read
+(`campaign_runtime.py::_review_observation`). The targeted wake uses that same
+check before returning consent provenance; the merge child independently compares
+the version with its final tracker read (`issue.py::merge`). It retains the verified
 receipt deadline and checks wall and monotonic time immediately before writing
 and before committing the local receipt (`campaign_runtime.py::human_gate`,
 `CampaignEffectStore.record`). This does not make remote revocation and local

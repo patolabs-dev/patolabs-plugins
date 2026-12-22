@@ -2385,12 +2385,13 @@ def test_named_running_http_guard_precedes_open_and_preserves_no_send(monkeypatc
     assert events == ["request_ready", "guard_expired"]
 
 
-@pytest.mark.parametrize("changed", ["none", "head", "review", "pending-ci", "new-ci-fingerprint"])
+@pytest.mark.parametrize("changed", ["none", "head", "review", "pending-ci", "new-ci-fingerprint", "version_only"])
 def test_wake_rechecks_exact_proofs_after_native_receipt_before_running(tmp_path, changed):
     from dataclasses import dataclass, replace
     from types import SimpleNamespace
     from foundry.campaign_coordinator import StepReceipt
     from foundry.campaign_runtime import FoundryPrimitiveRunner
+    from foundry.devhub_recipe_consent import VerifiedRecipeAuthority
 
     @dataclass(frozen=True)
     class CoordinateEnvelope:
@@ -2424,9 +2425,13 @@ def test_wake_rechecks_exact_proofs_after_native_receipt_before_running(tmp_path
             current["ci"] = replace(ci, status="waiting")
         elif changed == "new-ci-fingerprint":
             current["ci"] = replace(ci, proof_digest="e"*64)
-        return 12_000
+        return VerifiedRecipeAuthority("receipt", 12_000, 3)
 
-    def observe_review(_):
+    def observe_review(_, *, expected_issue_version):
+        assert expected_issue_version == 3
+        if changed == "version_only":
+            reads.append("review")
+            return current["review"], pr, False
         reads.append("review")
         return current["review"], pr, True
 

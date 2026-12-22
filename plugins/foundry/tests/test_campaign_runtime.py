@@ -4409,7 +4409,7 @@ def test_named_merge_boundary_launches_installed_code_in_real_isolated_python(tm
 
 @pytest.mark.parametrize("drift", [
     "none", "head", "review", "same_sha_ci_pending", "receipt_time", "review_time",
-    "ci_time", "pr_time", "journal_time", "commit_time", "clock_rollback",
+    "ci_time", "pr_time", "journal_time", "commit_time", "clock_rollback", "version_only",
 ])
 def test_named_human_gate_revalidates_after_receipt_read(tmp_path, monkeypatch, drift):
     from foundry.devhub_recipe_consent import VerifiedRecipeAuthority
@@ -4460,7 +4460,19 @@ def test_named_human_gate_revalidates_after_receipt_read(tmp_path, monkeypatch, 
         devhub_consent=SimpleNamespace(read_verified_authority=read_authority),
     )
 
-    def read_review(_):
+    native_review = runner._review_observation
+    monkeypatch.setattr("foundry.campaign_runtime.git_head", lambda _: HEAD)
+
+    def get_issue(issue_id):
+        return SimpleNamespace(id=issue_id, body="same", version=4 if receipt_read else 3)
+
+    monkeypatch.setattr("foundry.campaign_runtime.foundry.tracker",
+                        lambda: SimpleNamespace(get_issue=get_issue))
+
+    def read_review(envelope, *, expected_issue_version=None):
+        if receipt_read and drift == "version_only":
+            assert expected_issue_version == 3
+            return native_review(envelope, expected_issue_version=expected_issue_version)
         advance("review_time")
         current = replace(review, proof_digest=DIGEST_C) if receipt_read and drift == "review" else review
         return current, pr, True

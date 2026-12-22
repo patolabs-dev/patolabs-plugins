@@ -1086,7 +1086,8 @@ class FoundryPrimitiveRunner:
         )
 
     def _review_observation(
-        self, envelope: EffectEnvelope | ReviewRemediationTarget,
+        self, envelope: EffectEnvelope | ReviewRemediationTarget, *,
+        expected_issue_version: int | None = None,
     ) -> tuple[StepReceipt, object, bool]:
         """Read the exact current PR and structured review proof without writing."""
         worktree, _codehost, _repo, pr = self._codehost_coordinates(envelope)
@@ -1097,6 +1098,11 @@ class FoundryPrimitiveRunner:
                 False,
             )
         issue = foundry.tracker().get_issue(envelope.issue_id)
+        if expected_issue_version is not None and (
+            issue.id != envelope.issue_id or type(issue.version) is not int
+            or issue.version != expected_issue_version
+        ):
+            return self._receipt(envelope, "unknown", [envelope.effect_id, "issue-version-drift"]), pr, False
         proof_store = AcceptanceProofStore(repository_identity(self.root))
         coordinates = {
             "issue_id": issue.id,
@@ -1229,9 +1235,12 @@ class FoundryPrimitiveRunner:
             return None
         return self._read_named_authority(envelope, pr=pr, review=review, ci=ci, deadline=deadline, verified=verified)
 
-    def _named_gate_proofs_current(self, envelope, *, pr, review, ci, final=False) -> bool:
+    def _named_gate_proofs_current(
+        self, envelope, *, pr, review, ci, authority: VerifiedRecipeAuthority | None = None,
+    ) -> bool:
         current_review, review_pr, recordable = self._review_observation(
             replace(envelope, step="review", effect_id=review[0].effect_id),
+            **({"expected_issue_version": authority.issue_version} if authority is not None else {}),
         )
         current_ci, ci_pr = self._ci_observation(
             replace(envelope, step="ci", effect_id=ci[0].effect_id),
@@ -1244,7 +1253,7 @@ class FoundryPrimitiveRunner:
                 or review[1:] != expected[:3] or ci[1:] != expected[:3]
                 or coordinates(review_pr) != expected or coordinates(ci_pr) != expected):
             return False
-        if final:
+        if authority is not None:
             _worktree, _codehost, _repo, latest = self._codehost_coordinates(envelope)
             if (coordinates(latest) != expected or latest.state != "open" or latest.merged
                     or latest.head != pr.head or latest.base != pr.base):
@@ -1257,7 +1266,10 @@ class FoundryPrimitiveRunner:
         )
 
         before = sample_authority_clock(self.now_ms)
-        received = self._read_named_authority(envelope, pr=pr, review=review, ci=ci, deadline=True)
+        authority = self._read_named_authority(envelope, pr=pr, review=review, ci=ci, verified=True)
+        if not isinstance(authority, VerifiedRecipeAuthority):
+            return None
+        received = authority.deadline_ms
         checked = sample_authority_clock(self.now_ms)
         monotonic = bound_authority_clock(received, before, checked)
         if not authority_clock_live(received, monotonic, checked, checked):
@@ -1266,7 +1278,7 @@ class FoundryPrimitiveRunner:
         # proof to change. Re-read all native proofs once, then let the worker
         # check its absolute time and the server CAS the same pause/lease.
         try:
-            if not self._named_gate_proofs_current(envelope, pr=pr, review=review, ci=ci, final=True):
+            if not self._named_gate_proofs_current(envelope, pr=pr, review=review, ci=ci, authority=authority):
                 return None
         except (CampaignError, RoutingConfigError):
             return None
@@ -1329,7 +1341,7 @@ class FoundryPrimitiveRunner:
 
         try:
             require_live()
-            if not self._named_gate_proofs_current(envelope, pr=pr, review=review, ci=ci, final=True):
+            if not self._named_gate_proofs_current(envelope, pr=pr, review=review, ci=ci, authority=approval):
                 return persist(None)
             return persist(approval.receipt_id, check_before_persist=require_live)
         except (CampaignRevalidationError, RoutingConfigError):
