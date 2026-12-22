@@ -411,6 +411,7 @@ def test_final_publication_revalidates_and_cleans_pending(tmp_path, drift):
         reader.load(command)
 
 
+@pytest.mark.timing_sensitive
 def test_failed_watchdog_handshake_reaps_started_adapter(tmp_path, monkeypatch):
     import time
     from foundry.authority_producer import _bounded_read
@@ -427,7 +428,9 @@ def test_failed_watchdog_handshake_reaps_started_adapter(tmp_path, monkeypatch):
         return write(fd, payload)
 
     def hang():
-        identity.write_text(str(os.getpid()))
+        pending_identity = identity.with_suffix(".pending")
+        pending_identity.write_text(str(os.getpid()))
+        pending_identity.replace(identity)
         time.sleep(30)
 
     # A parallel test runner can own unrelated children. Check only the
