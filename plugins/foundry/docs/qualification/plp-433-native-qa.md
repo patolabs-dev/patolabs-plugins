@@ -295,8 +295,39 @@ recovery, zero refusal appends and one running event under a new lease.
 
 | Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Missing quota | 41,588 | 12,463 | 12,408 | 0 | 1 |
-| Revoked approval | 41,696 | 12,581 | 12,520 | 0 | 1 |
+| Missing quota | 41,588 | 12,463 | 12,380 | 0 | 1 |
+| Revoked approval | 41,696 | 12,581 | 12,477 | 0 | 1 |
 
 All sources remain synthetic. Neither real campaign effects nor production
 authority, quota, installation, activation or deployment were tested.
+
+## G10: revalidate the configured directory
+
+G9's independent review found a parent alias could move after staging
+validation so the locked directory was no longer the configured destination.
+G10 compares the configured directory to the owned descriptor immediately
+before and after publication; on a failed post-rename check revokes the
+publication under that same lock. The refreshing reader also compares the
+initial pinned and currently configured directories on both initial and final
+generation checks, including after the live DevHub read. No operation on the
+other independently locked directory is added. Standalone historical readers
+remain unchanged. Regressions switch the path during staging, at rename, after
+publication, and before the final witness. 235 focused tests and separately
+the additional rename regression passed; three Python fork warnings remain.
+The previous G9 table's controller-request durations have been corrected from
+the receipts (not the worker-availability timestamp).
+
+Both G10 receipts match the exact sources and merged DevHub revision
+50a82a3b1d7787ddb5e3705ec0d4e059554ada28. The real isolated QEMU Linux guest
+was stopped, SSH and QMP gone, consent retained outside the guest, old lease
+naturally expired, disk retained, boot identity changed, systemd recovered
+automatically, zero refusal appends and exactly one running event under the
+replacement lease.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,893 | 12,786 | 12,726 | 0 | 1 |
+| Revoked approval | 40,935 | 11,851 | 11,664 | 0 | 1 |
+
+All input sources and effects are synthetic. No production host, quota,
+provider, rollout, deployment or campaign mutation was qualified.

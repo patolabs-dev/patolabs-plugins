@@ -1256,10 +1256,78 @@ def test_staging_is_anchored_when_parent_alias_moves_during_validation(tmp_path,
                 source.load(command)
             assert not (a / name).exists()
         else:
-            assert source.load(command).observation.host_available is True
-            assert (a / name).is_file()
+            with pytest.raises(CommandRevalidationError, match='published authority generation changed'):
+                source.load(command)
+            assert not (a / name).exists()
         assert not (a / f'.{name}.staging').exists()
         assert sentinel.stat().st_ino == initial_inode and sentinel.read_bytes() == b'other active publisher'
         assert not (b / name).exists()
     finally:
         os.close(b_lock)
+
+@pytest.mark.parametrize("when", ["after_publish", "after_read"])
+def test_refresh_rechecks_configured_alias_after_exact_publication(tmp_path, monkeypatch, when):
+    from foundry.command_worker import CommandRevalidationError
+
+    old_parent, new_parent = tmp_path / "old", tmp_path / "new"
+    old_parent.mkdir()
+    new_parent.mkdir()
+    a, b = old_parent / "authority", new_parent / "authority"
+    a.mkdir(mode=0o700)
+    b.mkdir(mode=0o700)
+    command, producer, _, _, _ = setup_producer(a)
+    alias = tmp_path / "alias"
+    alias.symlink_to(old_parent, target_is_directory=True)
+    producer.directory = alias / "authority"
+    source = RefreshingAuthoritySource(producer)
+    def switch():
+        alias.unlink()
+        alias.symlink_to(new_parent, target_is_directory=True)
+
+    if when == "after_publish":
+        publish = producer.publish
+        def moved(*args, **kwargs):
+            result = publish(*args, **kwargs)
+            switch()
+            return result
+        monkeypatch.setattr(producer, "publish", moved)
+        with pytest.raises(CommandRevalidationError, match="published authority generation changed"):
+            source.load(command)
+    else:
+        authority = source.load(command)
+        switch()
+        with pytest.raises(CommandRevalidationError, match="published authority generation changed"):
+            authority.verify_generation()
+    assert (a / f"{command.id}.json").is_file()
+    assert not list(b.iterdir())
+
+def test_publish_revokes_only_its_owned_snapshot_if_alias_moves_at_rename(tmp_path, monkeypatch):
+    from foundry.command_worker import CommandRevalidationError
+
+    old_parent, new_parent = tmp_path / "old", tmp_path / "new"
+    old_parent.mkdir()
+    new_parent.mkdir()
+    a, b = old_parent / "authority", new_parent / "authority"
+    a.mkdir(mode=0o700)
+    b.mkdir(mode=0o700)
+    command, producer, _, _, _ = setup_producer(a)
+    alias = tmp_path / "alias"
+    alias.symlink_to(old_parent, target_is_directory=True)
+    producer.directory = alias / "authority"
+    source = RefreshingAuthoritySource(producer)
+    name = f"{command.id}.json"
+    sentinel = b / name
+    sentinel.write_bytes(b"other generation")
+    sentinel.chmod(0o600)
+    replace_file = os.replace
+    def moved(src, dst, **kwargs):
+        result = replace_file(src, dst, **kwargs)
+        if dst == name and kwargs.get("dst_dir_fd") is not None:
+            alias.unlink()
+            alias.symlink_to(new_parent, target_is_directory=True)
+        return result
+    monkeypatch.setattr(os, "replace", moved)
+    with pytest.raises(CommandRevalidationError, match="published authority generation changed"):
+        source.load(command)
+    assert not (a / name).exists()
+    assert sentinel.read_bytes() == b"other generation"

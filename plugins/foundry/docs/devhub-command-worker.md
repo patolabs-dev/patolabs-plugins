@@ -450,8 +450,12 @@ the producer captures directory identity/private metadata and the fresh file
 inode, metadata and byte digest under the publication lock after rename and
 fsync. The reader matches those coordinates to its own open descriptors and
 actual bytes, not a separately resolved pathname, before accepting the
-observation. A parent path change or same-content file replacement refuses the
-refresh; standalone historical readers retain their original contract.
+observation. Before and after rename, the configured path must still identify
+the locked directory. The refreshing reader also compares its initially pinned
+directory with the current configured path at initial and final generation
+checks, including after the last live DevHub read. A detected parent path
+change or same-content file replacement refuses the refresh; standalone
+historical readers retain their original contract.
 Staging creation, file read/validation and cleanup use only directory
 descriptors anchored to the command lock; a parent alias change during
 validation cannot redirect a temporary write/deletion to a different lock

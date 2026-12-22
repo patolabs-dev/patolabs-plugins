@@ -134,12 +134,15 @@ class FileAuthoritySource:
     def __init__(
         self, directory: str | os.PathLike | None, *, now_ms: Callable[[], int] | None = None,
         current_head: Callable[[], str] | None = None, _staging_fd: int | None = None,
+        _track_configured_directory: bool = False,
     ):
         self.current_head = current_head
         self._staging_fd = _staging_fd
         if (directory is None) == (_staging_fd is None):
             raise ValueError("one authority directory identity required")
         self.directory = Path(directory).expanduser().resolve() if directory is not None else None
+        self._configured_directory = (Path(directory).expanduser().absolute()
+                                      if _track_configured_directory and directory is not None else None)
         if self.directory is not None and not self.directory.is_dir():
             raise ValueError("répertoire d'autorité Foundry absent")
         self.now_ms = now_ms or (lambda: int(time.time() * 1000))
@@ -149,7 +152,19 @@ class FileAuthoritySource:
             # Producer owns the lifetime of this fd; only staging validation
             # uses it. No path resolution or path-derived fallback is allowed.
             return os.dup(self._staging_fd)
-        return os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if self._configured_directory is not None:
+                pinned = os.fstat(fd)
+                configured = os.stat(self._configured_directory, follow_symlinks=False)
+                if ((configured.st_dev, configured.st_ino) != (pinned.st_dev, pinned.st_ino)
+                        or not stat.S_ISDIR(configured.st_mode)
+                        or configured.st_uid != os.getuid() or stat.S_IMODE(configured.st_mode) != 0o700):
+                    raise CommandRevalidationError("published authority generation changed")
+        except (OSError, CommandRevalidationError):
+            os.close(fd)
+            raise
+        return fd
 
     @classmethod
     def _validate_staging(cls, directory_fd, command, *, now_ms, current_head, expected_generation):

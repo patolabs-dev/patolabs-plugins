@@ -426,6 +426,19 @@ class AuthorityProducer:
         except OSError as exc:
             raise CommandWorkerError("private authority publication unavailable") from exc
 
+    def _assert_configured_directory(self, directory_fd):
+        # The configured path must still name the locked directory. Only read
+        # through the path; all mutations remain anchored to directory_fd.
+        directory = os.fstat(directory_fd)
+        try:
+            configured = os.stat(self.directory, follow_symlinks=False)
+        except OSError:
+            raise CommandWorkerError("published authority generation changed") from None
+        if ((configured.st_dev, configured.st_ino) != (directory.st_dev, directory.st_ino)
+                or not stat.S_ISDIR(configured.st_mode)
+                or configured.st_uid != os.getuid() or stat.S_IMODE(configured.st_mode) != 0o700):
+            raise CommandWorkerError("published authority generation changed")
+
     def _publish(self, command, filename, directory_fd, lock_fd):
         from foundry.command_runtime import (
             FileAuthoritySource, MAX_AUTHORITY_BYTES, AUTHORITY_CONTRACT,
@@ -544,6 +557,7 @@ class AuthorityProducer:
             if binding != _binding_digest(command) or lease != _lease(command):
                 raise CommandWorkerError("authority command changed during production")
             unwrap_snapshot(envelope, command, publication_now, lambda: publication_head)
+            self._assert_configured_directory(directory_fd)
             os.replace(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             renamed = True
             try:
@@ -560,6 +574,13 @@ class AuthorityProducer:
                     or published.st_uid != os.getuid() or stat.S_IMODE(published.st_mode) != 0o600
                     or directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700):
                 raise CommandWorkerError("published authority generation changed")
+            try:
+                self._assert_configured_directory(directory_fd)
+            except CommandWorkerError:
+                # The exact validated publication is still under our own lock.
+                os.unlink(filename, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+                raise
             return self.directory / filename, snapshot_generation(directory, published, encoded)
         finally:
             if not renamed:
@@ -576,6 +597,7 @@ class RefreshingAuthoritySource:
         self.now_ms = lambda: self._read(producer.now_ms)
         self.reader = FileAuthoritySource(
             producer.directory, now_ms=self.now_ms, current_head=lambda: self._read(producer.current_head),
+            _track_configured_directory=True,
         )
 
     @staticmethod
