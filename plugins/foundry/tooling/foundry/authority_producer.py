@@ -39,13 +39,18 @@ def _bounded_read(callback, *, close_fds=()):
     """
     from foundry.command_runtime import MAX_AUTHORITY_BYTES
 
-    receive, send = os.pipe()
-    watch_receive, watch_send = os.pipe()
+    owned = []
     try:
+        receive, send = os.pipe()
+        owned.extend((receive, send))
+        watch_receive, watch_send = os.pipe()
+        owned.extend((watch_receive, watch_send))
         pid = os.fork()
-    except BaseException:
-        for fd in (receive, send, watch_receive, watch_send):
+    except BaseException as exc:
+        for fd in owned:
             os.close(fd)
+        if isinstance(exc, (OSError, ValueError)):
+            raise CommandWorkerError("authority adapter supervision setup failed") from exc
         raise
     if pid == 0:
         os.close(receive)
@@ -145,7 +150,7 @@ def unwrap_snapshot(raw, command, now, current_head):
     keys = {"contract", "binding", "lease", "head", "observed_at", "valid_until", "sources", "document"}
     if not isinstance(raw, dict) or set(raw) != keys:
         raise CommandWorkerError("invalid produced authority envelope")
-    if (raw["contract"] != PRODUCED_CONTRACT or raw["binding"] != _binding_digest(command)
+    if (type(now) is not int or raw["contract"] != PRODUCED_CONTRACT or raw["binding"] != _binding_digest(command)
             or raw["lease"] != _lease(command) or command.lease.expires_at <= now
             or current_head is None or raw["head"] != current_head()
             or not isinstance(raw["head"], str) or re.fullmatch(r"[a-f0-9]{40}", raw["head"]) is None):
@@ -272,7 +277,9 @@ class AuthorityProducer:
             {name: sensor(command) for name, sensor in self.sensors.items()},
         ))
         sources = {"canonical": canonical, **readings}
-        if set(self.source_ids) != set(sources) or len(set(self.source_ids.values())) != len(sources):
+        if (set(self.source_ids) != set(sources)
+                or any(not isinstance(value, str) or not value.strip() for value in self.source_ids.values())
+                or len(set(self.source_ids.values())) != len(sources)):
             raise CommandWorkerError("independent authority source identities unavailable")
         for name, reading in sources.items():
             if (not isinstance(reading, dict)
@@ -282,7 +289,8 @@ class AuthorityProducer:
         # Copy JSON data; caller mutation must not affect publication.
         document = json.loads(json.dumps(canonical["value"]))
         if (not isinstance(document, dict) or "local" in document
-                or document.get("contract") not in {AUTHORITY_CONTRACT, RECIPE_AUTHORITY_CONTRACT}):
+                or not isinstance(document.get("contract"), str)
+                or document["contract"] not in {AUTHORITY_CONTRACT, RECIPE_AUTHORITY_CONTRACT}):
             raise CommandWorkerError("canonical authority must not supply host observations")
         local = {}
         for name, fields in SENSOR_FIELDS.items():
@@ -338,6 +346,8 @@ class AuthorityProducer:
             publication_started = time.monotonic()
             publication_head, publication_now = read(lambda: (self.current_head(), self.now_ms()))
             # Conservative upper bound includes read/IPC/reaping time before rename.
+            if type(publication_now) is not int:
+                raise CommandWorkerError("invalid authority publication clock")
             publication_now += int((time.monotonic() - publication_started) * 1000) + 1
             if binding != _binding_digest(command) or lease != _lease(command):
                 raise CommandWorkerError("authority command changed during production")

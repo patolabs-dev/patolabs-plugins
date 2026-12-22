@@ -1,5 +1,6 @@
 """Check the exported synthetic qualification observations; no live effects."""
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -8,8 +9,8 @@ ROOT = Path(__file__).resolve().parents[1] / "docs" / "qualification"
 
 
 @pytest.mark.parametrize("case,durations", [
-    ("missing", (31372, 820, 709)),
-    ("revoked", (31587, 1043, 795)),
+    ("missing", (31959, 1126, 1061)),
+    ("revoked", (32061, 1244, 1123)),
 ])
 def test_native_qa_receipts(case, durations):
     result = json.loads((ROOT / f"plp-433-native-qa-{case}.json").read_text())
@@ -25,7 +26,24 @@ def test_native_qa_receipts(case, durations):
     assert pause["attempt_id"] == consent["attempt_id"] == running["attempt_id"]
     assert pause["lease_id"] == o["original_lease"]["id"] == o["expiry"]["lease_id"] != running["lease_id"]
     assert pause["sequence"] + 1 == consent["pause_sequence"] == running["sequence"]
-    assert o["process_exit"] == {"code": None, "signal": "SIGKILL"}
+    assert o["process_exit"] == {"code": 137, "signal": None}
+    host = o["host_lifecycle"]
+    assert host["kind"] == "isolated-linux-container-executor"
+    assert host["internal_network"] is True
+    before, stopped, replacement = (host[key] for key in
+                                    ("original_running", "original_stopped", "replacement_completed"))
+    assert before["id"] == stopped["id"] != replacement["id"]
+    assert before["image"] == stopped["image"] == replacement["image"]
+    assert before["running"] is True and stopped["running"] is False
+    assert stopped["exit_code"] == 137
+    assert replacement["running"] is False and replacement["exit_code"] == 0
+    def to_ms(value):
+        return int(datetime.fromisoformat(value).timestamp() * 1000)
+
+    assert to_ms(stopped["finished_at"]) <= consent["accepted_at_ms"]
+    assert to_ms(stopped["finished_at"]) < o["expiry"]["expired_at_ms"]
+    assert to_ms(replacement["started_at"]) >= o["expiry"]["expired_at_ms"]
+    assert to_ms(replacement["started_at"]) <= running["received_at_ms"]
     refusal = o["refusal"]
     assert refusal["kind"] == f"authority-{case}"
     assert refusal["append_count"] == 0

@@ -441,6 +441,103 @@ def test_supervision_failure_is_typed_refusal_and_other_command_can_continue(tmp
     producer.publish(independent)
     assert reader.load(independent)
 
+
+def test_reader_rechecks_head_after_final_clock_callback(tmp_path):
+    command, producer, reader, _, head = setup_producer(tmp_path)
+    producer.publish(command)
+    calls = 0
+
+    def clock():
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            head[0] = "b" * 40
+        return 10_000
+
+    reader.now_ms = clock
+    with pytest.raises(CommandWorkerError, match="HEAD mismatch"):
+        reader.load(command)
+    assert calls == 3
+
+
+def test_reader_fences_elapsed_time_after_last_clock_sample(tmp_path, monkeypatch):
+    from foundry import command_runtime
+
+    command, producer, reader, _, _ = setup_producer(tmp_path)
+    producer.publish(command)
+    calls = 0
+    monotonic = [1_000_000_000]
+
+    def clock():
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            # The sampled clock was still valid but the callback / IPC took 5 ms.
+            monotonic[0] += 5_000_000
+            return 14_999
+        return 10_000
+
+    monkeypatch.setattr(command_runtime.time, "monotonic_ns", lambda: monotonic[0])
+    reader.now_ms = clock
+    with pytest.raises(CommandWorkerError, match="generation changed"):
+        reader.load(command)
+    assert calls == 3
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("contract", []), ("contract", {}),
+    ("required_gates", [{}]), ("approval.state", []),
+])
+def test_malformed_canonical_values_are_typed_refusals(tmp_path, field, bad):
+    from foundry.command_worker import CommandRevalidationError
+
+    command, producer, reader, _, _ = setup_producer(tmp_path)
+    target = producer.publish(command)
+    original = producer.canonical
+
+    def malformed(item):
+        observation = original(item)
+        value = observation["value"]
+        if field == "required_gates":
+            value["preview"]["plan"]["required_gates"] = bad
+        elif field == "approval.state":
+            value["approval"]["state"] = bad
+        else:
+            value[field] = bad
+        return observation
+
+    producer.canonical = malformed
+    with pytest.raises(CommandRevalidationError):
+        RefreshingAuthoritySource(producer).load(command)
+    assert not target.exists()
+    producer.canonical = original
+    producer.publish(command)
+    assert reader.load(command)
+
+
+def test_partial_supervisor_pipe_allocation_releases_owned_descriptors(monkeypatch):
+    from foundry import authority_producer
+
+    original = os.pipe
+    allocated = []
+
+    def fail_second():
+        if allocated:
+            raise OSError("second pipe refused")
+        pair = original()
+        allocated.extend(pair)
+        return pair
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(authority_producer.os, "pipe", fail_second)
+        with pytest.raises(CommandWorkerError, match="supervision setup failed"):
+            authority_producer._bounded_read(lambda: True)
+    assert len(allocated) == 2
+    for fd in allocated:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    assert authority_producer._bounded_read(lambda: {"ok": True}) == {"ok": True}
+
 def test_claimed_composition_preserves_v1_and_requires_live_named_assignment(tmp_path):
     from unittest.mock import Mock
 

@@ -164,13 +164,15 @@ class FileAuthoritySource:
                     or metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o600
                     or metadata.st_nlink != 1):
                 raise CommandWorkerError("produced authority file must be private")
+            produced_head = raw.get("head")
+            produced_lifetime = (raw.get("observed_at"), raw.get("valid_until"))
             raw = unwrap_snapshot(raw, command, self.now_ms(), self.current_head)
         recipe_authority = isinstance(raw, dict) and raw.get("contract") == RECIPE_AUTHORITY_CONTRACT
         fields = {"contract", "command", "preview", "approval", "policy", "local"}
         if recipe_authority:
             fields.add("recipe_plan")
         document = _exact(raw, fields, "racine")
-        if document["contract"] not in {
+        if not isinstance(document["contract"], str) or document["contract"] not in {
             AUTHORITY_CONTRACT, LEGACY_AUTHORITY_CONTRACT, RECIPE_AUTHORITY_CONTRACT,
         }:
             raise CommandWorkerError("contrat d'autorité Foundry inconnu")
@@ -236,8 +238,8 @@ class FileAuthoritySource:
             seen.update(ids)
             waves.append(tuple(ids))
         gates = plan["required_gates"]
-        if (not isinstance(gates, list) or len(gates) != len(set(gates))
-                or any(not isinstance(item, str) for item in gates)):
+        if (not isinstance(gates, list) or any(not isinstance(item, str) for item in gates)
+                or len(gates) != len(set(gates))):
             raise CommandWorkerError("gates d'autorité Foundry invalides")
         required_gates = frozenset(gates)
         if required_gates != REQUIRED_GATES:
@@ -308,7 +310,7 @@ class FileAuthoritySource:
         )
         if approval["id"] != command.approval_id or approval["preview_id"] != command.preview_id:
             raise CommandWorkerError("binding approval d'autorité locale modifié")
-        if approval["state"] not in {"approved", "revoked", "expired"}:
+        if not isinstance(approval["state"], str) or approval["state"] not in {"approved", "revoked", "expired"}:
             raise CommandWorkerError("état approval d'autorité locale invalide")
         approval_expires = _integer(
             approval["expires_at"], "approval.expires_at", maximum=4_102_444_800_000,
@@ -355,7 +357,7 @@ class FileAuthoritySource:
             local["valid_until"], "local.valid_until", maximum=4_102_444_800_000,
         )
         now = self.now_ms()
-        if not observed <= now < valid_until <= observed + MAX_OBSERVATION_AGE_MS:
+        if type(now) is not int or not observed <= now < valid_until <= observed + MAX_OBSERVATION_AGE_MS:
             raise CommandWorkerError("observation d'autorité Foundry expirée")
         observation = RevalidationObservation(
             command_id=command.id, project=command.project,
@@ -393,13 +395,24 @@ class FileAuthoritySource:
         )
         if type(observation.host_available) is not bool:
             raise CommandWorkerError("disponibilité hôte Foundry invalide")
+        result = RuntimeAuthority(
+            observation, tuple(waves), tuple(plan["blockers"]), tuple(acceptance_mapping),
+            recipe_testers, recipe_plan_digest, _digest(plan) if not legacy_authority else None,
+        )
         if produced:
-            # An open descriptor can outlive unlink. Reject a snapshot revoked
-            # or replaced while its metadata and document were being checked.
-            # A clock adapter can block; perform its last call before taking
-            # the generation witness, not after it.
-            if self.now_ms() >= valid_until:
+            if produced_lifetime != (observed, valid_until) or valid_until > min(preview_expires, approval_expires):
+                raise CommandWorkerError("produced authority lifetime binding changed")
+            # Sample the clock before the final head witness. Account for all
+            # elapsed monotonic time through IPC, HEAD validation and stat.
+            # Never return a stale observation because a callback took time.
+            started = time.monotonic_ns()
+            checked_now = self.now_ms()
+            if type(checked_now) is not int or checked_now < observed or checked_now >= valid_until:
                 raise CommandWorkerError("produced authority generation changed")
+            if self.current_head is None or self.current_head() != produced_head:
+                raise CommandWorkerError("produced authority HEAD mismatch")
+            # An open descriptor can outlive unlink. No external callbacks
+            # after this generation witness.
             try:
                 current_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
@@ -411,12 +424,10 @@ class FileAuthoritySource:
                 raise CommandWorkerError("produced authority generation disappeared") from None
             if ((current_dir.st_dev, current_dir.st_ino) != (directory.st_dev, directory.st_ino)
                     or (current.st_dev, current.st_ino, current.st_ctime_ns, current.st_mode)
-                    != (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mode)):
+                    != (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mode)
+                    or checked_now + (time.monotonic_ns() - started + 999_999) // 1_000_000 >= valid_until):
                 raise CommandWorkerError("produced authority generation changed")
-        return RuntimeAuthority(
-            observation, tuple(waves), tuple(plan["blockers"]), tuple(acceptance_mapping),
-            recipe_testers, recipe_plan_digest, _digest(plan) if not legacy_authority else None,
-        )
+        return result
 
 
 class _AuthoritySource(Protocol):
