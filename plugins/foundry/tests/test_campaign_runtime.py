@@ -4388,7 +4388,7 @@ def test_named_merge_boundary_launches_installed_code_in_real_isolated_python(tm
 
     def authorize(coordinates):
         observed.append(coordinates)
-        return time.time_ns() // 1_000_000 + 5_000
+        return time.time_ns() // 1_000_000 + 5_000, 3
 
     with pytest.raises(merge_boundary.KnownMergeNotDispatched):
         runtime._issue_command(
@@ -4405,3 +4405,52 @@ def test_named_merge_boundary_launches_installed_code_in_real_isolated_python(tm
             envelope, "merge", "7", merge_boundary_check=lambda *_: pytest.fail("child started"),
             ci_effect_id="effect-ci-boundary", review_effect_id="effect-review",
         )
+
+
+@pytest.mark.parametrize("drift", ["none", "head", "review", "same_sha_ci_pending"])
+def test_named_human_gate_revalidates_after_receipt_read(tmp_path, drift):
+    receipt_read = False
+    pr = SimpleNamespace(number=7, sha=HEAD, base_sha=BASE,
+                         url="https://example.invalid/pr/7", state="open", merged=False,
+                         head="feat", base="main")
+    review = StepReceipt("effect-review-1234", "completed", DIGEST_A)
+    ci = StepReceipt("effect-ci-123456", "completed", DIGEST_B)
+
+    class Receipts:
+        def coordinates(self, _campaign, _issue, _attempt, step):
+            return (review if step == "review" else ci), 7, HEAD, BASE
+
+        def record(self, _envelope, receipt, **_kwargs):
+            return receipt
+
+    def read_authority(**_kwargs):
+        nonlocal receipt_read
+        receipt_read = True
+        return "accepted"
+
+    runner = FoundryPrimitiveRunner(
+        tmp_path, worktree_directory=tmp_path / "worktrees", receipts=Receipts(),
+        now_ms=lambda: 10_000, attempt_id="attempt-42",
+        devhub_consent=SimpleNamespace(read_authority=read_authority, read_deadline=None),
+    )
+    runner._review_observation = lambda _: (
+        replace(review, proof_digest=DIGEST_C) if receipt_read and drift == "review" else review,
+        pr, True,
+    )
+    runner._ci_observation = lambda _: (
+        replace(ci, status="waiting", proof_digest=DIGEST_C)
+        if receipt_read and drift == "same_sha_ci_pending" else ci,
+        pr,
+    )
+    runner._codehost_coordinates = lambda _: (
+        tmp_path, object(), "owner/repo",
+        SimpleNamespace(**{**vars(pr), "sha": "9" * 40}) if receipt_read and drift == "head" else pr,
+    )
+    envelope = EffectEnvelope(
+        "campaign-1", "command-1", "DEVHUB", "DEVHUB-20", "DEVHUB-21", 1,
+        "human-gate", "effect-human-1234", "work-human-1234", "lease-1",
+        20_000, DIGEST_A, DIGEST_B, DIGEST_C, None, 0,
+    )
+    receipt = runner.human_gate(envelope)
+    assert receipt_read
+    assert receipt.status == ("completed" if drift == "none" else "waiting")

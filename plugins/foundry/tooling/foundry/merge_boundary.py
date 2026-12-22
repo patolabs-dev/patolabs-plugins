@@ -66,9 +66,9 @@ def bridge(check):
         try:
             coordinates = _read(parent)
             before = sample_authority_clock()
-            deadline = check(coordinates)
+            deadline, issue_version = check(coordinates)
             after = sample_authority_clock()
-            if type(deadline) is not int:
+            if type(deadline) is not int or type(issue_version) is not int or issue_version <= 0:
                 raise ValueError("named merge deadline elapsed")
             precheck = bound_authority_clock(deadline, opened, before)
             postcheck = bound_authority_clock(deadline, before, after)
@@ -76,6 +76,7 @@ def bridge(check):
             invoked.append(True)
             _send(parent, {
                 "deadline_ms": deadline,
+                "issue_version": issue_version,
                 # The persistent marker may already be set. A closed bound
                 # makes the child emit its exact no-dispatch report, never a write.
                 "monotonic_ns": monotonic if monotonic is not None else 0,
@@ -105,8 +106,9 @@ def bridge(check):
 
 def require_live_deadline(approved, *, checked=None):
     current = sample_authority_clock()
-    if (not isinstance(approved, dict) or set(approved) != {"deadline_ms", "monotonic_ns"}
+    if (not isinstance(approved, dict) or set(approved) != {"deadline_ms", "monotonic_ns", "issue_version"}
             or any(type(value) is not int for value in approved.values())
+            or approved["issue_version"] <= 0
             or current[1] >= approved["deadline_ms"] * 1_000_000
             or current[0] >= approved["monotonic_ns"]
             or (checked is not None and not authority_clock_live(
@@ -135,8 +137,9 @@ def main(argv=None):
             except (OSError, ValueError):
                 approved = None
             if (not isinstance(approved, dict)
-                    or set(approved) != {"deadline_ms", "monotonic_ns"}
-                    or any(type(value) is not int for value in approved.values())):
+                    or set(approved) != {"deadline_ms", "monotonic_ns", "issue_version"}
+                    or any(type(value) is not int for value in approved.values())
+            or approved["issue_version"] <= 0):
                 raise SystemExit("named merge boundary refused")
             admitted = True
             return approved

@@ -2081,8 +2081,9 @@ def test_named_boundary_refusal_after_native_ci_never_calls_github(monkeypatch):
 
 
 @pytest.mark.parametrize("change", ["base", "receipt", "lease", "clock_rollback", "unknown", "diff",
-                                    "review", "ci_fingerprint", "ci_pending"])
+                                    "review", "ci_fingerprint", "ci_pending", "issue_version"])
 def test_named_merge_refuses_drift_or_elapsed_deadline_during_final_read(monkeypatch, change):
+    from dataclasses import replace
     from foundry import merge_boundary
 
     wall = [1_000_000_000]
@@ -2093,6 +2094,10 @@ def test_named_merge_refuses_drift_or_elapsed_deadline_during_final_read(monkeyp
     events = []
     pr_url = "https://github.com/acme/demo/pull/12"
     tracker, posts = _youtrack_transport(monkeypatch, native, pr_url=pr_url)
+    get_issue = tracker.get_issue
+    monkeypatch.setattr(tracker, "get_issue", lambda issue_id: replace(
+        get_issue(issue_id), version=4 if "authority" in events and change == "issue_version" else 3,
+    ))
     original = SimpleNamespace(
         number=12, url=pr_url, sha="a" * 40, base_sha="c" * 40,
         head="feat/demo-7", base="main", state="open", merged=False, merge_sha=None,
@@ -2159,18 +2164,19 @@ def test_named_merge_refuses_drift_or_elapsed_deadline_during_final_read(monkeyp
         assert coordinates["base"] == original.base_sha
         events.append("authority")
         if change != "unknown":
-            return {"deadline_ms": 1100, "monotonic_ns": 10_100_000_000}
+            return {"deadline_ms": 1100, "monotonic_ns": 10_100_000_000, "issue_version": 3}
 
     changed_reasons = {
         "base": "coordonnées GitHub.*changé", "diff": "named review diff or HEAD changed",
         "review": "named review proof changed", "ci_fingerprint": "named CI fingerprint changed",
+        "issue_version": "named recipe issue version changed",
         "ci_pending": "named CI identity evidence unavailable or not green",
     }
     reason = changed_reasons.get(change, "deadline unavailable or elapsed")
     with pytest.raises(SystemExit, match=reason):
         issue.merge("DEMO-7", "12", before_codehost_write=callback, ci_effect_id="effect-ci-1",
                     review_effect_id="effect-review")
-    if change in {"diff", "review", "ci_fingerprint", "ci_pending"}:
+    if change in {"diff", "review", "ci_fingerprint", "ci_pending", "issue_version", "unknown"}:
         assert events[-1] == "authority"
     else:
         assert events[-2:] == ["authority", "read"]

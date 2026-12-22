@@ -338,16 +338,21 @@ It binds the native Check Run and legacy Commit Status identities and states
 observed by the merge gate, grouped by source and sorted by provider ID.
 Missing native identity evidence cannot authorize a named merge. Before dispatch
 the native gate observes those same sources again; different identities are a
-different proof even when both verdicts are green. After the authorization callback
+different proof even when both verdicts are green. The named human gate rechecks
+those proofs and PR coordinates after receipt lookup, before recording completion
+(`campaign_runtime.py::human_gate`). After the authorization callback
 the worker re-reads the exact PR URL, HEAD, base and state before the write.
 GitHub's expected-SHA merge request is atomic for HEAD only: GitHub does not expose
 an expected-base CAS parameter, so a change after the final read is inherently not
 covered by that separate check. Local V1 digests and approval paths are unchanged.
 
-The parent hands the named merge subprocess only the earliest verified expiry
+The parent hands the named merge subprocess the immutable receipt
+`issue_version` and the earliest verified expiry
 of the host observation, native preview, local approval, named plan, immutable
 recipe receipt and active lease bounds, plus a monotonic bound, over its
-private one-shot socket. The child checks both clocks immediately after the final
+private one-shot socket. The child compares that version with its final tracker
+read even if the body and HEAD are unchanged (`issue.py::merge`). It checks
+both clocks immediately after the final
 PR read and will not request a merge if either deadline has elapsed or is unknown.
 Only an explicit pre-write refusal from that same inherited peer may move the
 exact in-flight intent back to a safe pre-dispatch state in the durable ledger.

@@ -952,7 +952,11 @@ def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None,
             # report failure from merge_pr (including transport errors) as unsent.
             try:
                 authorized_clock = sample_authority_clock()
+                require_live_deadline(approved, checked=authorized_clock)
                 latest_issue = tr.get_issue(issue_id)
+                latest_version = getattr(latest_issue, "version", None)
+                if type(latest_version) is not int or latest_version != approved["issue_version"]:
+                    raise BoundaryRefused("named recipe issue version changed")
                 latest_diff = git_diff(base=named_base)
                 if git_head() != pr.sha or latest_diff != review_diff:
                     raise BoundaryRefused("named review diff or HEAD changed")

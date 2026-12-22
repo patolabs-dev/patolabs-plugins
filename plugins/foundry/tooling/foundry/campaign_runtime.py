@@ -854,7 +854,7 @@ class FoundryPrimitiveRunner:
     def _issue_command(
         self, envelope: EffectEnvelope, action: str, *extra: str,
         before_dispatch: Callable[[], None] | None = None,
-        merge_boundary_check: Callable[[object], int] | None = None,
+        merge_boundary_check: Callable[[object], tuple[int, int]] | None = None,
         ci_effect_id: str | None = None,
         review_effect_id: str | None = None,
     ) -> object:
@@ -1260,9 +1260,10 @@ class FoundryPrimitiveRunner:
             return None
         return received
 
-    def _read_named_authority(self, envelope, *, pr, review, ci, deadline=False):
+    def _read_named_authority(self, envelope, *, pr, review, ci, deadline=False, merge=False):
         assert self.devhub_consent is not None
-        read = self.devhub_consent.read_deadline if deadline else self.devhub_consent.read_authority
+        read = (self.devhub_consent.read_merge_authority if merge else
+                self.devhub_consent.read_deadline if deadline else self.devhub_consent.read_authority)
         return read(
             campaign_id=envelope.campaign_id, issue=envelope.issue_id,
             attempt=envelope.attempt, attempt_id=self.attempt_id, effect_id=envelope.effect_id,
@@ -1283,6 +1284,12 @@ class FoundryPrimitiveRunner:
                 or review[0].status != "completed" or ci[0].status != "completed"):
             raise CampaignError("gate humain sans preuves review et CI")
         approval = self._human_authority(envelope, pr=pr, review=review, ci=ci)
+        if approval is not None and self.devhub_consent is not None:
+            try:
+                if not self._named_gate_proofs_current(envelope, pr=pr, review=review, ci=ci, final=True):
+                    approval = None
+            except (CampaignError, RoutingConfigError):
+                approval = None
         status = "completed" if approval is not None else "waiting"
         receipt = self._receipt(
             envelope, status,
@@ -1345,7 +1352,7 @@ class FoundryPrimitiveRunner:
                             head=pr.sha, base=pr.base_sha, url=pr.url,
                             ci_digest=ci[0].proof_digest, review_digest=review[0].proof_digest)
 
-            def before_write(coordinates) -> int:
+            def before_write(coordinates) -> tuple[int, int]:
                 digests = {"ci_digest", "review_digest"}
                 if (not isinstance(coordinates, dict)
                         or {key: value for key, value in coordinates.items() if key not in digests}
@@ -1356,17 +1363,24 @@ class FoundryPrimitiveRunner:
                 if coordinates.get("review_digest") != expected["review_digest"]:
                     raise CampaignRevalidationError("merge_recipe_review_changed")
 
+                issue_version = None
+
                 def final_authority() -> int:
+                    nonlocal issue_version
                     observed = self._read_named_authority(
-                        human_envelope, pr=pr, review=review, ci=ci, deadline=True,
+                        human_envelope, pr=pr, review=review, ci=ci, merge=True,
                     )
-                    if type(observed) is not int or observed <= self.now_ms():
+                    if observed is None or observed[0] <= self.now_ms():
                         raise CampaignRevalidationError("human_gate_expired")
-                    return observed
+                    deadline, issue_version = observed
+                    return deadline
 
                 # Coordinator adds the authority observation, local approval,
                 # preview and journal lease bounds before persisting dispatch.
-                return engage(final_authority)
+                deadline = engage(final_authority)
+                if type(deadline) is not int or type(issue_version) is not int:
+                    raise CampaignRevalidationError("merge_recipe_issue_version_unavailable")
+                return deadline, issue_version
 
             self._issue_command(
                 envelope, "merge", str(pr.number), merge_boundary_check=before_write,

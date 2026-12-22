@@ -344,11 +344,11 @@ def test_private_merge_bridge_sends_only_bounded_deadline(monkeypatch, authorize
     def simulate_native_merge(_issue_id, _number, *, before_codehost_write, ci_effect_id, review_effect_id):
         assert ci_effect_id == "effect-ci-1"
         permission = before_codehost_write(head="f" * 40)
-        assert permission == {"deadline_ms": 6000, "monotonic_ns": 2_999_999_999}
+        assert permission == {"deadline_ms": 6000, "monotonic_ns": 2_999_999_999, "issue_version": 3}
         merge_boundary.require_live_deadline(permission)
 
     monkeypatch.setattr(issue, "merge", simulate_native_merge)
-    with merge_boundary.bridge(lambda _: 6000 if authorized else None) as (fd, invoked, failed, unsent):
+    with merge_boundary.bridge(lambda _: (6000, 3) if authorized else None) as (fd, invoked, failed, unsent):
         cli = ["effect-review", "DEMO-1", "1", str(os.dup(fd)), "effect-ci-1"]
         if authorized:
             merge_boundary.main(cli)
@@ -374,7 +374,7 @@ def test_private_merge_bridge_clock_rewinds_inside_remote_authorization(monkeypa
         # the stepped-back wall time would allow a new unanchored deadline.
         monotonic[0] += 1_100_000_000
         wall[0] -= 200_000_000
-        return 6000
+        return 6000, 3
 
     def simulate_native_merge(_issue_id, _number, *, before_codehost_write, ci_effect_id, review_effect_id):
         permission = before_codehost_write(head="f" * 40)

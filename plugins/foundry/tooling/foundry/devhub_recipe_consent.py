@@ -84,13 +84,20 @@ class DevHubConsentPort:
         return checked[0] if checked is not None else None
 
     def read_deadline(self, *, now_ms: int, **local: object) -> int | None:
+        evidence = self.read_merge_authority(now_ms=now_ms, **local)
+        return evidence[0] if evidence is not None else None
+
+    def read_merge_authority(self, *, now_ms: int, **local: object) -> tuple[int, int] | None:
         checked = self._checked(now_ms, local)
         if checked is None:
             return None
         _, binding, lease = checked
         if len(lease) != 1 or type(lease[0]) is not int:
             return None
-        return min(binding["expires_at"], lease[0]) if now_ms < lease[0] else None
+        version = binding["issue_version"]
+        if type(version) is not int or version <= 0 or now_ms >= lease[0]:
+            return None
+        return min(binding["expires_at"], lease[0]), version
 
 
 def _no_duplicate_keys(pairs):

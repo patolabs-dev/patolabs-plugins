@@ -2108,7 +2108,7 @@ def test_named_host_deadline_and_real_merge_journal_restart(tmp_path, monkeypatc
         def merge_issue(self, envelope, *, engage):
             primitive._issue_command(
                 envelope, "merge", "1",
-                merge_boundary_check=lambda _coords: engage(lambda: 19_000),
+                merge_boundary_check=lambda _coords: (engage(lambda: 19_000), 3),
                 ci_effect_id="effect-ci-boundary", review_effect_id="effect-review",
             )
             return self._perform(envelope)
