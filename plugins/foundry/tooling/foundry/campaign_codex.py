@@ -57,7 +57,8 @@ def _binding(value):
             or type(value["base_sha"]) is not str
             or not _HEX_SHA.fullmatch(value["base_sha"])):
         raise ValueError("invalid work binding")
-    return value
+    # Snapshot validated scalar coordinates; a caller may reuse/mutate its fixture.
+    return dict(value)
 
 
 def _trace(raw: bytes, expected_id: str | None):

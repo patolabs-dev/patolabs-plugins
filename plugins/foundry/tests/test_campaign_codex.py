@@ -75,6 +75,29 @@ class CampaignCodexTests(unittest.TestCase):
         self.assert_no_effect(result)
         self.assertEqual(result["session_match"], "new_fixture")
 
+    def test_issued_receipt_is_independent_of_reused_input_binding(self):
+        for field, altered in (
+            ("worktree_id", "00000000-0000-4000-8000-000000000099"),
+            ("operation_id", "00000000-0000-4000-8000-000000000098"),
+            ("base_sha", "b" * 40),
+        ):
+            with self.subTest(field=field):
+                raw = fixture()
+                raw["intent"] = "new"
+                raw["prior_receipt"] = None
+                initial = qualify_fixture(raw)
+                self.assertEqual(initial["status"], "fixture_passed")
+                original = raw["binding"][field]
+                raw["intent"] = "resume"
+                raw["prior_receipt"] = initial["receipt"]
+                self.assertEqual(qualify_fixture(raw)["session_match"], "exact")
+                raw["binding"][field] = altered
+                self.assertEqual(initial["receipt"]["binding"][field], original)
+                result = qualify_fixture(raw)
+                self.assert_no_effect(result)
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["reason"], "resume_identity_unproven")
+
     def test_intent_is_explicit_and_receipt_cannot_change_it(self):
         for intent, remove_receipt, expected in (
             ("resume", True, "resume_identity_unproven"),
