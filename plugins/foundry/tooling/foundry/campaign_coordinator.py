@@ -3794,9 +3794,14 @@ class CampaignCoordinator:
                     if issue["next_step"] != "merge" or issue["state"] == "merged":
                         continue
                     effect = self.store.effect(spec.campaign_id, issue_id, issue["attempt"], "merge")
+                    # A sibling may have completed its pre-merge gates after
+                    # this campaign suspended but not created a merge intent.
+                    # No effect record means it has not entered this boundary.
+                    if effect is None:
+                        continue
                     envelope = self._envelope(spec, issue_id, issue["attempt"], "merge")
-                    if (effect is None or effect[:3] != (envelope.effect_id, envelope.work_id, "intent")
-                            or effect[4:] != (0, None, None, None)):
+                    if (effect[:3] != (envelope.effect_id, envelope.work_id, "intent")
+                            or effect[3:] != (None, 0, None, None, None)):
                         return False
                     candidates.append(issue_id)
             if not candidates or self.store.engaged_merge_issues(spec.campaign_id):

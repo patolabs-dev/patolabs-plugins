@@ -44,3 +44,9 @@ native merge boundary against synthetic codehost adapters, communicates over
 loopback HTTP with DevHub's native route and disposable PostgreSQL, and
 compares the real Python PLP-415 receipt with DevHub's independent
 recomputation. Production sources remain unqualified and startup remains OFF.
+
+If another ticket reaches the merge gate but has not yet written an intent at
+campaign suspension, it has not crossed the dispatch boundary and does not
+prevent revalidating the exact busy intent. Persisted intents must still be
+unengaged, match their complete effect/work identities, and carry no receipt;
+any interrupted dispatch is reconciled instead of retried.

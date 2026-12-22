@@ -256,15 +256,19 @@ def test_busy_native_journal_resumes_same_intent_without_human_click(tmp_path, i
     engine, store, _, _ = coordinator(tmp_path, spec, pipeline=pipeline)
     first = engine.run(spec)
     assert (first.state, first.reason) == ("suspended", "qa_promotion_busy")
-    intent = store.effect(spec.campaign_id, "APP-2", 1, "merge")
-    assert intent[2] == "intent"
+    intents = {child: store.effect(spec.campaign_id, child, 1, "merge") for child in issues}
+    intents = {child: record for child, record in intents.items() if record is not None}
+    assert intents and all(record[2] == "intent" for record in intents.values())
     assert not store.engaged_merge_issues(spec.campaign_id)
     pipeline.busy = False
     assert engine.revalidate_paused_projection(spec) is True
-    assert engine.run(spec).state == "completed"
-    completed = store.effect(spec.campaign_id, "APP-2", 1, "merge")
-    assert completed[:2] == intent[:2]
-    assert completed[2] == "completed"
+    outcome = engine.run(spec)
+    assert outcome.state == "completed", outcome.reason
+    for child in issues:
+        completed = store.effect(spec.campaign_id, child, 1, "merge")
+        if child in intents:
+            assert completed[:2] == intents[child][:2]
+        assert completed[2] == "completed"
 
 
 @pytest.mark.parametrize("field,value", [
