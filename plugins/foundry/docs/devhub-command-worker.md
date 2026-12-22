@@ -339,8 +339,11 @@ observed by the merge gate, grouped by source and sorted by provider ID.
 Missing native identity evidence cannot authorize a named merge. Before dispatch
 the native gate observes those same sources again; different identities are a
 different proof even when both verdicts are green. The named human gate rechecks
-those proofs and PR coordinates after receipt lookup, before recording completion
-(`campaign_runtime.py::human_gate`). After the authorization callback
+those proofs and PR coordinates after receipt lookup. It retains the verified
+receipt deadline and checks wall and monotonic time immediately before writing
+and before committing the local receipt (`campaign_runtime.py::human_gate`,
+`CampaignEffectStore.record`). This does not make remote revocation and local
+SQLite commit atomic. After the authorization callback
 the worker re-reads the exact PR URL, HEAD, base and state before the write.
 GitHub's expected-SHA merge request is atomic for HEAD only: GitHub does not expose
 an expected-base CAS parameter, so a change after the final read is inherently not

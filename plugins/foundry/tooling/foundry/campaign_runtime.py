@@ -28,7 +28,7 @@ from typing import Callable, Protocol
 import foundry
 from foundry import config, registry, write
 from foundry.devhub_recipe_consent import (
-    BoundPending,
+    BoundPending, VerifiedRecipeAuthority,
     DevHubConsentPort, RecipeConsentHttpReader, build_publication_binding, leased_consent_port,
     verified_recipe_plan,
 )
@@ -512,6 +512,7 @@ class CampaignEffectStore:
         self, envelope: EffectEnvelope, receipt: StepReceipt, *,
         pr_number: int | None = None, head_sha: str | None = None,
         base_sha: str | None = None, now_ms: int,
+        check_before_persist: Callable[[], int] | None = None,
     ) -> StepReceipt:
         if receipt.effect_id != envelope.effect_id:
             raise CampaignError("identité de reçu primitive contradictoire")
@@ -539,6 +540,8 @@ class CampaignEffectStore:
             if current is not None and current[5] == "completed" and current != exact:
                 connection.rollback()
                 raise CampaignError("reçu primitive terminal modifié")
+            if check_before_persist is not None:
+                now_ms = check_before_persist()
             connection.execute(
                 "INSERT INTO primitive_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(effect_id) DO UPDATE SET status = excluded.status, "
@@ -548,6 +551,8 @@ class CampaignEffectStore:
                 (*self._coordinates(envelope), receipt.status, receipt.proof_digest,
                  pr_number, head_sha, base_sha, now_ms),
             )
+            if check_before_persist is not None:
+                check_before_persist()
             connection.commit()
         return receipt
 
@@ -1207,7 +1212,7 @@ class FoundryPrimitiveRunner:
             base_sha=pr.base_sha, now_ms=self.now_ms(),
         )
 
-    def _human_authority(self, envelope: EffectEnvelope, *, pr, review, ci, deadline=False) -> str | int | None:
+    def _human_authority(self, envelope: EffectEnvelope, *, pr, review, ci, deadline=False, verified=False):
         if self.devhub_consent is None:
             if deadline:
                 return None
@@ -1222,7 +1227,7 @@ class FoundryPrimitiveRunner:
             return None
         if not self._named_gate_proofs_current(envelope, pr=pr, review=review, ci=ci):
             return None
-        return self._read_named_authority(envelope, pr=pr, review=review, ci=ci, deadline=deadline)
+        return self._read_named_authority(envelope, pr=pr, review=review, ci=ci, deadline=deadline, verified=verified)
 
     def _named_gate_proofs_current(self, envelope, *, pr, review, ci, final=False) -> bool:
         current_review, review_pr, recordable = self._review_observation(
@@ -1247,8 +1252,15 @@ class FoundryPrimitiveRunner:
         return True
 
     def _read_named_resume_deadline(self, envelope, *, pr, review, ci) -> int | None:
+        from foundry.merge_boundary import (
+            authority_clock_live, bound_authority_clock, sample_authority_clock,
+        )
+
+        before = sample_authority_clock(self.now_ms)
         received = self._read_named_authority(envelope, pr=pr, review=review, ci=ci, deadline=True)
-        if type(received) is not int or received <= self.now_ms():
+        checked = sample_authority_clock(self.now_ms)
+        monotonic = bound_authority_clock(received, before, checked)
+        if not authority_clock_live(received, monotonic, checked, checked):
             return None
         # The receipt API may have taken long enough for an exact approved
         # proof to change. Re-read all native proofs once, then let the worker
@@ -1258,11 +1270,13 @@ class FoundryPrimitiveRunner:
                 return None
         except (CampaignError, RoutingConfigError):
             return None
-        return received
+        current = sample_authority_clock(self.now_ms)
+        return received if authority_clock_live(received, monotonic, checked, current) else None
 
-    def _read_named_authority(self, envelope, *, pr, review, ci, deadline=False, merge=False):
+    def _read_named_authority(self, envelope, *, pr, review, ci, deadline=False, merge=False, verified=False):
         assert self.devhub_consent is not None
-        read = (self.devhub_consent.read_merge_authority if merge else
+        read = (self.devhub_consent.read_verified_authority if verified else
+                self.devhub_consent.read_merge_authority if merge else
                 self.devhub_consent.read_deadline if deadline else self.devhub_consent.read_authority)
         return read(
             campaign_id=envelope.campaign_id, issue=envelope.issue_id,
@@ -1283,22 +1297,43 @@ class FoundryPrimitiveRunner:
         if (review is None or ci is None
                 or review[0].status != "completed" or ci[0].status != "completed"):
             raise CampaignError("gate humain sans preuves review et CI")
-        approval = self._human_authority(envelope, pr=pr, review=review, ci=ci)
-        if approval is not None and self.devhub_consent is not None:
-            try:
-                if not self._named_gate_proofs_current(envelope, pr=pr, review=review, ci=ci, final=True):
-                    approval = None
-            except (CampaignError, RoutingConfigError):
-                approval = None
-        status = "completed" if approval is not None else "waiting"
-        receipt = self._receipt(
-            envelope, status,
-            [envelope.effect_id, pr.sha, approval or "human-approval-missing"],
+        from foundry.merge_boundary import (
+            authority_clock_live, bound_authority_clock, sample_authority_clock,
         )
-        return self.receipts.record(
-            envelope, receipt, pr_number=pr.number, head_sha=pr.sha,
-            base_sha=pr.base_sha, now_ms=self.now_ms(),
-        )
+
+        def persist(approval, **checks):
+            receipt = self._receipt(
+                envelope, "completed" if approval is not None else "waiting",
+                [envelope.effect_id, pr.sha, approval or "human-approval-missing"],
+            )
+            return self.receipts.record(
+                envelope, receipt, pr_number=pr.number, head_sha=pr.sha,
+                base_sha=pr.base_sha, now_ms=self.now_ms(), **checks,
+            )
+
+        if self.devhub_consent is None:
+            return persist(self._human_authority(envelope, pr=pr, review=review, ci=ci))
+
+        before = sample_authority_clock(self.now_ms)
+        approval = self._human_authority(envelope, pr=pr, review=review, ci=ci, verified=True)
+        checked = sample_authority_clock(self.now_ms)
+        if not isinstance(approval, VerifiedRecipeAuthority):
+            return persist(None)
+        monotonic = bound_authority_clock(approval.deadline_ms, before, checked)
+
+        def require_live() -> int:
+            current = sample_authority_clock(self.now_ms)
+            if not authority_clock_live(approval.deadline_ms, monotonic, checked, current):
+                raise CampaignRevalidationError("human_gate_expired_before_persist")
+            return current[1] // 1_000_000
+
+        try:
+            require_live()
+            if not self._named_gate_proofs_current(envelope, pr=pr, review=review, ci=ci, final=True):
+                return persist(None)
+            return persist(approval.receipt_id, check_before_persist=require_live)
+        except (CampaignRevalidationError, RoutingConfigError):
+            return persist(None)
 
     def merge_issue(
         self, envelope: EffectEnvelope, *,

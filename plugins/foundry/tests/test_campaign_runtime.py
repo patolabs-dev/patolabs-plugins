@@ -4407,45 +4407,79 @@ def test_named_merge_boundary_launches_installed_code_in_real_isolated_python(tm
         )
 
 
-@pytest.mark.parametrize("drift", ["none", "head", "review", "same_sha_ci_pending"])
-def test_named_human_gate_revalidates_after_receipt_read(tmp_path, drift):
+@pytest.mark.parametrize("drift", [
+    "none", "head", "review", "same_sha_ci_pending", "receipt_time", "review_time",
+    "ci_time", "pr_time", "journal_time", "commit_time", "clock_rollback",
+])
+def test_named_human_gate_revalidates_after_receipt_read(tmp_path, monkeypatch, drift):
+    from foundry.devhub_recipe_consent import VerifiedRecipeAuthority
+
     receipt_read = False
+    clock = [10_000]
     pr = SimpleNamespace(number=7, sha=HEAD, base_sha=BASE,
                          url="https://example.invalid/pr/7", state="open", merged=False,
                          head="feat", base="main")
     review = StepReceipt("effect-review-1234", "completed", DIGEST_A)
     ci = StepReceipt("effect-ci-123456", "completed", DIGEST_B)
 
-    class Receipts:
-        def coordinates(self, _campaign, _issue, _attempt, step):
-            return (review if step == "review" else ci), 7, HEAD, BASE
+    def advance(point):
+        if receipt_read and drift == point:
+            clock[0] = 9_999 if point == "clock_rollback" else 11_000
 
-        def record(self, _envelope, receipt, **_kwargs):
-            return receipt
+    store = CampaignEffectStore(tmp_path / "receipt.sqlite")
+    monkeypatch.setattr(store, "coordinates", lambda *_args:
+                        (review if _args[-1] == "review" else ci, 7, HEAD, BASE))
+    record = store.record
+
+    def record_at_boundary(*args, **kwargs):
+        check = kwargs.get("check_before_persist")
+        if check is not None:
+            call_count = 0
+
+            def check_in_transaction():
+                nonlocal call_count
+                call_count += 1
+                advance("journal_time" if call_count == 1 else "commit_time")
+                return check()
+
+            kwargs["check_before_persist"] = check_in_transaction
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(store, "record", record_at_boundary)
 
     def read_authority(**_kwargs):
         nonlocal receipt_read
         receipt_read = True
-        return "accepted"
+        advance("receipt_time")
+        advance("clock_rollback")
+        return VerifiedRecipeAuthority("accepted", 11_000, 3)
 
     runner = FoundryPrimitiveRunner(
-        tmp_path, worktree_directory=tmp_path / "worktrees", receipts=Receipts(),
-        now_ms=lambda: 10_000, attempt_id="attempt-42",
-        devhub_consent=SimpleNamespace(read_authority=read_authority, read_deadline=None),
+        tmp_path, worktree_directory=tmp_path / "worktrees", receipts=store,
+        now_ms=lambda: clock[0], attempt_id="attempt-42",
+        devhub_consent=SimpleNamespace(read_verified_authority=read_authority),
     )
-    runner._review_observation = lambda _: (
-        replace(review, proof_digest=DIGEST_C) if receipt_read and drift == "review" else review,
-        pr, True,
-    )
-    runner._ci_observation = lambda _: (
-        replace(ci, status="waiting", proof_digest=DIGEST_C)
-        if receipt_read and drift == "same_sha_ci_pending" else ci,
-        pr,
-    )
-    runner._codehost_coordinates = lambda _: (
-        tmp_path, object(), "owner/repo",
-        SimpleNamespace(**{**vars(pr), "sha": "9" * 40}) if receipt_read and drift == "head" else pr,
-    )
+
+    def read_review(_):
+        advance("review_time")
+        current = replace(review, proof_digest=DIGEST_C) if receipt_read and drift == "review" else review
+        return current, pr, True
+
+    def read_ci(_):
+        advance("ci_time")
+        current = (replace(ci, status="waiting", proof_digest=DIGEST_C)
+                   if receipt_read and drift == "same_sha_ci_pending" else ci)
+        return current, pr
+
+    def read_pr(_):
+        advance("pr_time")
+        current = (SimpleNamespace(**{**vars(pr), "sha": "9" * 40})
+                   if receipt_read and drift == "head" else pr)
+        return tmp_path, object(), "owner/repo", current
+
+    runner._review_observation = read_review
+    runner._ci_observation = read_ci
+    runner._codehost_coordinates = read_pr
     envelope = EffectEnvelope(
         "campaign-1", "command-1", "DEVHUB", "DEVHUB-20", "DEVHUB-21", 1,
         "human-gate", "effect-human-1234", "work-human-1234", "lease-1",
@@ -4454,3 +4488,7 @@ def test_named_human_gate_revalidates_after_receipt_read(tmp_path, drift):
     receipt = runner.human_gate(envelope)
     assert receipt_read
     assert receipt.status == ("completed" if drift == "none" else "waiting")
+    with store._connect() as connection:
+        assert connection.execute(
+            "SELECT status FROM primitive_receipts WHERE effect_id = ?", (envelope.effect_id,),
+        ).fetchone() == (receipt.status,)

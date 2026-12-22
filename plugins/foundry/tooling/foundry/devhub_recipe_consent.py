@@ -66,6 +66,13 @@ def verified_receipt_id(
 
 
 @dataclass(frozen=True)
+class VerifiedRecipeAuthority:
+    receipt_id: str
+    deadline_ms: int
+    issue_version: int
+
+
+@dataclass(frozen=True)
 class DevHubConsentPort:
     read_fresh: Callable[[Mapping[str, object]], tuple | None]
 
@@ -84,20 +91,24 @@ class DevHubConsentPort:
         return checked[0] if checked is not None else None
 
     def read_deadline(self, *, now_ms: int, **local: object) -> int | None:
-        evidence = self.read_merge_authority(now_ms=now_ms, **local)
-        return evidence[0] if evidence is not None else None
+        evidence = self.read_verified_authority(now_ms=now_ms, **local)
+        return evidence.deadline_ms if evidence is not None else None
 
     def read_merge_authority(self, *, now_ms: int, **local: object) -> tuple[int, int] | None:
+        evidence = self.read_verified_authority(now_ms=now_ms, **local)
+        return (evidence.deadline_ms, evidence.issue_version) if evidence is not None else None
+
+    def read_verified_authority(self, *, now_ms: int, **local: object) -> VerifiedRecipeAuthority | None:
         checked = self._checked(now_ms, local)
         if checked is None:
             return None
-        _, binding, lease = checked
+        receipt_id, binding, lease = checked
         if len(lease) != 1 or type(lease[0]) is not int:
             return None
         version = binding["issue_version"]
         if type(version) is not int or version <= 0 or now_ms >= lease[0]:
             return None
-        return min(binding["expires_at"], lease[0]), version
+        return VerifiedRecipeAuthority(receipt_id, min(binding["expires_at"], lease[0]), version)
 
 
 def _no_duplicate_keys(pairs):
