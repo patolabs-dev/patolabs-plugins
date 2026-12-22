@@ -33,7 +33,7 @@ def trace(proposal="synthetic result", session_id=SESSION_ID):
         }},
         {"type": "turn.completed", "usage": {
             "input_tokens": 9, "cached_input_tokens": 4, "cache_write_input_tokens": 0,
-            "output_tokens": 3,
+            "output_tokens": 3, "reasoning_output_tokens": 0,
         }},
     ))
 
@@ -179,6 +179,24 @@ class CampaignCodexTests(unittest.TestCase):
                     self.assertEqual(result["reason"], "native_trace_unproven")
                 else:
                     self.assertEqual(result["status"], "fixture_passed")
+
+    def test_every_usage_category_must_be_explicit_and_integer(self):
+        for field in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+                      "output_tokens", "reasoning_output_tokens"):
+            for invalid in ("missing", None, False, -1, "unavailable"):
+                with self.subTest(field=field, invalid=invalid):
+                    raw = fixture()
+                    events = [json.loads(line) for line in raw["trace"].splitlines()]
+                    usage = events[-1]["usage"]
+                    if invalid == "missing":
+                        del usage[field]
+                    else:
+                        usage[field] = invalid
+                    raw["trace"] = "".join(json.dumps(event) + "\n" for event in events)
+                    result = qualify_fixture(raw)
+                    self.assert_no_effect(result)
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertEqual(result["reason"], "native_trace_unproven")
 
     def test_nonempty_turn_requires_positive_input_and_output_totals(self):
         for field in ("input_tokens", "output_tokens"):
