@@ -10,6 +10,14 @@ from contextlib import suppress
 from contextlib import contextmanager
 
 
+class BoundaryRefused(SystemExit):
+    """The trusted child stopped in its final read/check, before calling merge."""
+
+
+class KnownMergeNotDispatched(RuntimeError):
+    """Only raised by the bridge parent after an explicit pre-write report."""
+
+
 def _send(sock, value):
     sock.sendall(json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode() + b"\n")
 
@@ -29,6 +37,7 @@ def bridge(check):
     parent.settimeout(45)
     failure = []
     invoked = []
+    not_dispatched = []
 
     def authorize():
         try:
@@ -36,7 +45,7 @@ def bridge(check):
             deadline = check(coordinates)
             monotonic = time.monotonic_ns()
             wall_ns = time.time_ns()
-            if type(deadline) is not int or deadline * 1_000_000 <= wall_ns:
+            if type(deadline) is not int:
                 raise ValueError("named merge deadline elapsed")
             invoked.append(True)
             _send(parent, {
@@ -45,21 +54,25 @@ def bridge(check):
             })
         except Exception as exc:
             failure.append(exc)
-            try:
+            with suppress(OSError):
                 _send(parent, False)
-            except OSError:
-                pass
+            return
+        # The inherited peer alone can report a definite pre-write refusal. EOF,
+        # timeout, invalid data and any post-write failure are ambiguous.
+        with suppress(OSError, ValueError):
+            if _read(parent) == {"merge_dispatch": "not_started"}:
+                not_dispatched.append(True)
 
     thread = threading.Thread(target=authorize, daemon=True)
     thread.start()
     try:
-        yield child.fileno(), invoked, failure
+        yield child.fileno(), invoked, failure, not_dispatched
     finally:
         child.close()
+        thread.join(timeout=45)
         with suppress(OSError):
             parent.shutdown(socket.SHUT_RDWR)
         parent.close()
-        thread.join(timeout=45)
 
 
 def require_live_deadline(approved):
@@ -67,7 +80,7 @@ def require_live_deadline(approved):
             or any(type(value) is not int for value in approved.values())
             or time.time_ns() // 1_000_000 >= approved["deadline_ms"]
             or time.monotonic_ns() >= approved["monotonic_ns"]):
-        raise SystemExit("named merge boundary deadline unavailable or elapsed")
+        raise BoundaryRefused("named merge boundary deadline unavailable or elapsed")
 
 
 def main(argv=None):
@@ -80,7 +93,10 @@ def main(argv=None):
     with socket.socket(fileno=int(args[2])) as peer:
         peer.settimeout(45)
 
+        admitted = False
+
         def before_write(**coordinates):
+            nonlocal admitted
             try:
                 _send(peer, coordinates)
                 approved = _read(peer)
@@ -90,9 +106,16 @@ def main(argv=None):
                     or set(approved) != {"deadline_ms", "monotonic_ns"}
                     or any(type(value) is not int for value in approved.values())):
                 raise SystemExit("named merge boundary refused")
+            admitted = True
             return approved
 
-        issue.merge(args[0], args[1], before_codehost_write=before_write, ci_effect_id=args[3])
+        try:
+            issue.merge(args[0], args[1], before_codehost_write=before_write, ci_effect_id=args[3])
+        except BoundaryRefused:
+            if admitted:
+                with suppress(OSError):
+                    _send(peer, {"merge_dispatch": "not_started"})
+            raise
 
 
 if __name__ == "__main__":

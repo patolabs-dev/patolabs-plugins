@@ -141,9 +141,13 @@ class RecipeConsentHttpReader:
         return f"/api/tracker/v1/projects/{project}/commands/{command_id}"
 
     def _request(self, method: str, path: str, *, status: int, payload: object = None,
-                 contract: str = SCHEMA) -> object:
+                 contract: str = SCHEMA, lease_id: str | None = None) -> object:
         headers = {"Authorization": "Bearer " + self._token, "Accept": "application/json",
                    "Cache-Control": "no-store"}
+        if lease_id is not None:
+            if not isinstance(lease_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,119}", lease_id) is None:
+                return None
+            headers["X-DevHub-Recipe-Lease"] = lease_id
         body = None
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -162,9 +166,9 @@ class RecipeConsentHttpReader:
         except (urllib.error.URLError, OSError, ValueError):
             return None
 
-    def get(self, *, project: str, command_id: str, request_id: str) -> object:
+    def get(self, *, project: str, command_id: str, request_id: str, lease_id: str) -> object:
         path = self._effect_path(project, command_id, request_id)
-        return self._request("GET", f"{path}/recipe-consents/{request_id}", status=200)
+        return self._request("GET", f"{path}/recipe-consents/{request_id}", status=200, lease_id=lease_id) if lease_id else None
 
     def mode(self, *, command: Any) -> str | None:
         path = self._effect_path(command.project, command.id, command.preview_id)
@@ -193,9 +197,11 @@ class RecipeConsentHttpReader:
         return {("eligible_actor" if k == "requested_actor" else k): v
                 for k, v in response.items() if k != "schema_version"}
 
-    def pending(self, *, project: str, command_id: str, effect_id: str) -> dict | None:
+    def pending(self, *, project: str, command_id: str, effect_id: str, lease_id: str) -> dict | None:
         path = self._effect_path(project, command_id, effect_id)
-        response = self._request("GET", f"{path}/recipe-requests/{effect_id}", status=200)
+        if not lease_id:
+            return None
+        response = self._request("GET", f"{path}/recipe-requests/{effect_id}", status=200, lease_id=lease_id)
         if (not isinstance(response, dict) or set(response) != {"schema_version", "binding"}
                 or response["schema_version"] != SCHEMA or not isinstance(response["binding"], dict)
                 or set(response["binding"]) != BINDING_KEYS):
@@ -203,25 +209,31 @@ class RecipeConsentHttpReader:
         return response["binding"]
 
     def publish(self, *, project: str, command_id: str, effect_id: str,
-                binding: Mapping[str, object]) -> bool:
+                binding: Mapping[str, object], lease_id: str) -> bool:
         path = self._effect_path(project, command_id, effect_id)
-        if (set(binding) != BINDING_KEYS or binding["project"] != project
+        if (not lease_id or set(binding) != BINDING_KEYS or binding["project"] != project
                 or binding["command_id"] != command_id or binding["effect_id"] != effect_id
                 or binding["request_id"] != effect_id):
             return False
         read = self._request(
             "POST", f"{path}/recipe-requests/{effect_id}", status=201,
-            payload={"schema_version": SCHEMA, "binding": dict(binding)},
+            payload={"schema_version": SCHEMA, "binding": dict(binding)}, lease_id=lease_id,
         )
         return (isinstance(read, dict) and set(read) == {"schema_version", "request_id", "checked_at"}
                 and read["schema_version"] == SCHEMA and read["request_id"] == effect_id
                 and type(read["checked_at"]) is int and read["checked_at"] > 0)
 
 
+@dataclass(frozen=True)
+class BoundPending:
+    binding: Mapping[str, Any]
+    authority_expires_at: int
+
+
 def leased_consent_port(
     *, project: str, command_id: str, lease_id: str, worker_id: str,
     now_ms: Callable[[], int], read_command: Callable[[str], Any],
-    read_binding: Callable[[Mapping[str, object]], Mapping[str, Any] | None],
+    read_binding: Callable[[Mapping[str, object]], Mapping[str, Any] | BoundPending | None],
     read_receipt: Callable[..., object],
 ) -> DevHubConsentPort:
     """Bind QA port to an already-held lease and independent pending snapshot."""
@@ -239,7 +251,8 @@ def leased_consent_port(
         before = read_command(command_id)
         if not guard(before):
             return None
-        expected = read_binding(local)
+        read = read_binding(local)
+        expected = read.binding if isinstance(read, BoundPending) else read
         if (expected is None or expected.get("project") != project
                 or expected.get("command_id") != command_id
                 or expected.get("request_id") != local.get("effect_id")
@@ -252,17 +265,26 @@ def leased_consent_port(
             return None
         expected = dict(expected)
         payload = read_receipt(
-            project=project, command_id=command_id, request_id=expected["request_id"],
+            project=project, command_id=command_id, request_id=expected["request_id"], lease_id=lease_id,
         )
-        current_binding = read_binding(local)
+        reread = read_binding(local)
+        current_binding = reread.binding if isinstance(reread, BoundPending) else reread
         after = read_command(command_id)
         if (current_binding != expected or not guard(after) or before.version != after.version
                 or before.state != after.state
                 or before.next_event_sequence != after.next_event_sequence):
             return None
-        if verified_receipt_id(payload, authoritative=expected, now_ms=now_ms()) is None:
+        now = now_ms()
+        bounds = [after.lease.expires_at]
+        if isinstance(read, BoundPending) or isinstance(reread, BoundPending):
+            if (not isinstance(read, BoundPending) or not isinstance(reread, BoundPending)
+                    or any(type(item.authority_expires_at) is not int for item in (read, reread))):
+                return None
+            bounds.extend([read.authority_expires_at, reread.authority_expires_at])
+        deadline = min(bounds)
+        if now >= deadline or verified_receipt_id(payload, authoritative=expected, now_ms=now) is None:
             return None
-        return payload, expected, after.lease.expires_at
+        return payload, expected, deadline
 
     return DevHubConsentPort(fresh)
 

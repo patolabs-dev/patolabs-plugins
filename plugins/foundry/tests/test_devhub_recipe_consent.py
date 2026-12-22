@@ -114,6 +114,7 @@ def test_http_reader_fresh_auth_bound_request_never_reuses_conflict(receipt, mon
         def open(self, request, *, timeout):
             assert request.get_header("Authorization") == "Bearer " + token
             assert request.get_header("Cache-control") == "no-store"
+            assert request.get_header("X-devhub-recipe-lease") == "own"
             assert timeout == 2
             observed.append((request.get_method(), request.full_url, request.data))
             if len(observed) == 1:
@@ -134,11 +135,11 @@ def test_http_reader_fresh_auth_bound_request_never_reuses_conflict(receipt, mon
 
     monkeypatch.setattr("urllib.request.build_opener", make_opener)
     reader = RecipeConsentHttpReader("http://127.0.0.1:32199", token)
-    args = {"project": "FAKE", "command_id": "cmd", "request_id": "req"}
+    args = {"project": "FAKE", "command_id": "cmd", "request_id": "req", "lease_id": "own"}
     assert reader.get(**args) == receipt
     assert reader.get(**args) is None
     b = dict(receipt["binding"], request_id="effect")
-    assert reader.publish(project="FAKE", command_id="cmd", effect_id="effect", binding=b)
+    assert reader.publish(project="FAKE", command_id="cmd", effect_id="effect", binding=b, lease_id="own")
     assert observed[0][1].endswith("/commands/cmd/recipe-consents/req")
     assert observed[2][1].endswith("/commands/cmd/recipe-requests/effect")
     assert json.loads(observed[2][2]) == {"schema_version": SCHEMA, "binding": b}
@@ -192,7 +193,7 @@ def test_scoped_port_rechecks_cas_before_yielding_receipt(receipt, shift, deadli
             "fixture-receipt" if shift in {"keep", "short_lease"} else None
         )
     assert get_command.call_count == 2
-    get_receipt.assert_called_once_with(project="FAKE", command_id="cmd", request_id="effect")
+    get_receipt.assert_called_once_with(project="FAKE", command_id="cmd", request_id="effect", lease_id="own")
 
 
 def test_pending_is_separate_read_and_rejects_receipt_shape(receipt, monkeypatch):
@@ -206,12 +207,12 @@ def test_pending_is_separate_read_and_rejects_receipt_shape(receipt, monkeypatch
     pending = {"schema_version": SCHEMA, "binding": receipt["binding"]}
     request = Mock(side_effect=[pending, receipt])
     monkeypatch.setattr(client, "_request", request)
-    args = {"project": "FAKE", "command_id": "cmd", "effect_id": "effect"}
+    args = {"project": "FAKE", "command_id": "cmd", "effect_id": "effect", "lease_id": "own"}
     assert client.pending(**args) == receipt["binding"]
     assert client.pending(**args) is None
     request.assert_called_with(
         "GET", "/api/tracker/v1/projects/FAKE/commands/cmd/recipe-requests/effect",
-        status=200,
+        status=200, lease_id="own",
     )
 
 
@@ -347,7 +348,7 @@ def test_private_merge_bridge_sends_only_bounded_deadline(monkeypatch, authorize
         merge_boundary.require_live_deadline(permission)
 
     monkeypatch.setattr(issue, "merge", simulate_native_merge)
-    with merge_boundary.bridge(lambda _: 6000 if authorized else None) as (fd, invoked, failed):
+    with merge_boundary.bridge(lambda _: 6000 if authorized else None) as (fd, invoked, failed, unsent):
         cli = ["DEMO-1", "1", str(os.dup(fd)), "effect-ci-1"]
         if authorized:
             merge_boundary.main(cli)
@@ -356,3 +357,4 @@ def test_private_merge_bridge_sends_only_bounded_deadline(monkeypatch, authorize
                 merge_boundary.main(cli)
     assert bool(invoked) is authorized
     assert bool(failed) is not authorized
+    assert not unsent

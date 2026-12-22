@@ -28,6 +28,7 @@ from typing import Callable, Protocol
 import foundry
 from foundry import config, registry, write
 from foundry.devhub_recipe_consent import (
+    BoundPending,
     DevHubConsentPort, RecipeConsentHttpReader, build_publication_binding, leased_consent_port,
     verified_recipe_plan,
 )
@@ -877,24 +878,26 @@ class FoundryPrimitiveRunner:
             if (action != "merge" or before_dispatch is not None or len(extra) != 1
                     or ci_effect_id is None or _IDENTIFIER.fullmatch(ci_effect_id) is None):
                 raise CampaignError("frontière nominative de merge invalide")
-            from foundry.merge_boundary import bridge
+            from foundry.merge_boundary import KnownMergeNotDispatched, bridge
 
             # Receipt/lease credentials stay in the authenticated parent.
             environment.pop("DEVHUB_COMMAND_TOKEN", None)
-            with bridge(merge_boundary_check) as (descriptor, invoked, failure):
-                try:
+            try:
+                with bridge(merge_boundary_check) as (descriptor, invoked, failure, not_dispatched):
                     result = self._run(
                         [sys.executable, "-m", "foundry.merge_boundary", envelope.issue_id,
                          extra[0], str(descriptor), ci_effect_id], cwd=cwd, operation=action, env=environment,
                         pass_fds=(descriptor,),
                     )
-                except RuntimeError:
-                    if failure and isinstance(failure[0], CampaignRevalidationError):
-                        raise failure[0] from None
-                    raise
-                if not invoked:
-                    raise CampaignRevalidationError("merge_recipe_boundary_unreached")
-                return result
+            except RuntimeError:
+                if invoked and not_dispatched:
+                    raise KnownMergeNotDispatched("named_merge_certainly_unsent") from None
+                if failure and isinstance(failure[0], CampaignRevalidationError):
+                    raise failure[0] from None
+                raise
+            if not invoked or not_dispatched:
+                raise CampaignRevalidationError("merge_recipe_boundary_unreached")
+            return result
         if before_dispatch is not None:
             before_dispatch()
         return self._run(
@@ -1299,23 +1302,17 @@ class FoundryPrimitiveRunner:
                 if coordinates.get("ci_digest") != expected["ci_digest"]:
                     raise CampaignRevalidationError("merge_recipe_ci_changed")
 
-                deadline = None
-
-                def final_authority() -> None:
-                    nonlocal deadline
+                def final_authority() -> int:
                     observed = self._read_named_authority(
                         human_envelope, pr=pr, review=review, ci=ci, deadline=True,
                     )
                     if type(observed) is not int or observed <= self.now_ms():
                         raise CampaignRevalidationError("human_gate_expired")
-                    deadline = observed
+                    return observed
 
-                # Coordinator performs its own control/lease/authority reads first,
-                # then validates the consent directly before marking the dispatch.
-                engage(final_authority)
-                if deadline is None or deadline <= self.now_ms():
-                    raise CampaignRevalidationError("human_gate_expired")
-                return deadline
+                # Coordinator adds the authority observation, local approval,
+                # preview and journal lease bounds before persisting dispatch.
+                return engage(final_authority)
 
             self._issue_command(
                 envelope, "merge", str(pr.number), merge_boundary_check=before_write,
@@ -2522,7 +2519,7 @@ class CampaignCommandEffectProvider:
 
         def pending(local):
             candidate = transport.pending(
-                project=command.project, command_id=command.id, effect_id=local["effect_id"],
+                project=command.project, command_id=command.id, effect_id=local["effect_id"], lease_id=command.lease.id,
             )
             latest = client.get_command(command.id)
             authority = self.source.load(latest)
@@ -2532,7 +2529,12 @@ class CampaignCommandEffectProvider:
                     or approved["access_epoch"] != candidate["access_epoch"]
                     or approved["governance_version"] != candidate["governance_version"]):
                 return None
-            return candidate
+            observation = authority.observation
+            bounds = (observation.valid_until, observation.preview_expires_at,
+                      observation.approval_expires_at, approved["expires_at"])
+            if any(type(bound) is not int or bound <= self.source.now_ms() for bound in bounds):
+                return None
+            return BoundPending(candidate, min(bounds))
 
         return leased_consent_port(
             project=command.project, command_id=command.id, lease_id=command.lease.id,
@@ -2618,7 +2620,8 @@ class CampaignCommandEffectProvider:
             pr_url=pr.url, head_sha=pr.sha, review_digest=review[0].proof_digest,
             ci_digest=ci[0].proof_digest, effect_id=effect_id, binding_digest=binding,
         )
-        if transport.pending(project=command.project, command_id=command.id, effect_id=effect_id) is None:
+        if transport.pending(project=command.project, command_id=command.id, effect_id=effect_id,
+                             lease_id=command.lease.id) is None:
             current = self.recipe_client.get_command(command.id)
             if current.lease is None or current.lease.id != command.lease.id:
                 return None
@@ -2634,7 +2637,7 @@ class CampaignCommandEffectProvider:
                 return None
             if not transport.publish(
                 project=command.project, command_id=command.id, effect_id=effect_id,
-                binding=binding_to_publish,
+                binding=binding_to_publish, lease_id=current.lease.id,
             ):
                 return None
         if runner._human_authority(envelope, pr=pr, review=review, ci=ci) is None:

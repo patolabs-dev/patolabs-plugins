@@ -345,8 +345,22 @@ an expected-base CAS parameter, so a change after the final read is inherently n
 covered by that separate check. Local V1 digests and approval paths are unchanged.
 
 The parent hands the named merge subprocess only the earliest verified expiry
-of the recipe and the current lease, plus a monotonic bound, over its private
-one-shot socket. The child checks both clocks immediately after the final PR
-read and will not request a merge if either deadline has elapsed or is unknown.
+of the host observation, native preview, local approval, named plan, immutable
+recipe receipt and active lease bounds, plus a monotonic bound, over its
+private one-shot socket. The child checks both clocks immediately after the final
+PR read and will not request a merge if either deadline has elapsed or is unknown.
+Only an explicit pre-write refusal from that same inherited peer may move the
+exact in-flight intent back to a safe pre-dispatch state in the durable ledger.
+Restart can revalidate that same intent; no success or continued authorization
+is inferred. A missing report, crash before the durable transition or any
+uncertain codehost response retains the dispatch marker for observation only.
 This bounds the local decision to send the request; it cannot make revocation,
 GitHub base changes, or GitHub processing atomic across services.
+
+The scoped service publication and reads of named requests/receipts send
+`X-DevHub-Recipe-Lease` with the exact current opaque lease identifier. It is not
+a bearer credential and does not replace the independently authenticated scoped
+service. V1, mode, sidecar and assignment reads do not send this header.
+If DevHub has already projected a new pause generation, a receipt from the
+old sequence is not reusable. The case is safely resumable only after fresh
+canonical verification for the exact current candidate and pause.

@@ -936,10 +936,17 @@ def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None, ci_effec
                     ci_effect_id, pr.sha, named_gate, named=True,
                 )),
             )
-            from foundry.merge_boundary import require_live_deadline
+            from foundry.merge_boundary import BoundaryRefused, require_live_deadline
 
-            _require_unchanged_pr_coordinates(ch, repo, pr_number, pr, named_base)
-            require_live_deadline(approved)
+            # This block ends before the merge method can be called. Never
+            # report failure from merge_pr (including transport errors) as unsent.
+            try:
+                _require_unchanged_pr_coordinates(ch, repo, pr_number, pr, named_base)
+                require_live_deadline(approved)
+            except BoundaryRefused:
+                raise
+            except (Exception, SystemExit) as exc:
+                raise BoundaryRefused(str(exc)) from None
         try:
             # pass the gated sha: GitHub refuses if the head moved since the CI verdict
             merged = ch.merge_pr(repo, int(pr_number), sha=pr.sha)

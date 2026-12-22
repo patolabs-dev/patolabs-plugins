@@ -2058,3 +2058,89 @@ def test_a_malformed_review_verdict_is_a_campaign_error_and_records_nothing(tmp_
         authorizer.authorize(envelope, "review_blocking", "balanced")
 
     assert escalation.status("APP-2")["total_escalations"] == 0
+
+@pytest.mark.parametrize("certain", [True, False])
+def test_named_host_deadline_and_real_merge_journal_restart(tmp_path, monkeypatch, certain):
+    """The real socket+SQLite path may retry only a proven non-dispatch."""
+    import os
+    from subprocess import CompletedProcess
+    from foundry import issue, merge_boundary
+    from foundry.campaign_runtime import FoundryPrimitiveRunner
+
+    spec = campaign(waves=(("APP-2",),), dependencies=(), max_concurrency=1)
+    wall_ns = [10_000_000_000]
+    monkeypatch.setattr(merge_boundary.time, "time_ns", lambda: wall_ns[0])
+    sends, grants = [], []
+
+    def boundary_merge(_issue_id, _number, *, before_codehost_write, ci_effect_id):
+        assert ci_effect_id == "effect-ci-boundary"
+        permission = before_codehost_write(head=DIGEST_A)
+        grants.append(permission["deadline_ms"])
+        if len(grants) == 1:
+            if certain:
+                # The last GitHub read outlives host authority but not the
+                # receipt, campaign expiry, or either lease.
+                wall_ns[0] = 11_001_000_000
+                merge_boundary.require_live_deadline(permission)
+            # A process can die near this boundary without a trusted report.
+            # It must never permit a second dispatch.
+            raise SystemExit("lost child before result")
+        merge_boundary.require_live_deadline(permission)
+        sends.append("sent")
+
+    monkeypatch.setattr(issue, "merge", boundary_merge)
+
+    def subprocess_adapter(argv, **kwargs):
+        assert kwargs["pass_fds"] == (int(argv[-2]),)
+        try:
+            merge_boundary.main([argv[-4], argv[-3], str(os.dup(int(argv[-2]))), argv[-1]])
+        except SystemExit as exc:
+            return CompletedProcess(argv, 1, "", str(exc))
+        return CompletedProcess(argv, 0, "", "")
+
+    primitive = FoundryPrimitiveRunner(
+        tmp_path, worktree_directory=tmp_path / "worktrees", receipts=None,
+        runner=subprocess_adapter, now_ms=lambda: wall_ns[0] // 1_000_000,
+    )
+    monkeypatch.setattr(primitive, "worktree", lambda *_args: tmp_path)
+
+    class Pipeline(FakePipeline):
+        def merge_issue(self, envelope, *, engage):
+            primitive._issue_command(
+                envelope, "merge", "1",
+                merge_boundary_check=lambda _coords: engage(lambda: 19_000),
+                ci_effect_id="effect-ci-boundary",
+            )
+            return self._perform(envelope)
+
+        def resolve_effect(self, envelope, *, engage_merge=None):
+            if envelope.step == "merge":
+                if engage_merge is not None:
+                    return self.merge_issue(envelope, engage=engage_merge)
+                return self.receipts.get(envelope.effect_id)
+            return super().resolve_effect(envelope, engage_merge=engage_merge)
+
+    pipeline = Pipeline(spec)
+    store = CampaignStore(tmp_path / "authority-journal.sqlite3")
+    def engine(store):
+        return CampaignCoordinator(
+            store, pipeline, FakeExecutor(), owner_id="coordinator-1",
+            now_ms=lambda: wall_ns[0] // 1_000_000, lease_ms=30_000,
+        )
+
+    outcome = engine(store).run(spec)
+    assert grants == [11_000] and sends == []
+    assert store.issue(spec.campaign_id, "APP-2")["merge_dispatch_started"] is not certain
+    assert store.effect(spec.campaign_id, "APP-2", 1, "merge")[2] == "intent"
+    assert outcome.reason == ("named_merge_certainly_unsent" if certain else "host_or_effect_failure")
+
+    # Reopen the real durable ledger and only then refresh local host authority.
+    reopened = CampaignStore(store.path)
+    pipeline.now = 12_000
+    wall_ns[0] = 12_000_000_000
+    after = engine(reopened)
+    after.resume(spec.campaign_id, "host_recovered")
+    after.run(spec)
+    assert sends == (["sent"] if certain else [])
+    assert grants == ([11_000, 13_000] if certain else [11_000])
+    assert reopened.issue(spec.campaign_id, "APP-2")["merge_dispatch_started"] is not certain
