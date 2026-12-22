@@ -89,7 +89,8 @@ def _trace(raw: bytes, expected_id: str | None):
             or usage.keys() - {"input_tokens", "cached_input_tokens", "output_tokens",
                                "cache_write_input_tokens", "reasoning_output_tokens"}
             or any(type(v) is not int or v < 0 for v in usage.values())
-            or usage["cached_input_tokens"] > usage["input_tokens"]):
+            or usage["cached_input_tokens"] > usage["input_tokens"]
+            or usage.get("reasoning_output_tokens", 0) > usage["output_tokens"]):
         raise ValueError("usage unavailable")
     return observed_id, proposal, usage["input_tokens"] + usage["output_tokens"]
 

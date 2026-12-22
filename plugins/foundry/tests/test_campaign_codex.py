@@ -117,6 +117,21 @@ class CampaignCodexTests(unittest.TestCase):
             self.assert_no_effect(result)
             self.assertEqual(result["reason"], "native_trace_unproven")
 
+    def test_reasoning_tokens_must_be_contained_in_output(self):
+        for reasoning in (0, 3, 99):
+            with self.subTest(reasoning=reasoning):
+                raw = fixture()
+                events = [json.loads(line) for line in raw["trace"].splitlines()]
+                events[-1]["usage"]["reasoning_output_tokens"] = reasoning
+                raw["trace"] = "".join(json.dumps(event) + "\n" for event in events)
+                result = qualify_fixture(raw)
+                self.assert_no_effect(result)
+                if reasoning > 3:
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertEqual(result["reason"], "native_trace_unproven")
+                else:
+                    self.assertEqual(result["status"], "fixture_passed")
+
     def test_timeout_failed_exit_and_missing_or_exceeded_quota_never_retry(self):
         for key, value, reason in (
             ("elapsed_ms", 1000, "process_not_successful"),
