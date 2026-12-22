@@ -543,3 +543,88 @@ def test_recipe_plan_sidecar_does_not_change_native_preview(tmp_path):
     (directory / f"{command.id}.json").write_text(json.dumps(doc))
     with pytest.raises(CommandWorkerError, match="affectation nominative"):
         source.load(command)
+
+
+def test_live_enrichment_uses_trusted_v3_and_fresh_verified_sidecar(tmp_path):
+    from unittest.mock import Mock
+
+    from foundry.command_runtime import LiveRecipeAuthoritySource
+    from foundry.devhub_recipe_consent import PLAN_SCHEMA
+
+    command, doc = authority_material()
+    directory = write_authority(tmp_path, doc)
+    material = (directory / "command-1.json").read_bytes()
+    base = FileAuthoritySource(directory, now_ms=lambda: 10_000)
+    tester = "human:00000000-0000-0000-0000-000000000001"
+    binding = {
+        "schema_version": PLAN_SCHEMA, "project": command.project, "preview_id": command.preview_id,
+        "preview_version": 1, "preview_digest": command.preview_digest,
+        "snapshot_digest": command.snapshot_digest, "policy_digest": command.policy_digest,
+        "plan_digest": _digest(doc["preview"]["plan"]), "access_epoch": 1, "governance_version": 2,
+        "approver": tester, "expires_at": 15_000,
+        "recipe_testers": {"DEVHUB-21": tester, "DEVHUB-22": tester},
+    }
+    transport = Mock()
+    transport.mode.return_value = "named-v2"
+    transport.plan.return_value = {"schema_version": PLAN_SCHEMA, "approved": {
+        "digest": _digest(binding), "approval_id": "00000000-0000-0000-0000-000000000002",
+        "approved_at": 9000, "binding": binding,
+    }}
+    source = LiveRecipeAuthoritySource(base, lambda: transport)
+    assert source.load(command).recipe_plan_digest == _digest(binding)
+    assert (directory / "command-1.json").read_bytes() == material
+    transport.plan.return_value = None
+    with pytest.raises(CommandWorkerError, match="approuvé absent"):
+        source.load(command)
+    transport.mode.return_value = "local-v1"
+    assert source.load(command).recipe_testers is None
+    assert transport.plan.call_count == 2
+
+
+def test_live_enrichment_cannot_create_missing_host_authority(tmp_path):
+    from unittest.mock import Mock
+
+    from foundry.command_runtime import LiveRecipeAuthoritySource
+
+    command, _doc = authority_material()
+    transport = Mock()
+    source = LiveRecipeAuthoritySource(
+        FileAuthoritySource(tmp_path, now_ms=lambda: 10_000), lambda: transport,
+    )
+    with pytest.raises(CommandWorkerError, match="observation d'autorité Foundry absente"):
+        source.load(command)
+    assert not transport.mock_calls
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_real_cli_defers_named_wake_without_approved_sidecar(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from foundry import command_runtime
+    from test_devhub_command_worker import FakeClient, _record_suspended_wake
+
+    command, doc = authority_material()
+    command = replace(command, state="paused", lease=None)
+    authority_dir = write_authority(tmp_path, doc)
+    state = tmp_path / "command-worker" / command.project
+    state.mkdir(parents=True)
+    _record_suspended_wake(state, command)
+    client = FakeClient(command)
+    reader = Mock()
+    reader.mode.return_value = "named-v2"
+    reader.plan.return_value = None
+    monkeypatch.setattr(command_runtime, "DevHubCommandClient", lambda: client)
+    monkeypatch.setattr(command_runtime.RecipeConsentHttpReader, "from_scoped_client", lambda _client: reader)
+    monkeypatch.setattr(command_runtime.time, "time", lambda: 10)
+
+    command_runtime.main([
+        command.project, "--worker-id", "worker-1", "--root", str(tmp_path),
+        "--authority-dir", str(authority_dir), "--state-dir", str(tmp_path),
+        "--resume-command", command.id,
+    ])
+
+    outcome = json.loads(capsys.readouterr().out)["outcomes"]
+    assert outcome == [{"command_id": command.id, "status": "deferred", "detail": "recipe_mode_unverified"}]
+    assert client.claim_calls == client.heartbeat_calls == 0
+    assert client.launch_events == []

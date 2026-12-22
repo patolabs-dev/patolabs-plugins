@@ -16,12 +16,12 @@ import subprocess
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Sequence
 
 from foundry import config, registry
-from foundry.devhub_recipe_consent import ACTOR
+from foundry.devhub_recipe_consent import ACTOR, RecipeConsentHttpReader, verified_recipe_plan
 from foundry.campaign_coordinator import LEGACY_F89_CAMPAIGN_ID
 from foundry.campaign_runtime import CampaignCommandEffectProvider
 from foundry.command_worker import (
@@ -380,7 +380,57 @@ class FileAuthoritySource:
             raise CommandWorkerError("disponibilité hôte Foundry invalide")
         return RuntimeAuthority(
             observation, tuple(waves), tuple(plan["blockers"]), tuple(acceptance_mapping),
-            recipe_testers, recipe_plan_digest, _digest(plan) if recipe_authority else None,
+            recipe_testers, recipe_plan_digest, _digest(plan) if not legacy_authority else None,
+        )
+
+
+class LiveRecipeAuthoritySource:
+    """Enrich an existing validated host snapshot with independently live DevHub authority."""
+
+    def __init__(self, base: FileAuthoritySource, transport: Callable[[], RecipeConsentHttpReader]):
+        self.base = base
+        self.transport = transport
+        self.now_ms = base.now_ms
+
+    def load(self, command: DevHubCommand) -> RuntimeAuthority:
+        authority = self.base.load(command)
+        transport = self.transport()
+        mode = transport.mode(command=command)
+        if mode == "local-v1" and authority.recipe_testers is None:
+            return authority
+        if mode != "named-v2" or authority.native_plan_digest is None:
+            raise CommandWorkerError("mode de recette incompatible ou inconnu")
+        now = self.now_ms()
+        observation = authority.observation
+        if (observation.approval_state != "approved"
+                or not observation.observed_at <= now < observation.valid_until
+                or now >= min(observation.preview_expires_at, observation.approval_expires_at)
+                or observation.provider_invocation_ceiling_cents is None):
+            raise CommandWorkerError("autorité locale expirée ou insuffisante")
+        live = transport.plan(
+            project=command.project, command_id=command.id, preview_id=command.preview_id,
+        )
+        if not isinstance(live, dict) or not isinstance(live.get("approved"), dict):
+            raise CommandWorkerError("plan de recette DevHub approuvé absent")
+        approved = live["approved"]
+        binding = approved.get("binding")
+        if not isinstance(binding, dict) or not isinstance(binding.get("recipe_testers"), dict):
+            raise CommandWorkerError("plan de recette DevHub invalide")
+        testers = binding["recipe_testers"]
+        digest = approved.get("digest")
+        children = {issue for wave in authority.waves for issue in wave}
+        if (set(testers) != children or any(
+                not isinstance(actor, str) or ACTOR.fullmatch(actor) is None for actor in testers.values()
+            ) or not isinstance(digest, str)
+                or authority.recipe_testers is not None and dict(authority.recipe_testers) != testers
+                or authority.recipe_plan_digest is not None and authority.recipe_plan_digest != digest
+                or verified_recipe_plan(
+                    live, command=command, approved_digest=digest,
+                    native_plan_digest=authority.native_plan_digest, testers=testers, now_ms=now,
+                ) is None):
+            raise CommandWorkerError("plan de recette DevHub incompatible avec l'autorité locale")
+        return replace(
+            authority, recipe_testers=tuple(sorted(testers.items())), recipe_plan_digest=digest,
         )
 
 
@@ -666,9 +716,12 @@ def main(argv: list[str] | None = None) -> None:
     state.mkdir(parents=True, exist_ok=True)
     host_state.chmod(0o700)
     state.chmod(0o700)
-    source = FileAuthoritySource(args.authority_dir)
-    execution_receipts = ExecutionReceiptStore(state / "execution-receipts")
     command_client = DevHubCommandClient()
+    source = LiveRecipeAuthoritySource(
+        FileAuthoritySource(args.authority_dir),
+        lambda: RecipeConsentHttpReader.from_scoped_client(command_client),
+    )
+    execution_receipts = ExecutionReceiptStore(state / "execution-receipts")
     provider = CampaignCommandEffectProvider(
         source, root=args.root, state_directory=state / "campaign-runtime",
         owner_id=args.worker_id,
