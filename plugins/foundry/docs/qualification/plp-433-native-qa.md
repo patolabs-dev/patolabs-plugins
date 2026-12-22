@@ -174,3 +174,36 @@ lease and no campaign effect/provider execution.
 As before, these disposable fixtures do not qualify real production host
 availability, provider quota, activation or deployment. No real effect was
 executed.
+
+## G6: fork descriptor isolation between concurrent commands
+
+G5 review accepted the named recipe and independent VM recovery but identified
+an inherited-file-descriptor issue: a watchdog fork in a concurrent refresh
+could retain a different command's lock. G6 enumerates and closes unrelated
+inherited descriptors before creating the adapter; only intended diagnostic
+stdio, its own result/handshake writers and its own retained lock survive that
+boundary. The adapter closes its copy of the retained watchdog lock. Failure to
+enumerate or safely close descriptors prevents adapter execution. The regression
+runs two lock holders in the same process, proving the unrelated command's lock
+is acquirable after its parent closes it while the watchdog actually retains
+its own lock until adapter exit. A separate refusal test proves that failed
+enumeration never reaches the adapter. Existing crash/hang tests use newly
+opened file markers rather than inherited adapter IPC. Python's warning about
+forks from multithreaded processes is retained; watchdog waits remain bounded.
+
+The exact G6 producer and runtime were requalified with the same DevHub merged
+revision `50a82a3b1d7787ddb5e3705ec0d4e059554ada28` and isolated VM harness.
+`plp-433-native-vm-g6-missing.json` and `plp-433-native-vm-g6-revoked.json`
+bind the revised producer/runtime SHA-256 values. Prior generations remain
+historical. Both cases again prove actual QEMU shutdown and SSH/QMP
+unreachability, offline consent, natural old lease expiry, distinct guest boot
+ID and same disk, automatic systemd recovery, zero append on refusal, exactly
+one running event on the replacement lease and no campaign/provider effect.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,588 | 12,499 | 12,285 | 0 | 1 |
+| Revoked approval | 41,582 | 12,426 | 12,351 | 0 | 1 |
+
+No real production host, quota source, launcher, activation or deployment is
+qualified by these fixtures.

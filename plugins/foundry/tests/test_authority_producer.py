@@ -205,11 +205,11 @@ def test_hung_adapter_is_bounded_and_other_command_progresses(tmp_path, monkeypa
     target = producer.publish(command)
     original = producer.canonical
     ctx = multiprocessing.get_context("fork")
-    entered = ctx.Event()
+    entered = tmp_path / "hung-entered"
     receive, send = ctx.Pipe(duplex=False)
 
     def hung(_):
-        entered.set()
+        entered.touch()  # Open a local marker; no inherited adapter IPC.
         # Even a read ignoring SIGALRM cannot survive the parent deadline.
         import signal
         signal.signal(signal.SIGALRM, signal.SIG_IGN)
@@ -228,7 +228,10 @@ def test_hung_adapter_is_bounded_and_other_command_progresses(tmp_path, monkeypa
     process.start()
     send.close()
     try:
-        assert entered.wait(3)
+        deadline = time.monotonic() + 3
+        while not entered.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert entered.exists()
         assert not target.exists()
         with pytest.raises(CommandWorkerError, match="in progress"):
             producer.publish(command)
@@ -297,11 +300,13 @@ def test_killed_refresh_releases_lock_and_recovers_crash_debris(tmp_path, monkey
     command, producer, reader, _, _ = setup_producer(tmp_path)
     target = producer.publish(command)
     ctx = multiprocessing.get_context("fork")
-    receive, send = ctx.Pipe(duplex=False)
+    entered = tmp_path / "crash-adapter-pid"
 
     def hang(_):
         signal.signal(signal.SIGALRM, signal.SIG_IGN)
-        send.send(os.getpid())
+        temporary = entered.with_suffix(".pending")
+        temporary.write_text(str(os.getpid()))
+        os.replace(temporary, entered)  # Atomic marker, no inherited IPC.
         time.sleep(30)
 
     def refresh():
@@ -310,10 +315,12 @@ def test_killed_refresh_releases_lock_and_recovers_crash_debris(tmp_path, monkey
 
     process = ctx.Process(target=refresh)
     process.start()
-    send.close()
     try:
-        assert receive.poll(3)
-        child = receive.recv()
+        limit = time.monotonic() + 3
+        while not entered.exists() and time.monotonic() < limit:
+            time.sleep(0.005)
+        assert entered.exists()
+        child = int(entered.read_text())
         process.kill()
         process.join(3)
         assert process.exitcode == -signal.SIGKILL
@@ -351,7 +358,6 @@ def test_killed_refresh_releases_lock_and_recovers_crash_debris(tmp_path, monkey
         if process.is_alive():
             process.kill()
         process.join(3)
-        receive.close()
 
 
 def test_reader_rejects_open_generation_revoked_while_parsing(tmp_path, monkeypatch):
@@ -919,3 +925,84 @@ def test_produced_reader_rejects_reused_source_identity(tmp_path):
     path.write_text(json.dumps(envelope))
     with pytest.raises(CommandWorkerError, match="identities must be distinct"):
         reader.load(command)
+
+
+@pytest.mark.timing_sensitive
+def test_concurrent_watchdog_retains_only_own_lock_in_same_process(tmp_path, monkeypatch):
+    import fcntl
+    import threading
+    import time
+
+    from foundry import authority_producer as module
+
+    monkeypatch.setattr(module, "ADAPTER_TIMEOUT_SECONDS", 1.0)
+    other_path = tmp_path / "other-command.lock"
+    own_path = tmp_path / "own-command.lock"
+    other = os.open(other_path, os.O_CREAT | os.O_RDWR, 0o600)
+    own = os.open(own_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(own, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    entered = tmp_path / "adapter-started"
+    outcomes = []
+
+    def hung():
+        entered.touch()
+        time.sleep(20)
+        return True
+
+    def refresh():
+        try:
+            module._bounded_read(hung, close_fds=(own,), retain_fds=(own,), scope="own-command")
+        except CommandWorkerError as exc:
+            outcomes.append(str(exc))
+
+    worker = threading.Thread(target=refresh)
+    worker.start()
+    try:
+        limit = time.monotonic() + 3
+        while not entered.exists() and time.monotonic() < limit:
+            time.sleep(0.005)
+        assert entered.exists() and worker.is_alive()
+        # Closing the parent's OTHER lock releases it only if the watchdog
+        # and adapter did not inherit ownership. Never use LOCK_UN here.
+        os.close(other)
+        other = None
+        probe_other = os.open(other_path, os.O_RDWR)
+        try:
+            fcntl.flock(probe_other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_other)
+        # In contrast, the watchdog must retain its OWN lock until adapter exit.
+        os.close(own)
+        own = None
+        probe_own = os.open(own_path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_own, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            worker.join(5)
+            assert not worker.is_alive() and outcomes and "timed out" in outcomes[0]
+            fcntl.flock(probe_own, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_own)
+    finally:
+        for fd in (other, own):
+            if fd is not None:
+                os.close(fd)
+        worker.join(5)
+
+
+def test_child_descriptor_enumeration_unavailable_refuses_adapter(monkeypatch, tmp_path):
+    from foundry import authority_producer as module
+
+    real_listdir = os.listdir
+    marker = tmp_path / "adapter-ran"
+
+    def no_fd_directory(path):
+        if path in ("/proc/self/fd", "/dev/fd"):
+            raise PermissionError("fixture denied")
+        return real_listdir(path)
+
+    monkeypatch.setattr(module.os, "listdir", no_fd_directory)
+    with pytest.raises(CommandWorkerError, match="startup failed"):
+        module._bounded_read(lambda: marker.touch())
+    assert not marker.exists()

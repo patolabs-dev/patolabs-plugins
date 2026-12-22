@@ -1,6 +1,7 @@
 """Opt-in bounded snapshot producer; adapters must be independently qualified."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -69,17 +70,47 @@ def _await_pipe(fd: int, deadline: float) -> bool:
     return any(flags & (select.POLLIN | select.POLLHUP) for _, flags in ready)
 
 
+def _close_inherited_child_fds(keep: set[int]) -> None:
+    """In the single-threaded fork child, close actual unowned descriptors.
+
+    Fork inherits locks from *all* refresh threads, not just this command.
+    Enumerate after fork, before the adapter exists; the parent's descriptors
+    are unaffected. A proc/dev-fd directory's ephemeral fd may already be
+    closed when listdir returns. If enumeration fails, never run the adapter.
+    """
+    for directory in ("/proc/self/fd", "/dev/fd"):
+        try:
+            entries = os.listdir(directory)
+            break
+        except OSError:
+            continue
+    else:
+        raise CommandWorkerError("authority child descriptor isolation unavailable")
+    for entry in entries:
+        if not entry.isascii() or not entry.isdigit():
+            continue
+        fd = int(entry)
+        if fd not in keep:
+            try:
+                os.close(fd)
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    raise CommandWorkerError("authority child descriptor isolation failed") from exc
+
+
 def _bounded_read(callback, *, close_fds=(), retain_fds=(), scope=None):
     """Run fork-safe, trusted read-only callbacks with a disposable watchdog.
 
-    Callbacks must not start background work. Only JSON crosses the pipe;
-    publication stays exclusively in the parent. The watchdog never calls adapters.
+    Callbacks must not start background work or use inherited open handles:
+    the child closes unrelated descriptors before invoking an adapter. Only
+    JSON crosses the pipe; publication stays exclusively in the parent. The
+    watchdog never calls adapters.
     """
     from foundry.command_runtime import MAX_AUTHORITY_BYTES
 
     _reap_quarantined_watchdogs()
     if (len(_quarantined_watchdogs) >= MAX_QUARANTINED_WATCHDOGS
-            or scope is not None and scope in _quarantined_watchdogs.values()):
+            or scope is not None and scope in tuple(_quarantined_watchdogs.values())):
         raise CommandWorkerError("authority adapter supervision unavailable: quarantined watchdog")
     if not set(retain_fds).issubset(close_fds):
         raise CommandWorkerError("invalid watchdog descriptor ownership")
@@ -97,13 +128,13 @@ def _bounded_read(callback, *, close_fds=(), retain_fds=(), scope=None):
             raise CommandWorkerError("authority adapter supervision setup failed") from exc
         raise
     if pid == 0:
-        os.close(receive)
-        os.close(watch_receive)
-        for fd in close_fds:
-            if fd not in retain_fds:
-                os.close(fd)
         adapter = None
         try:
+            # Keep only intentional diagnostic stdio, our result/handshake
+            # writers and our watchdog-owned command lock. The adapter will
+            # close its inherited copy of the lock before running any code.
+            keep = {send, watch_send, *retain_fds} | ({0, 1, 2} - {receive, watch_receive, *close_fds})
+            _close_inherited_child_fds(keep)
             adapter = os.fork()
             if adapter == 0:
                 os.close(watch_send)

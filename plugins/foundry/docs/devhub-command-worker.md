@@ -452,4 +452,8 @@ recipe-plan lifetime. Replacement, disappearance, HEAD drift or expiry fails
 closed; no second publication is used to mask the change. The same final
 witness also enforces owner-private directory and file metadata. Produced
 snapshots require a current quota-bearing authority contract and distinct
-source provenance; standalone legacy V1 handling is unaffected.
+source provenance; standalone legacy V1 handling is unaffected. The watchdog
+closes unrelated inherited descriptors before the adapter fork, preserving only
+its own control pipes, intended diagnostic stdio and command lock. Adapters
+open their trusted read-only sources themselves; inherited open handles are
+not supported. Descriptor isolation failure refuses the refresh.
