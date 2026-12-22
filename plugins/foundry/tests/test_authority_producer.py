@@ -430,14 +430,28 @@ def test_failed_watchdog_handshake_reaps_started_adapter(tmp_path, monkeypatch):
         identity.write_text(str(os.getpid()))
         time.sleep(30)
 
+    # A parallel test runner can own unrelated children. Check only the
+    # watchdog created by this invocation, without reaping another test's PID.
+    fork = os.fork
+    parent = os.getpid()
+    watchdogs = []
+
+    def track_owned_watchdog():
+        pid = fork()
+        if os.getpid() == parent and pid > 0:
+            watchdogs.append(pid)
+        return pid
+
+    monkeypatch.setattr(os, "fork", track_owned_watchdog)
     monkeypatch.setattr(os, "write", broken_handshake)
     with pytest.raises(CommandWorkerError, match="startup failed"):
         _bounded_read(hang)
     assert identity.exists()
     with pytest.raises(ProcessLookupError):
         os.kill(int(identity.read_text()), 0)
+    assert len(watchdogs) == 1
     with pytest.raises(ChildProcessError):
-        os.waitpid(-1, os.WNOHANG)
+        os.waitpid(watchdogs[0], os.WNOHANG)
 
 
 @pytest.mark.timing_sensitive
