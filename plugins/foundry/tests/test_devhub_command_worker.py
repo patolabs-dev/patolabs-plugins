@@ -2194,3 +2194,26 @@ def test_command_worker_cli_rejects_bad_wake_before_opening_state(tmp_path):
         ])
     assert exc.value.code == 2
     assert list(tmp_path.iterdir()) == []
+
+
+def test_command_worker_cli_wake_defers_stale_terminal_projection(tmp_path, monkeypatch, capsys):
+    from foundry import command_runtime
+
+    item = command(state="completed", projection_stale=True)
+    client = FakeClient(item)
+    provider = WakeProvider()
+    monkeypatch.setattr(command_runtime, "DevHubCommandClient", lambda: client)
+    monkeypatch.setattr(command_runtime, "CampaignCommandEffectProvider", lambda *a, **k: provider)
+
+    command_runtime.main([
+        item.project, "--worker-id", "worker-1", "--root", str(tmp_path),
+        "--authority-dir", str(tmp_path), "--state-dir", str(tmp_path),
+        "--resume-command", item.id,
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["outcomes"] == [
+        {"command_id": item.id, "status": "deferred", "detail": "wake_not_actionable"},
+    ]
+    assert client.claim_calls == client.heartbeat_calls == provider.resumes == provider.launches == 0
+    assert client.launch_events == []

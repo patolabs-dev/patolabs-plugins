@@ -2678,10 +2678,13 @@ class CommandWorker:
                 if command.id != command_id or command.project != project:
                     outcomes.append(WorkerOutcome(command_id, "refused", "wake_scope_mismatch"))
                     break
+                if command.projection_stale:
+                    outcomes.append(WorkerOutcome(command_id, "deferred", "wake_not_actionable"))
+                    break
                 if command.terminal:
                     outcomes.append(WorkerOutcome(command_id, command.state, "terminal_observed"))
                     break
-                if (command.projection_stale or command.state not in {"paused", "running"}
+                if (command.state not in {"paused", "running"}
                         or (expected_running and command.state != "running")):
                     outcomes.append(WorkerOutcome(command_id, "deferred", "wake_not_actionable"))
                     break
