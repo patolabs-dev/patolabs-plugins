@@ -58,6 +58,7 @@ from foundry.campaign_coordinator import (
     _sqlite_identity_window,
     _verify_new_sqlite_descriptor,
 )
+from foundry.qa_promotion import QAPromotionPort, held_cas, armed_deadline
 from foundry.command_worker import (
     RecipeResumeAuthority,
     MAX_RECEIPT_BYTES,
@@ -784,7 +785,11 @@ class FoundryPrimitiveRunner:
         execution_receipts: ExecutionReceiptStore | None = None,
         attempt_id: str | None = None,
         devhub_consent: DevHubConsentPort | None = None,
+        qa_promotion: QAPromotionPort | None = None,
     ):
+        if qa_promotion is not None and devhub_consent is None:
+            raise ValueError("QA promotion requires the native named consent boundary")
+        self.qa_promotion = qa_promotion
         self.devhub_consent = devhub_consent
         self.root = Path(root).expanduser().resolve()
         if not self.root.is_dir():
@@ -1360,8 +1365,13 @@ class FoundryPrimitiveRunner:
             # convenient fast-path for an independently merged PR.
             if engage is not None:
                 raise CampaignError("merge observé sans engagement durable")
+            result_sha = pr.sha
+            if self.qa_promotion is not None:
+                result_sha = getattr(pr, "merge_sha", None)
+                if not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None:
+                    return None
             receipt = self._receipt(
-                envelope, "completed", [envelope.effect_id, pr.number, pr.sha, "reconciled"],
+                envelope, "completed", [envelope.effect_id, pr.number, result_sha, "reconciled"],
             )
             return self.receipts.record(
                 envelope, receipt, pr_number=pr.number, head_sha=pr.sha,
@@ -1410,6 +1420,20 @@ class FoundryPrimitiveRunner:
                 if coordinates.get("review_digest") != expected["review_digest"]:
                     raise CampaignRevalidationError("merge_recipe_review_changed")
 
+                promotion_payload = None
+                promotion_cas = None
+                if self.qa_promotion is not None:
+                    promotion_payload = {
+                        "request_id": human[0].effect_id, "lease_id": envelope.lease_id,
+                        "pr": {"repository": _repo, "number": pr.number, "url": pr.url,
+                               "base": pr.base, "base_sha": pr.base_sha, "head_sha": pr.sha,
+                               "review_digest": review[0].proof_digest,
+                               "ci_digest": ci[0].proof_digest},
+                    }
+                    promotion_cas = held_cas(self.qa_promotion.reserve(
+                        project=envelope.project, command_id=envelope.command_id,
+                        payload=promotion_payload,
+                    ))
                 issue_version = None
 
                 def final_authority() -> int:
@@ -1420,6 +1444,16 @@ class FoundryPrimitiveRunner:
                     if observed is None or observed[0] <= self.now_ms():
                         raise CampaignRevalidationError("human_gate_expired")
                     deadline, issue_version = observed
+                    if self.qa_promotion is not None:
+                        # The server consumes arm authority once. Lost responses and
+                        # replays cannot authorize dispatch, even before local marking.
+                        armed = self.qa_promotion.arm(
+                            project=envelope.project, command_id=envelope.command_id,
+                            payload={**promotion_payload, "cas": promotion_cas},
+                        )
+                        deadline = min(deadline, envelope.lease_expires_at, armed_deadline(
+                            armed, promotion_cas, now_ms=self.now_ms(),
+                        ))
                     return deadline
 
                 # Coordinator adds the authority observation, local approval,
@@ -1433,8 +1467,17 @@ class FoundryPrimitiveRunner:
                 envelope, "merge", str(pr.number), merge_boundary_check=before_write,
                 ci_effect_id=ci[0].effect_id, review_effect_id=review[0].effect_id,
             )
+        result_sha = pr.sha
+        if self.qa_promotion is not None:
+            observed_pr = _codehost.get_pr(_repo, pr.number)
+            if (not observed_pr.merged or observed_pr.sha != pr.sha
+                    or observed_pr.base != pr.base or observed_pr.url != pr.url
+                    or not isinstance(observed_pr.merge_sha, str)
+                    or _SHA.fullmatch(observed_pr.merge_sha) is None):
+                return None
+            result_sha = observed_pr.merge_sha
         receipt = self._receipt(
-            envelope, "completed", [envelope.effect_id, pr.number, pr.sha],
+            envelope, "completed", [envelope.effect_id, pr.number, result_sha],
         )
         return self.receipts.record(
             envelope, receipt, pr_number=pr.number, head_sha=pr.sha,
