@@ -67,16 +67,30 @@ def verified_receipt_id(
 
 @dataclass(frozen=True)
 class DevHubConsentPort:
-    read_fresh: Callable[[Mapping[str, object]], tuple[object, Mapping[str, Any]] | None]
+    read_fresh: Callable[[Mapping[str, object]], tuple | None]
 
-    def read_authority(self, *, now_ms: int, **local: object) -> str | None:
+    def _checked(self, now_ms, local):
         current = self.read_fresh(local)
         if current is None:
             return None
-        payload, authoritative = current
+        payload, authoritative = current[:2]
         if any(authoritative.get(k) != v for k, v in local.items()):
             return None
-        return verified_receipt_id(payload, authoritative=authoritative, now_ms=now_ms)
+        identity = verified_receipt_id(payload, authoritative=authoritative, now_ms=now_ms)
+        return (identity, authoritative, current[2:]) if identity is not None else None
+
+    def read_authority(self, *, now_ms: int, **local: object) -> str | None:
+        checked = self._checked(now_ms, local)
+        return checked[0] if checked is not None else None
+
+    def read_deadline(self, *, now_ms: int, **local: object) -> int | None:
+        checked = self._checked(now_ms, local)
+        if checked is None:
+            return None
+        _, binding, lease = checked
+        if len(lease) != 1 or type(lease[0]) is not int:
+            return None
+        return min(binding["expires_at"], lease[0]) if now_ms < lease[0] else None
 
 
 def _no_duplicate_keys(pairs):
@@ -248,7 +262,7 @@ def leased_consent_port(
             return None
         if verified_receipt_id(payload, authoritative=expected, now_ms=now_ms()) is None:
             return None
-        return payload, expected
+        return payload, expected, after.lease.expires_at
 
     return DevHubConsentPort(fresh)
 

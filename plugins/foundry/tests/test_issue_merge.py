@@ -2078,7 +2078,14 @@ def test_named_boundary_refusal_after_native_ci_never_calls_github(monkeypatch):
     assert sequence[-1] == "refused" and native["state"] == "review" and posts == []
 
 
-def test_named_merge_refuses_base_drift_during_authority_callback(monkeypatch):
+@pytest.mark.parametrize("change", ["base", "receipt", "lease", "clock_rollback", "unknown"])
+def test_named_merge_refuses_drift_or_elapsed_deadline_during_final_read(monkeypatch, change):
+    from foundry import merge_boundary
+
+    wall = [1_000_000_000]
+    mono = [10_000_000_000]
+    monkeypatch.setattr(merge_boundary.time, "time_ns", lambda: wall[0])
+    monkeypatch.setattr(merge_boundary.time, "monotonic_ns", lambda: mono[0])
     native = {"state": "review"}
     events = []
     pr_url = "https://github.com/acme/demo/pull/12"
@@ -2094,7 +2101,13 @@ def test_named_merge_refuses_base_drift_during_authority_callback(monkeypatch):
         reads += 1
         events.append("read")
         if "authority" in events:
-            return SimpleNamespace(**{**vars(original), "base_sha": "d" * 40})
+            if change == "base":
+                return SimpleNamespace(**{**vars(original), "base_sha": "d" * 40})
+            if change in {"receipt", "lease"}:
+                wall[0] += 100_000_000
+            if change == "clock_rollback":
+                wall[0] -= 50_000_000
+                mono[0] += 100_000_000
         return original
 
     def merge_pr(*_args, **kwargs):
@@ -2124,8 +2137,11 @@ def test_named_merge_refuses_base_drift_during_authority_callback(monkeypatch):
     def callback(**coordinates):
         assert coordinates["base"] == original.base_sha
         events.append("authority")
+        if change != "unknown":
+            return {"deadline_ms": 1100, "monotonic_ns": 10_100_000_000}
 
-    with pytest.raises(SystemExit, match="coordonnées GitHub.*changé"):
+    reason = "coordonnées GitHub.*changé" if change == "base" else "deadline unavailable or elapsed"
+    with pytest.raises(SystemExit, match=reason):
         issue.merge("DEMO-7", "12", before_codehost_write=callback, ci_effect_id="effect-ci-1")
     assert events[-2:] == ["authority", "read"]
     assert "merge" not in events and "delete" not in events

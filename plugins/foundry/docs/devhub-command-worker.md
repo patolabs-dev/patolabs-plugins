@@ -343,3 +343,10 @@ the worker re-reads the exact PR URL, HEAD, base and state before the write.
 GitHub's expected-SHA merge request is atomic for HEAD only: GitHub does not expose
 an expected-base CAS parameter, so a change after the final read is inherently not
 covered by that separate check. Local V1 digests and approval paths are unchanged.
+
+The parent hands the named merge subprocess only the earliest verified expiry
+of the recipe and the current lease, plus a monotonic bound, over its private
+one-shot socket. The child checks both clocks immediately after the final PR
+read and will not request a merge if either deadline has elapsed or is unknown.
+This bounds the local decision to send the request; it cannot make revocation,
+GitHub base changes, or GitHub processing atomic across services.

@@ -144,8 +144,9 @@ def test_http_reader_fresh_auth_bound_request_never_reuses_conflict(receipt, mon
     assert json.loads(observed[2][2]) == {"schema_version": SCHEMA, "binding": b}
 
 
-@pytest.mark.parametrize("shift", ["keep", "lease", "expiry", "version", "sequence", "epoch", "revoked", "receipt_expires_during_read", "lease_expires_during_final_binding"])
-def test_scoped_port_rechecks_cas_before_yielding_receipt(receipt, shift):
+@pytest.mark.parametrize("deadline", [False, True])
+@pytest.mark.parametrize("shift", ["keep", "short_lease", "lease", "expiry", "version", "sequence", "epoch", "revoked", "receipt_expires_during_read", "lease_expires_during_final_binding"])
+def test_scoped_port_rechecks_cas_before_yielding_receipt(receipt, shift, deadline):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -163,7 +164,8 @@ def test_scoped_port_rechecks_cas_before_yielding_receipt(receipt, shift):
 
     pre = state(expiry=5500) if shift == "lease_expires_during_final_binding" else state()
     post = {"lease": state(lease="other"), "expiry": state(expiry=5000),
-            "version": state(version=5), "sequence": state(sequence=9)}.get(shift, pre)
+            "version": state(version=5), "sequence": state(sequence=9),
+            "short_lease": state(expiry=5700)}.get(shift, pre)
     get_command = Mock(side_effect=[pre, post])
     time = [5000]
 
@@ -181,9 +183,14 @@ def test_scoped_port_rechecks_cas_before_yielding_receipt(receipt, shift):
         now_ms=clock, read_command=get_command, read_binding=get_binding,
         read_receipt=get_receipt,
     )
-    assert port.read_authority(now_ms=5000, effect_id="effect") == (
-        "fixture-receipt" if shift == "keep" else None
-    )
+    if deadline:
+        assert port.read_deadline(now_ms=5000, effect_id="effect") == {
+            "keep": 6000, "short_lease": 5700,
+        }.get(shift)
+    else:
+        assert port.read_authority(now_ms=5000, effect_id="effect") == (
+            "fixture-receipt" if shift in {"keep", "short_lease"} else None
+        )
     assert get_command.call_count == 2
     get_receipt.assert_called_once_with(project="FAKE", command_id="cmd", request_id="effect")
 
@@ -323,3 +330,29 @@ def test_native_claim_preserves_old_header_and_marks_only_prequalified_named(mon
     c.authorize_named_recipe_protocol(paused)
     c.append_event(paused, **event)
     assert req.call_args.kwargs["recipe_capability"] == "devhub-foundry-recipe-mode.v2"
+
+
+@pytest.mark.parametrize("authorized", [True, False])
+def test_private_merge_bridge_sends_only_bounded_deadline(monkeypatch, authorized):
+    import os
+    from foundry import issue, merge_boundary
+
+    monkeypatch.setattr(merge_boundary.time, "time_ns", lambda: 5_000_000_001)
+    monkeypatch.setattr(merge_boundary.time, "monotonic_ns", lambda: 2_000_000_000)
+
+    def simulate_native_merge(_issue_id, _number, *, before_codehost_write, ci_effect_id):
+        assert ci_effect_id == "effect-ci-1"
+        permission = before_codehost_write(head="f" * 40)
+        assert permission == {"deadline_ms": 6000, "monotonic_ns": 2_999_999_999}
+        merge_boundary.require_live_deadline(permission)
+
+    monkeypatch.setattr(issue, "merge", simulate_native_merge)
+    with merge_boundary.bridge(lambda _: 6000 if authorized else None) as (fd, invoked, failed):
+        cli = ["DEMO-1", "1", str(os.dup(fd)), "effect-ci-1"]
+        if authorized:
+            merge_boundary.main(cli)
+        else:
+            with pytest.raises(SystemExit, match="boundary refused"):
+                merge_boundary.main(cli)
+    assert bool(invoked) is authorized
+    assert bool(failed) is not authorized

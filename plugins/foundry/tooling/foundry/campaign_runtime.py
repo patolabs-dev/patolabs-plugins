@@ -852,7 +852,7 @@ class FoundryPrimitiveRunner:
     def _issue_command(
         self, envelope: EffectEnvelope, action: str, *extra: str,
         before_dispatch: Callable[[], None] | None = None,
-        merge_boundary_check: Callable[[object], None] | None = None,
+        merge_boundary_check: Callable[[object], int] | None = None,
         ci_effect_id: str | None = None,
     ) -> object:
         cwd = (
@@ -1206,9 +1206,10 @@ class FoundryPrimitiveRunner:
             return None
         return self._read_named_authority(envelope, pr=pr, review=review, ci=ci)
 
-    def _read_named_authority(self, envelope, *, pr, review, ci):
+    def _read_named_authority(self, envelope, *, pr, review, ci, deadline=False):
         assert self.devhub_consent is not None
-        return self.devhub_consent.read_authority(
+        read = self.devhub_consent.read_deadline if deadline else self.devhub_consent.read_authority
+        return read(
             campaign_id=envelope.campaign_id, issue=envelope.issue_id,
             attempt=envelope.attempt, attempt_id=self.attempt_id, effect_id=envelope.effect_id,
             binding_digest=envelope.binding_digest, request_id=envelope.effect_id,
@@ -1290,7 +1291,7 @@ class FoundryPrimitiveRunner:
                             head=pr.sha, base=pr.base_sha, url=pr.url,
                             ci_digest=ci[0].proof_digest)
 
-            def before_write(coordinates) -> None:
+            def before_write(coordinates) -> int:
                 if (not isinstance(coordinates, dict)
                         or {key: value for key, value in coordinates.items() if key != "ci_digest"}
                         != {key: value for key, value in expected.items() if key != "ci_digest"}):
@@ -1298,13 +1299,23 @@ class FoundryPrimitiveRunner:
                 if coordinates.get("ci_digest") != expected["ci_digest"]:
                     raise CampaignRevalidationError("merge_recipe_ci_changed")
 
+                deadline = None
+
                 def final_authority() -> None:
-                    if self._read_named_authority(human_envelope, pr=pr, review=review, ci=ci) is None:
+                    nonlocal deadline
+                    observed = self._read_named_authority(
+                        human_envelope, pr=pr, review=review, ci=ci, deadline=True,
+                    )
+                    if type(observed) is not int or observed <= self.now_ms():
                         raise CampaignRevalidationError("human_gate_expired")
+                    deadline = observed
 
                 # Coordinator performs its own control/lease/authority reads first,
                 # then validates the consent directly before marking the dispatch.
                 engage(final_authority)
+                if deadline is None or deadline <= self.now_ms():
+                    raise CampaignRevalidationError("human_gate_expired")
+                return deadline
 
             self._issue_command(
                 envelope, "merge", str(pr.number), merge_boundary_check=before_write,

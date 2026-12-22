@@ -5,6 +5,7 @@ import json
 import socket
 import sys
 import threading
+import time
 from contextlib import suppress
 from contextlib import contextmanager
 
@@ -32,9 +33,16 @@ def bridge(check):
     def authorize():
         try:
             coordinates = _read(parent)
-            check(coordinates)
+            deadline = check(coordinates)
+            monotonic = time.monotonic_ns()
+            wall_ns = time.time_ns()
+            if type(deadline) is not int or deadline * 1_000_000 <= wall_ns:
+                raise ValueError("named merge deadline elapsed")
             invoked.append(True)
-            _send(parent, True)
+            _send(parent, {
+                "deadline_ms": deadline,
+                "monotonic_ns": monotonic + deadline * 1_000_000 - wall_ns,
+            })
         except Exception as exc:
             failure.append(exc)
             try:
@@ -54,6 +62,14 @@ def bridge(check):
         thread.join(timeout=45)
 
 
+def require_live_deadline(approved):
+    if (not isinstance(approved, dict) or set(approved) != {"deadline_ms", "monotonic_ns"}
+            or any(type(value) is not int for value in approved.values())
+            or time.time_ns() // 1_000_000 >= approved["deadline_ms"]
+            or time.monotonic_ns() >= approved["monotonic_ns"]):
+        raise SystemExit("named merge boundary deadline unavailable or elapsed")
+
+
 def main(argv=None):
     """Called only by the campaign runner for a named merge."""
     from foundry import issue
@@ -70,8 +86,11 @@ def main(argv=None):
                 approved = _read(peer)
             except (OSError, ValueError):
                 approved = None
-            if approved is not True:
+            if (not isinstance(approved, dict)
+                    or set(approved) != {"deadline_ms", "monotonic_ns"}
+                    or any(type(value) is not int for value in approved.values())):
                 raise SystemExit("named merge boundary refused")
+            return approved
 
         issue.merge(args[0], args[1], before_codehost_write=before_write, ci_effect_id=args[3])
 

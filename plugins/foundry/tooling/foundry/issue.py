@@ -929,14 +929,17 @@ def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None, ci_effec
             named_gate = write.ci_gate(ch, repo, pr.sha, allow_no_ci=False, named=True)
             if not named_gate["passed"] or not named_gate.get("native_evidence"):
                 raise SystemExit("named CI identity evidence unavailable or not green")
-            before_codehost_write(
+            approved = before_codehost_write(
                 issue=issue_id, number=int(pr_number), head=pr.sha, base=named_base,
                 url=pr.url,
                 ci_digest=_digest(write.ci_proof_material(
                     ci_effect_id, pr.sha, named_gate, named=True,
                 )),
             )
+            from foundry.merge_boundary import require_live_deadline
+
             _require_unchanged_pr_coordinates(ch, repo, pr_number, pr, named_base)
+            require_live_deadline(approved)
         try:
             # pass the gated sha: GitHub refuses if the head moved since the CI verdict
             merged = ch.merge_pr(repo, int(pr_number), sha=pr.sha)
