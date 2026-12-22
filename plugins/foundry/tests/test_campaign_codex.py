@@ -32,7 +32,8 @@ def trace(proposal="synthetic result", session_id=SESSION_ID):
             "id": "item_0", "type": "agent_message", "text": proposal,
         }},
         {"type": "turn.completed", "usage": {
-            "input_tokens": 9, "cached_input_tokens": 4, "output_tokens": 3,
+            "input_tokens": 9, "cached_input_tokens": 4, "cache_write_input_tokens": 0,
+            "output_tokens": 3,
         }},
     ))
 
@@ -131,6 +132,33 @@ class CampaignCodexTests(unittest.TestCase):
                     self.assertEqual(result["reason"], "native_trace_unproven")
                 else:
                     self.assertEqual(result["status"], "fixture_passed")
+
+    def test_quota_includes_known_cache_writes_without_double_counting(self):
+        for writes, ceiling, expected in (
+            (0, 12, "fixture_passed"),
+            (3, 15, "fixture_passed"),
+            (4, 15, "quota_exceeded"),
+            (99, 12, "quota_exceeded"),
+            ("missing", 15, "native_trace_unproven"),
+            (None, 15, "native_trace_unproven"),
+            ("unavailable", 15, "native_trace_unproven"),
+            (False, 15, "native_trace_unproven"),
+            (-1, 15, "native_trace_unproven"),
+        ):
+            with self.subTest(writes=writes, ceiling=ceiling):
+                raw = fixture()
+                raw["bounds"]["token_ceiling"] = ceiling
+                events = [json.loads(line) for line in raw["trace"].splitlines()]
+                usage = events[-1]["usage"]
+                usage["reasoning_output_tokens"] = 3
+                if writes == "missing":
+                    del usage["cache_write_input_tokens"]
+                else:
+                    usage["cache_write_input_tokens"] = writes
+                raw["trace"] = "".join(json.dumps(event) + "\n" for event in events)
+                result = qualify_fixture(raw)
+                self.assert_no_effect(result)
+                self.assertEqual(result.get("reason", result["status"]), expected)
 
     def test_timeout_failed_exit_and_missing_or_exceeded_quota_never_retry(self):
         for key, value, reason in (

@@ -15,8 +15,10 @@ its existing authority and gates (FOUNDRY-ADR-0013; see
 
 Fixture assertions refer to `tooling/foundry/campaign_codex.py::qualify_fixture`
 and `::_trace`; the executable cases are in `tests/test_campaign_codex.py`.
-Reasoning output tokens, when declared, must be contained in total output tokens;
-a contradictory native usage trace is refused, never counted as a valid quota proof.
+For this synthetic quota only, `::_trace` adds input, explicitly reported cache
+writes, and output. Cache reads and reasoning are already included in the native
+input and output totals respectively. Missing or unknown cache writes and
+contradictory usage block; a reported zero is valid.
 
 No paid invocation, provider fallback, tracker write, PR operation, deployment
 or global setting is exposed by this qualifier (`::main` and
