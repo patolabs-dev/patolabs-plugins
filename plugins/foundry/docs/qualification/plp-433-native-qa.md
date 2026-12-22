@@ -68,3 +68,46 @@ transport and database observations. No provider, real model turn, merge or
 deployment occurs in the QA fixture. No actual operating host quota, availability,
 permanent worker, or pre-effect reservation has been qualified; activation is
 blocked and remains a separate decision (`docs/devhub-command-worker.md`).
+
+## G3: independent Linux VM cold boot (22 December 2026)
+
+The preceding container-only evidence is historical and does not qualify G3.
+Following the bounded watchdog, crash-debris permissions and final clock/HEAD
+corrections, two new receipts (`plp-433-native-vm-missing.json` and
+`plp-433-native-vm-revoked.json`) were obtained against the exact merged DevHub
+revision `50a82a3b1d7787ddb5e3705ec0d4e059554ada28`, with an independent Ubuntu
+Linux ARM64 QEMU VM and an unchanged private overlay disk. Both receipts bind
+the exact G3 Foundry producer/runtime/worker bytes and the same private harness
+files. DevHub/Next/PostgreSQL and the test browser remained outside the VM.
+Only a fixed-destination guest forwarding to the disposable loopback HTTP port
+was permitted; no real provider, model, merge, or deployment ran.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,828 | 12,675 | 12,447 | 0 | 1 |
+| Revoked approval | 41,775 | 12,660 | 12,591 | 0 | 1 |
+
+In each case the reviewer can trace the original boot UUID, QEMU process exit,
+QMP and SSH unreachability, offline consent, unchanged VM disk inode, natural
+lease expiry with a stale projection, different Linux boot UUID and the new
+systemd invocation reporting exit zero. The recovery service was installed and
+armed *before* shutdown; the controller only booted the VM and read its report,
+never started the recovery worker over SSH. The next native event retains the
+same command, issue and attempt, uses a new lease and next sequence exactly once,
+and leaves effect-receipt slots empty. The user-facing recipe survived reload
+while the VM was powered off. The still-fresh rejected authority snapshot was
+removed and no event was appended. Both refusals were tested before shutdown.
+
+The timing uses authoritative host/DevHub timestamps. `worker_started_at_ms` is
+legacy naming for the controller's recovery dispatch request, not observed
+worker availability; `host_lifecycle.replacement_completed.recovery_requested_at_ms`
+records the actual controller invocation immediately before boot. Guest wall-clock
+values may differ from the host, so the G3 structural tests do not compare
+independent clocks as though synchronized. The VM host is truly independent of
+the Mac kernel, but this is explicitly a synthetic QA host, not certification
+of the Mac/NAS production worker, quota source, launcher, or production target.
+No activation is claimed. The initial benchmark and the failed harness trials
+(transport reconnect, non-durable fixture configuration, stale fixture archive)
+were not reused as passing receipts; the static harness preparation was made
+durable before the measured power cut. The product worker's persistence was not
+flushed artificially after that cut. The actual native flow supplies the proof.

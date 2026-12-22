@@ -16,6 +16,44 @@ from typing import Callable
 from foundry.command_worker import CommandRevalidationError, CommandWorkerError, _binding_digest, _canonical
 
 ADAPTER_TIMEOUT_SECONDS = 2.0
+WATCHDOG_REAP_GRACE_SECONDS = 0.1
+MAX_QUARANTINED_WATCHDOGS = 16
+# Only this process's own unreaped watchdogs; never signal a remembered PID.
+_quarantined_watchdogs: dict[int, object] = {}
+_watchdog_owner = os.getpid()
+
+
+def _reap_quarantined_watchdogs():
+    global _watchdog_owner
+    if _watchdog_owner != os.getpid():
+        _quarantined_watchdogs.clear()
+        _watchdog_owner = os.getpid()
+    for pid in tuple(_quarantined_watchdogs):
+        try:
+            reaped, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            reaped = pid
+        if reaped:
+            _quarantined_watchdogs.pop(pid, None)
+
+
+def _finish_watchdog(pid: int, deadline: float, scope: object) -> None:
+    # A kernel task in uninterruptible sleep may not exit on SIGKILL.
+    # Bound waiting in the scan, retaining only an owned PID for nonblocking reap.
+    finish_by = min(deadline + WATCHDOG_REAP_GRACE_SECONDS,
+                    time.monotonic() + WATCHDOG_REAP_GRACE_SECONDS)
+    while True:
+        try:
+            reaped, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if reaped:
+            return
+        remaining = finish_by - time.monotonic()
+        if remaining <= 0:
+            _quarantined_watchdogs[pid] = scope
+            raise CommandWorkerError("authority adapter supervision timed out; watchdog quarantined")
+        time.sleep(min(0.005, remaining))
 
 
 def _await_pipe(fd: int, deadline: float) -> bool:
@@ -31,7 +69,7 @@ def _await_pipe(fd: int, deadline: float) -> bool:
     return any(flags & (select.POLLIN | select.POLLHUP) for _, flags in ready)
 
 
-def _bounded_read(callback, *, close_fds=()):
+def _bounded_read(callback, *, close_fds=(), retain_fds=(), scope=None):
     """Run fork-safe, trusted read-only callbacks with a disposable watchdog.
 
     Callbacks must not start background work. Only JSON crosses the pipe;
@@ -39,6 +77,12 @@ def _bounded_read(callback, *, close_fds=()):
     """
     from foundry.command_runtime import MAX_AUTHORITY_BYTES
 
+    _reap_quarantined_watchdogs()
+    if (len(_quarantined_watchdogs) >= MAX_QUARANTINED_WATCHDOGS
+            or scope is not None and scope in _quarantined_watchdogs.values()):
+        raise CommandWorkerError("authority adapter supervision unavailable: quarantined watchdog")
+    if not set(retain_fds).issubset(close_fds):
+        raise CommandWorkerError("invalid watchdog descriptor ownership")
     owned = []
     try:
         receive, send = os.pipe()
@@ -56,12 +100,17 @@ def _bounded_read(callback, *, close_fds=()):
         os.close(receive)
         os.close(watch_receive)
         for fd in close_fds:
-            os.close(fd)
+            if fd not in retain_fds:
+                os.close(fd)
         adapter = None
         try:
             adapter = os.fork()
             if adapter == 0:
                 os.close(watch_send)
+                # The watchdog, not the adapter, retains the per-command lock
+                # until the adapter has truly exited, even if the worker dies.
+                for fd in retain_fds:
+                    os.close(fd)
                 try:
                     payload = json.dumps(callback()).encode("utf-8")
                     if len(payload) > MAX_AUTHORITY_BYTES:
@@ -123,9 +172,9 @@ def _bounded_read(callback, *, close_fds=()):
     finally:
         os.close(receive)
         os.close(watch_receive)
-        # Watchdog enforces its own deadline, reaps and exits without user code.
-        # Never signal a possibly reaped/reused adapter PID from this parent.
-        os.waitpid(pid, 0)
+        # Never block the scan waiting for the watchdog or signal a possibly
+        # reaped/reused adapter PID from this parent.
+        _finish_watchdog(pid, deadline, scope)
 
 
 PRODUCED_CONTRACT = "foundry-produced-authority.v1"
@@ -190,6 +239,27 @@ class AuthorityProducer:
         self.source_ids = dict(source_ids)
         self.enabled = enabled
 
+    @staticmethod
+    def _repair_private_entry(fd: int, name: str, *, directory: bool) -> None:
+        """Recover an owner-private mode restricted by umask after a crash."""
+        try:
+            before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        expected = 0o700 if directory else 0o600
+        valid_type = stat.S_ISDIR(before.st_mode) if directory else stat.S_ISREG(before.st_mode)
+        if (not valid_type or before.st_uid != os.getuid()
+                or stat.S_IMODE(before.st_mode) & ~expected
+                or not directory and before.st_nlink != 1):
+            raise CommandWorkerError("authority crash debris is not private")
+        if stat.S_IMODE(before.st_mode) != expected:
+            # The parent directory is owner-private and the name is fixed.
+            # Repair the existing inode, never unlink/recreate a held lock.
+            os.chmod(name, expected, dir_fd=fd, follow_symlinks=False)
+            after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                raise CommandWorkerError("authority crash debris generation changed")
+
     @contextmanager
     def _locked_snapshot(self, name):
         fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -197,8 +267,16 @@ class AuthorityProducer:
             directory = os.fstat(fd)
             if directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700:
                 raise CommandWorkerError("authority directory must be private and owner controlled")
-            lock = os.open(f".{name}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                           0o600, dir_fd=fd)
+            lockname = f".{name}.lock"
+            self._repair_private_entry(fd, lockname, directory=False)
+            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                lock = os.open(lockname, flags, 0o600, dir_fd=fd)
+            except PermissionError:
+                # A concurrent creator under restrictive umask may have
+                # created the inode after the initial stat. Never replace it.
+                self._repair_private_entry(fd, lockname, directory=False)
+                lock = os.open(lockname, flags, 0o600, dir_fd=fd)
             try:
                 meta = os.fstat(lock)
                 if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
@@ -216,6 +294,7 @@ class AuthorityProducer:
                 os.fsync(fd)
                 # Fixed private staging names bound crash debris to this command.
                 staging = f".{name}.staging"
+                self._repair_private_entry(fd, staging, directory=True)
                 try:
                     staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 except FileNotFoundError:
@@ -265,7 +344,8 @@ class AuthorityProducer:
         binding, lease = _binding_digest(command), _lease(command)
 
         def read(callback):
-            return _bounded_read(callback, close_fds=(directory_fd, lock_fd))
+            return _bounded_read(callback, close_fds=(directory_fd, lock_fd),
+                                 retain_fds=(lock_fd,), scope=(str(self.directory), command.id))
 
         def current_head():
             return read(self.current_head)
@@ -344,7 +424,7 @@ class AuthorityProducer:
                 stream.flush()
                 os.fsync(stream.fileno())
             publication_started = time.monotonic()
-            publication_head, publication_now = read(lambda: (self.current_head(), self.now_ms()))
+            publication_now, publication_head = read(lambda: (self.now_ms(), self.current_head()))
             # Conservative upper bound includes read/IPC/reaping time before rename.
             if type(publication_now) is not int:
                 raise CommandWorkerError("invalid authority publication clock")

@@ -318,7 +318,18 @@ def test_killed_refresh_releases_lock_and_recovers_crash_debris(tmp_path, monkey
         process.join(3)
         assert process.exitcode == -signal.SIGKILL
         assert not target.exists()
-        # Child closes inherited lock descriptors; recovery need not await it.
+        # The watchdog retains the exact command lock until its adapter
+        # truly exits. This fences a surviving observer after worker death.
+        from foundry.command_worker import CommandWorkerError
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                producer.publish(command)
+                break
+            except CommandWorkerError as exc:
+                assert "in progress" in str(exc)
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
         staging = tmp_path / f".{command.id}.json.staging"
         staging.mkdir(mode=0o700)
         (staging / f"{command.id}.json").write_bytes(b"crash debris")
@@ -537,6 +548,94 @@ def test_partial_supervisor_pipe_allocation_releases_owned_descriptors(monkeypat
         with pytest.raises(OSError):
             os.fstat(fd)
     assert authority_producer._bounded_read(lambda: {"ok": True}) == {"ok": True}
+
+
+def test_watchdog_wait_is_bounded_even_if_kernel_cannot_reap(monkeypatch):
+    import time
+    from foundry import authority_producer as module
+
+    actual_waitpid = os.waitpid
+    actual_fork = os.fork
+    parent = os.getpid()
+    watched = []
+    pretend_stuck = [True]
+
+    def track():
+        pid = actual_fork()
+        if os.getpid() == parent and pid > 0:
+            watched.append(pid)
+        return pid
+
+    def nonreap(pid, flags):
+        if os.getpid() == parent and watched and pid == watched[0] and pretend_stuck[0]:
+            assert flags == os.WNOHANG
+            return 0, 0
+        return actual_waitpid(pid, flags)
+
+    monkeypatch.setattr(os, "fork", track)
+    monkeypatch.setattr(os, "waitpid", nonreap)
+    monkeypatch.setattr(module, "WATCHDOG_REAP_GRACE_SECONDS", 0.02)
+    start = time.monotonic()
+    with pytest.raises(CommandWorkerError, match="quarantined"):
+        module._bounded_read(lambda: {"ok": True}, scope="blocked-fixture")
+    assert time.monotonic() - start < 1
+    assert len(watched) == 1
+    with pytest.raises(CommandWorkerError, match="quarantined"):
+        module._bounded_read(lambda: True, scope="blocked-fixture")
+    assert len(watched) == 1
+    assert module._bounded_read(lambda: True, scope="independent-fixture") is True
+    pretend_stuck[0] = False
+    module._reap_quarantined_watchdogs()
+    assert watched[0] not in module._quarantined_watchdogs
+    assert module._bounded_read(lambda: True, scope="blocked-fixture") is True
+
+
+def test_recover_owner_private_mode_zero_crash_debris(tmp_path):
+    command, producer, reader, _, _ = setup_producer(tmp_path)
+    target = tmp_path / f"{command.id}.json"
+    lock = tmp_path / f".{command.id}.json.lock"
+    staging = tmp_path / f".{command.id}.json.staging"
+    lock.touch(mode=0o600)
+    original_inode = lock.stat().st_ino
+    lock.chmod(0)
+    staging.mkdir(mode=0o700)
+    (staging / target.name).write_bytes(b"partial private fixture")
+    staging.chmod(0)
+    assert producer.publish(command) == target
+    assert lock.stat().st_ino == original_inode and lock.stat().st_mode & 0o777 == 0o600
+    assert not staging.exists()
+    assert reader.load(command)
+
+
+def test_refuse_nonprivate_crash_debris_without_following_symlink(tmp_path):
+    command, producer, _, _, _ = setup_producer(tmp_path)
+    target = tmp_path / "unrelated-fixture"
+    target.write_text("unchanged")
+    target.chmod(0o644)
+    link = tmp_path / f".{command.id}.json.lock"
+    link.symlink_to(target)
+    with pytest.raises(CommandWorkerError, match="not private"):
+        producer.publish(command)
+    assert target.read_text() == "unchanged" and target.stat().st_mode & 0o777 == 0o644
+
+
+def test_publication_rechecks_head_after_final_clock_callback(tmp_path):
+    command, producer, _, _, _ = setup_producer(tmp_path)
+    head_file = tmp_path / "fixture-head"
+    head_file.write_text("a" * 40)
+    pending = tmp_path / f".{command.id}.json.pending"
+
+    def clock():
+        if pending.exists():
+            head_file.write_text("b" * 40)
+        return 10_000
+
+    producer.now_ms = clock
+    producer.current_head = head_file.read_text
+    with pytest.raises(CommandWorkerError, match="HEAD mismatch"):
+        producer.publish(command)
+    assert not (tmp_path / f"{command.id}.json").exists()
+    assert not pending.exists()
 
 def test_claimed_composition_preserves_v1_and_requires_live_named_assignment(tmp_path):
     from unittest.mock import Mock

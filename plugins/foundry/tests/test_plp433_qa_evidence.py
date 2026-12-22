@@ -59,3 +59,63 @@ def test_native_qa_receipts(case, durations):
     assert tuple(running["received_at_ms"] - value for value in (
         consent["accepted_at_ms"], o["expiry"]["expired_at_ms"], running["worker_started_at_ms"],
     )) == durations
+
+
+@pytest.mark.parametrize("case", ["missing", "revoked"])
+def test_native_vm_cold_boot_receipts(case):
+    """The G3 proof used independent Linux kernels and the same retained disk."""
+    from uuid import UUID
+
+    result = json.loads((ROOT / f"plp-433-native-vm-{case}.json").read_text())
+    assert result["schema"] == "plp433-native-qa.v1"
+    assert result["devhub_revision"] == "50a82a3b1d7787ddb5e3705ec0d4e059554ada28"
+    assert result["scope"] == {
+        "adapters": "synthetic", "database": "disposable-postgresql",
+        "transport": "native-http", "provider": "inert-fixture", "production": False,
+    }
+    assert result["source_hashes"]["foundry"] == {
+        "authority_producer.py": "65d2a20b36e985b507212738b159d19b04e7513aa29e8b8e127bf3eca7adf3c5",
+        "command_runtime.py": "9d3323ca89a95fd62e3b26fab67521cbe1d49b29bf862f22fa1b9886e8d8edb2",
+        "command_worker.py": "592365bf4f795bf316d17601a66ce4b883e1a67280fef1495b20cb9f90e195a1",
+    }
+    assert set(result["source_hashes"]["harness"]) == {
+        "run.sh", "check.ts", "foundry_worker.py", "vmctl.py", "guest-entry.py",
+        "plp433-disposable-qa.service",
+    }
+    assert all(len(value) == 64 for value in result["source_hashes"]["harness"].values())
+    o = result["observations"]
+    pause, consent, running, expiry, refusal = (o[key] for key in (
+        "pause", "consent", "running", "expiry", "refusal"))
+    assert pause["command_id"] == consent["command_id"] == running["command_id"]
+    assert pause["issue_id"] == consent["issue_id"] == running["issue_id"]
+    assert pause["attempt_id"] == consent["attempt_id"] == running["attempt_id"]
+    assert pause["lease_id"] == o["original_lease"]["id"] == expiry["lease_id"] != running["lease_id"]
+    assert pause["sequence"] + 1 == consent["pause_sequence"] == running["sequence"]
+    assert o["process_exit"] == {"code": 255, "signal": None}  # SSH disconnect, not a Linux exit code
+    host = o["host_lifecycle"]
+    assert host["kind"] == "isolated-qemu-linux"
+    assert host["network"] == "qemu-restrict-single-guestfwd"
+    before, stopped, replacement = (host[key] for key in (
+        "original_running", "original_stopped", "replacement_completed"))
+    assert UUID(before["boot_id"]) == UUID(stopped["boot_id"]) != UUID(replacement["boot_id"])
+    assert before["disk_inode"] == stopped["disk_inode"] == replacement["disk_inode"] > 0
+    assert before["running"] is True and stopped["running"] is False
+    assert all(stopped[key] is True for key in ("qemu_exited", "qmp_unavailable", "ssh_unavailable"))
+    assert replacement["service"] == "plp433-disposable-qa.service"
+    report = replacement["guest_report"]
+    assert report["exit_code"] == 0 and report["boot_id"] == replacement["boot_id"]
+    assert UUID(report["systemd_invocation"])
+    assert refusal["kind"] == f"authority-{case}"
+    assert refusal["append_count"] == 0
+    assert refusal["event_ids_before"] == refusal["event_ids_after"]
+    assert pause["event_id"] in refusal["event_ids_before"]
+    assert running["event_id"] not in refusal["event_ids_before"]
+    assert refusal["worker_report"]["snapshot_removed"] is True
+    assert refusal["worker_report"]["snapshot_prior_checked_at_ms"] < refusal["worker_report"]["snapshot_prior_valid_until_ms"]
+    # Use host/DevHub timestamps; guest wall clock can be slightly skewed.
+    assert pause["received_at_ms"] < refusal["at_ms"] <= stopped["stopped_observed_at_ms"]
+    assert stopped["stopped_observed_at_ms"] <= consent["accepted_at_ms"] < expiry["expired_at_ms"]
+    assert expiry["expired_at_ms"] <= expiry["observed_unknown_at_ms"] <= running["worker_started_at_ms"]
+    assert running["worker_started_at_ms"] <= replacement["recovery_requested_at_ms"]
+    assert replacement["recovery_requested_at_ms"] <= running["received_at_ms"] <= replacement["guest_report_observed_at_ms"]
+    assert running["event_count"] == 1 and running["receipt_slots_empty"] is True
