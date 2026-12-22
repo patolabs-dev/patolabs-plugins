@@ -364,3 +364,12 @@ service. V1, mode, sidecar and assignment reads do not send this header.
 If DevHub has already projected a new pause generation, a receipt from the
 old sequence is not reusable. The case is safely resumable only after fresh
 canonical verification for the exact current candidate and pause.
+
+Clock bounds for named decisions are sampled before and after authority reads;
+the earliest wall-derived monotonic deadline wins, and an observed clock
+rewind refuses dispatch. Resume proof retains command, attempt, issue, exact
+lease and pause sequence plus the earliest verified expiry. After re-reading
+project authority, Foundry checks the same proof under the lease lock and
+again at transport dispatch for the `running` event. In case of expiry or
+drift, it emits no event and preserves the exact waiting journal; DevHub
+independently checks the current receipt when accepting an event.

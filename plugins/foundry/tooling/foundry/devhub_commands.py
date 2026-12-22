@@ -554,7 +554,7 @@ class DevHubCommandClient:
         self, method: str, path: str, body: object | None = None, *,
         version: int | None = None, idempotency_key: str | None = None,
         expected_contract: str = COMMAND_CONTRACT,
-        recipe_capability: str | None = None,
+        recipe_capability: str | None = None, before_send: Callable[[], None] | None = None,
     ) -> object:
         validate_base_url(self.url)
         if idempotency_key is not None and _IDEMPOTENCY.fullmatch(idempotency_key) is None:
@@ -578,6 +578,8 @@ class DevHubCommandClient:
         if idempotency_key is not None:
             request.add_header("Idempotency-Key", idempotency_key)
         opener = urllib.request.build_opener(_SameOriginRedirectHandler())
+        if before_send is not None:
+            before_send()
         try:
             with opener.open(request, timeout=self.timeout) as response:
                 if response.headers.get("X-DevHub-Contract") != expected_contract:
@@ -674,7 +676,7 @@ class DevHubCommandClient:
         cost_cents: int | None = None, duration_ms: int | None = None,
         attempt_id: str | None = None, issue_id: str | None = None,
         receipts: Mapping[str, object] | None = None,
-        idempotency_key: str,
+        idempotency_key: str, before_send: Callable[[], None] | None = None,
     ) -> DevHubCommand:
         _matches(event_id, _IDENTIFIER)
         _matches(lease_id, _IDENTIFIER)
@@ -746,6 +748,7 @@ class DevHubCommandClient:
             "POST", f"/commands/{command.id}/events",
             event_body,
             version=command.version, idempotency_key=idempotency_key,
+            **({"before_send":before_send} if before_send is not None else {}),
             **({"recipe_capability": capability} if (capability := self._recipe_capability(command)) else {}),
         ))
 

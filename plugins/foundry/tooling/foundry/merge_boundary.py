@@ -18,6 +18,28 @@ class KnownMergeNotDispatched(RuntimeError):
     """Only raised by the bridge parent after an explicit pre-write report."""
 
 
+def sample_authority_clock(now_ms=None):
+    """Sample monotonic before wall time (conservative under scheduling delay)."""
+    monotonic = time.monotonic_ns()
+    wall = time.time_ns() if now_ms is None else now_ms() * 1_000_000 + 999_999
+    return monotonic, wall
+
+
+def bound_authority_clock(deadline_ms, before, after):
+    """A remote read can only reduce the original monotonic authorization."""
+    if type(deadline_ms) is not int:
+        return None
+    if after[0] < before[0] or after[1] < before[1]:
+        return None
+    return min(sample[0] + deadline_ms * 1_000_000 - sample[1] for sample in (before, after))
+
+
+def authority_clock_live(deadline_ms, deadline_ns, checked, current):
+    return (type(deadline_ns) is int and current[0] >= checked[0]
+            and current[1] >= checked[1] and current[0] < deadline_ns
+            and current[1] < deadline_ms * 1_000_000)
+
+
 def _send(sock, value):
     sock.sendall(json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode() + b"\n")
 
@@ -38,19 +60,25 @@ def bridge(check):
     failure = []
     invoked = []
     not_dispatched = []
+    opened = sample_authority_clock()
 
     def authorize():
         try:
             coordinates = _read(parent)
+            before = sample_authority_clock()
             deadline = check(coordinates)
-            monotonic = time.monotonic_ns()
-            wall_ns = time.time_ns()
+            after = sample_authority_clock()
             if type(deadline) is not int:
                 raise ValueError("named merge deadline elapsed")
+            precheck = bound_authority_clock(deadline, opened, before)
+            postcheck = bound_authority_clock(deadline, before, after)
+            monotonic = min(precheck, postcheck) if precheck is not None and postcheck is not None else None
             invoked.append(True)
             _send(parent, {
                 "deadline_ms": deadline,
-                "monotonic_ns": monotonic + deadline * 1_000_000 - wall_ns,
+                # The persistent marker may already be set. A closed bound
+                # makes the child emit its exact no-dispatch report, never a write.
+                "monotonic_ns": monotonic if monotonic is not None else 0,
             })
         except Exception as exc:
             failure.append(exc)

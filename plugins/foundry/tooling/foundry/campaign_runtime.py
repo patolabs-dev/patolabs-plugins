@@ -59,6 +59,7 @@ from foundry.campaign_coordinator import (
     _verify_new_sqlite_descriptor,
 )
 from foundry.command_worker import (
+    RecipeResumeAuthority,
     MAX_RECEIPT_BYTES,
     RECEIPT_CONTRACT,
     CommandWorkerError,
@@ -1186,8 +1187,10 @@ class FoundryPrimitiveRunner:
             base_sha=pr.base_sha, now_ms=self.now_ms(),
         )
 
-    def _human_authority(self, envelope: EffectEnvelope, *, pr, review, ci) -> str | None:
+    def _human_authority(self, envelope: EffectEnvelope, *, pr, review, ci, deadline=False) -> str | int | None:
         if self.devhub_consent is None:
+            if deadline:
+                return None
             return self.receipts.human_approval(
                 envelope, head_sha=pr.sha, review_digest=review[0].proof_digest,
                 ci_digest=ci[0].proof_digest, now_ms=self.now_ms(),
@@ -1207,7 +1210,7 @@ class FoundryPrimitiveRunner:
                 or (review_pr.number, review_pr.sha, review_pr.base_sha) != review[1:]
                 or (ci_pr.number, ci_pr.sha, ci_pr.base_sha) != ci[1:]):
             return None
-        return self._read_named_authority(envelope, pr=pr, review=review, ci=ci)
+        return self._read_named_authority(envelope, pr=pr, review=review, ci=ci, deadline=deadline)
 
     def _read_named_authority(self, envelope, *, pr, review, ci, deadline=False):
         assert self.devhub_consent is not None
@@ -2421,7 +2424,7 @@ class CampaignCommandEffectProvider:
         implementation_runner: Callable[..., object] = subprocess.run,
         execution_receipts: ExecutionReceiptStore | None = None,
         consent_port_factory: Callable[[DevHubCommand], DevHubConsentPort] | None = None,
-        consent_resume_reader: Callable[[DevHubCommand, EffectReceipt], dict | None] | None = None,
+        consent_resume_reader: Callable[[DevHubCommand, EffectReceipt], RecipeResumeAuthority | None] | None = None,
         recipe_client: DevHubCommandClient | None = None,
     ):
         self.recipe_client = recipe_client
@@ -2640,10 +2643,16 @@ class CampaignCommandEffectProvider:
                 binding=binding_to_publish, lease_id=current.lease.id,
             ):
                 return None
-        if runner._human_authority(envelope, pr=pr, review=review, ci=ci) is None:
+        received = runner._human_authority(envelope, pr=pr, review=review, ci=ci, deadline=True)
+        if type(received) is not int:
             return None
-        return dict(command_id=command.id, attempt_id=effect.attempt_id,
-                    issue_id=issue, source="foundry")
+        host = runtime.observation
+        deadline = min(received, host.valid_until, host.preview_expires_at,
+                       host.approval_expires_at, approved["expires_at"], command.lease.expires_at)
+        if deadline <= self.source.now_ms():
+            return None
+        return RecipeResumeAuthority(command.id, effect.attempt_id, issue, command.lease.id,
+                                     command.next_event_sequence, deadline)
 
     @staticmethod
     def _attempt_id(command: DevHubCommand, binding_digest: str) -> str:

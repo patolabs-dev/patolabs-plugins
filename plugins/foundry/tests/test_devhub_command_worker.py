@@ -9,6 +9,7 @@ from dataclasses import replace
 import pytest
 
 from foundry.command_worker import (
+    RecipeResumeAuthority,
     CommandRevalidationError,
     CommandJournalEventTransport,
     CommandWorker,
@@ -667,8 +668,10 @@ class FakeClient:
     def append_event(
         self, item, *, event_id, sequence, event_type, occurred_at, lease_id,
         cost_cents, duration_ms, idempotency_key, attempt_id=None, issue_id=None,
-        receipts=None,
+        receipts=None, before_send=None,
     ):
+        if before_send is not None:
+            before_send()
         self.launch_events.append((event_id, sequence, event_type, cost_cents, duration_ms))
         self.event_evidence.append((attempt_id, issue_id, receipts))
         self.item = replace(
@@ -2239,8 +2242,8 @@ def test_named_recipe_running_uses_exact_existing_attempt(tmp_path, consent, del
             assert effect.attempt_id == "attempt-existing"
             if consent == "absent":
                 return None
-            return {"command_id": item.id, "source": "foundry", "issue_id": "DEVHUB-21",
-                    "attempt_id": effect.attempt_id if consent == "verified" else "foreign"}
+            return RecipeResumeAuthority(item.id, effect.attempt_id if consent == "verified" else "foreign",
+                                         "DEVHUB-21", claimed.lease.id, claimed.next_event_sequence, 12_000)
 
     provider = Provider()
     controller = worker(tmp_path, client, provider)
@@ -2297,3 +2300,92 @@ def test_expired_lease_late_terminal_scopes_authority_exception(tmp_path, mode, 
     assert [outcome.detail for outcome in outcomes] == [expected]
     assert c.launch_events == (["historical-fact"] if expected == "late_terminal_fact_published" else [])
     assert c.claim_calls == c.heartbeat_calls == p.launches == p.resumes == 0
+
+
+@pytest.mark.parametrize("scenario", ["receipt_elapsed","project_rewind","monotonic_elapsed","send_elapsed","legacy_dict"])
+def test_named_running_keeps_proof_live_through_observation_and_actual_dispatch(tmp_path, monkeypatch, scenario):
+    from foundry import merge_boundary
+
+    wall = [10_000]
+    monotonic = [20_000_000_000]
+    monkeypatch.setattr(merge_boundary.time, "monotonic_ns", lambda: monotonic[0])
+    item = command(state="paused", next_event_sequence=4)
+    state = ReceiptStore(tmp_path / "receipts.sqlite3")
+    durable = EffectReceipt(item.id, "paused", DIGEST_A, 0, 0, "existing-attempt", 9_000)
+    state.record(item, _binding_digest(item), "effect-proven", lease_id="old-lease",
+                 effect=durable, now_ms=9_000)
+
+    class Client(FakeClient):
+        def append_event(self, claimed, **kwargs):
+            if scenario == "send_elapsed" and kwargs.get("before_send"):
+                wall[0] += 1_500
+                monotonic[0] += 1_500_000_000
+            return super().append_event(claimed, **kwargs)
+
+    class Provider(WakeProvider):
+        recipe_resume_enabled = True
+        read = False
+
+        def read_recipe_resume_provenance(self, claimed, effect):
+            self.read = True
+            if scenario == "legacy_dict":
+                return {"command_id": claimed.id, "attempt_id": effect.attempt_id,
+                        "issue_id": "DEVHUB-21", "source": "foundry"}
+            return RecipeResumeAuthority(claimed.id, effect.attempt_id, "DEVHUB-21", claimed.lease.id,
+                                         claimed.next_event_sequence, 11_000)
+
+        def observe(self, command):
+            if self.read:
+                if scenario == "receipt_elapsed":
+                    wall[0] += 1_500
+                    monotonic[0] += 1_500_000_000
+                elif scenario == "project_rewind":
+                    wall[0] -= 1
+                    monotonic[0] += 1_000_000
+                elif scenario == "monotonic_elapsed":
+                    wall[0] += 10
+                    monotonic[0] += 1_500_000_000
+            return super().observe(command)
+
+    client = Client(item)
+    provider = Provider()
+    controller = CommandWorker(client, state, provider, worker_id="worker-1",
+                               lease_seconds=60, now_ms=lambda: wall[0])
+    outcome = controller.run_once(item.project)[0]
+    assert outcome.status == "paused"
+    assert outcome.detail == ("named_recipe_not_verified" if scenario == "legacy_dict"
+                              else "named_recipe_authority_expired")
+    assert client.event_evidence == [] and client.launch_events == []
+    assert provider.resumes == provider.launches == 0
+    assert controller.store.get(item.id).effect == durable
+
+
+def test_named_running_http_guard_precedes_open_and_preserves_no_send(monkeypatch):
+    from foundry.command_worker import RecipeResumeExpiredError
+
+    events = []
+    item = command(state="paused", next_event_sequence=4)
+    native = DevHubCommandClient(url="https://devhub.example.test", token="synthetic-local-credential-only")
+    native.authorize_named_recipe_protocol(item)
+
+    class Opener:
+        def open(self, *_args, **_kwargs):
+            pytest.fail("A failed deadline guard must not dispatch the DevHub request")
+
+    def build(*_handlers):
+        events.append("request_ready")
+        return Opener()
+
+    def before_send():
+        assert events == ["request_ready"]
+        events.append("guard_expired")
+        raise RecipeResumeExpiredError()
+
+    monkeypatch.setattr("urllib.request.build_opener", build)
+    with pytest.raises(RecipeResumeExpiredError):
+        native.append_event(item, event_id="event-4", sequence=4, event_type="running",
+                            occurred_at=10_000, lease_id="lease-1", attempt_id="exact-attempt",
+                            issue_id="DEVHUB-21", idempotency_key="exact-event-4",
+                            receipts=dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure")),
+                            before_send=before_send)
+    assert events == ["request_ready", "guard_expired"]

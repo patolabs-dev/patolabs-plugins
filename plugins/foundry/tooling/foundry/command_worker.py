@@ -27,6 +27,21 @@ from foundry.devhub_commands import (
 from foundry.devhub_events import PassiveEventPublisher
 from foundry.execution_receipts import ExecutionReceiptStore, ReceiptStoreError
 from foundry.routing import LEVELS
+from foundry.merge_boundary import authority_clock_live, bound_authority_clock, sample_authority_clock
+
+
+@dataclass(frozen=True)
+class RecipeResumeAuthority:
+    command_id: str
+    attempt_id: str
+    issue_id: str
+    lease_id: str
+    pause_sequence: int
+    deadline_ms: int
+
+
+class RecipeResumeExpiredError(RuntimeError):
+    """No running append was dispatched under a stale named authorization."""
 
 
 RECEIPT_CONTRACT = "foundry-command-receipt.v1"
@@ -1933,6 +1948,7 @@ class CommandWorker:
         receipt: EffectReceipt | None = None,
         terminal_evidence: Mapping[str, object] | None = None,
         terminal: bool = True,
+        before_append: Callable[[DevHubCommand], None] | None = None,
     ) -> DevHubCommand:
         def append(command: DevHubCommand) -> DevHubCommand:
             sequence = command.next_event_sequence
@@ -1943,14 +1959,18 @@ class CommandWorker:
                     command, event_type=event_type, effect=receipt,
                 )
             )
+            occurred_at = self.now_ms()
+            if before_append is not None:
+                before_append(command)
             try:
                 updated = self.client.append_event(
                     command, event_id=event_id, sequence=sequence,
-                    event_type=event_type, occurred_at=self.now_ms(),
+                    event_type=event_type, occurred_at=occurred_at,
                     lease_id=session.lease_id,
                     cost_cents=receipt.cost_cents if receipt else None,
                     duration_ms=receipt.duration_ms if receipt else None,
                     idempotency_key=key,
+                    **({"before_send": lambda: before_append(command)} if before_append is not None else {}),
                     **evidence,
                 )
             except DevHubCommandTransportError:
@@ -2369,6 +2389,7 @@ class CommandWorker:
                 else:
                     if initial_limits is None and initial_capacity_error is None:
                         raise CommandWorkerError("limites pré-effet absentes")
+                    before = sample_authority_clock(self.now_ms)
                     session.heartbeat()
                     gate_reader = getattr(self.provider, "read_recipe_resume_provenance", None)
                     recipe_scope = getattr(self.provider, "requires_named_resume", None)
@@ -2377,32 +2398,65 @@ class CommandWorker:
                             and getattr(self.provider, "recipe_resume_enabled", False)
                             and (not callable(recipe_scope) or recipe_scope(session.command))):
                         try:
-                            provenance = gate_reader(session.command, durable.effect)
+                            proof = gate_reader(session.command, durable.effect)
                         except (DevHubCommandError, OSError, TimeoutError):
                             return WorkerOutcome(claimed.id, "deferred", "named_recipe_unavailable")
-                        if (not isinstance(provenance, dict)
-                                or set(provenance) != {"command_id", "attempt_id", "issue_id", "source"}
-                                or provenance["command_id"] != session.command.id
+                        checked = sample_authority_clock(self.now_ms)
+                        if (not isinstance(proof, RecipeResumeAuthority)
+                                or proof.command_id != session.command.id
                                 or durable.effect.attempt_id is None
-                                or provenance["attempt_id"] != durable.effect.attempt_id
-                                or provenance["source"] != "foundry"
-                                or not isinstance(provenance["issue_id"], str)
+                                or proof.attempt_id != durable.effect.attempt_id
+                                or proof.lease_id != session.lease_id
+                                or proof.pause_sequence != session.command.next_event_sequence
+                                or type(proof.deadline_ms) is not int
+                                or not isinstance(proof.issue_id, str)
                                 or re.fullmatch(r"[A-Z][A-Z0-9]{1,15}-[1-9][0-9]*",
-                                                provenance["issue_id"]) is None):
+                                                proof.issue_id) is None):
                             return WorkerOutcome(claimed.id, "paused", "named_recipe_not_verified")
+                        proof_bound = bound_authority_clock(proof.deadline_ms, before, checked)
+                        if not authority_clock_live(proof.deadline_ms, proof_bound, checked, checked):
+                            return WorkerOutcome(claimed.id, "paused", "named_recipe_authority_expired")
+                        observed = self.provider.observe(session.command)
+                        project_checked = sample_authority_clock(self.now_ms)
+                        if not authority_clock_live(proof.deadline_ms, proof_bound, checked, project_checked):
+                            return WorkerOutcome(claimed.id, "paused", "named_recipe_authority_expired")
                         latest = revalidate_command(
-                            session.command, self.provider.observe(session.command),
+                            session.command, observed,
                             now_ms=self.now_ms(), allow_zero_budget_reconciliation=can_reconcile_without_budget,
                         )
                         if initial_limits is None or initial_capacity_error is not None:
                             return WorkerOutcome(claimed.id, "deferred", "recipe_resume_capacity_unverified")
                         _tighten_limits(initial_limits, latest)
-                        restored = self._event(
-                            session, "running", terminal=False,
-                            terminal_evidence={"attempt_id": provenance["attempt_id"],
-                                               "issue_id": provenance["issue_id"],
-                                               "receipts": dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure"))},
-                        )
+                        limit = min(proof.deadline_ms, observed.valid_until,
+                                    observed.preview_expires_at, observed.approval_expires_at)
+
+                        def require_named_resume(current: DevHubCommand) -> None:
+                            lease = current.lease
+                            if (current.id != proof.command_id or current.state != "paused" or current.projection_stale
+                                    or current.next_event_sequence != proof.pause_sequence or lease is None
+                                    or lease.id != proof.lease_id or lease.worker_id != self.worker_id):
+                                raise RecipeResumeExpiredError()
+                            deadline = min(limit, lease.expires_at)
+                            after = sample_authority_clock(self.now_ms)
+                            # Keep the earliest monotonic bound from every verified
+                            # stage; a later wall sample cannot renew prior proof.
+                            sampled = (bound_authority_clock(deadline, before, checked),
+                                       bound_authority_clock(deadline, checked, project_checked),
+                                       bound_authority_clock(deadline, project_checked, after))
+                            if any(bound is None for bound in sampled):
+                                raise RecipeResumeExpiredError()
+                            if not authority_clock_live(deadline, min(sampled), project_checked, after):
+                                raise RecipeResumeExpiredError()
+
+                        try:
+                            restored = self._event(
+                                session, "running", terminal=False, before_append=require_named_resume,
+                                terminal_evidence={"attempt_id": proof.attempt_id,
+                                                   "issue_id": proof.issue_id,
+                                                   "receipts": dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure"))},
+                            )
+                        except RecipeResumeExpiredError:
+                            return WorkerOutcome(claimed.id, "paused", "named_recipe_authority_expired")
                         if (restored.state != "running" or restored.projection_stale
                                 or restored.lease is None or restored.lease.id != session.lease_id
                                 or restored.lease.worker_id != self.worker_id):

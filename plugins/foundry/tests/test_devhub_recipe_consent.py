@@ -358,3 +358,33 @@ def test_private_merge_bridge_sends_only_bounded_deadline(monkeypatch, authorize
     assert bool(invoked) is authorized
     assert bool(failed) is not authorized
     assert not unsent
+
+
+def test_private_merge_bridge_clock_rewinds_inside_remote_authorization(monkeypatch):
+    import os
+    from foundry import issue, merge_boundary
+
+    wall = [5_000_000_000]
+    monotonic = [2_000_000_000]
+    monkeypatch.setattr(merge_boundary.time, "time_ns", lambda: wall[0])
+    monkeypatch.setattr(merge_boundary.time, "monotonic_ns", lambda: monotonic[0])
+
+    def remote_reads(_coordinates):
+        # Trusted check finishes after the original physical expiry although
+        # the stepped-back wall time would allow a new unanchored deadline.
+        monotonic[0] += 1_100_000_000
+        wall[0] -= 200_000_000
+        return 6000
+
+    def simulate_native_merge(_issue_id, _number, *, before_codehost_write, ci_effect_id):
+        permission = before_codehost_write(head="f" * 40)
+        assert permission["monotonic_ns"] == 0
+        merge_boundary.require_live_deadline(permission)
+        pytest.fail("A clock rewind must not permit dispatch")
+
+    monkeypatch.setattr(issue, "merge", simulate_native_merge)
+    with merge_boundary.bridge(remote_reads) as (fd, invoked, failed, unsent):
+        cli = ["DEMO-1", "1", str(os.dup(fd)), "effect-ci-1"]
+        with pytest.raises(merge_boundary.BoundaryRefused, match="deadline"):
+            merge_boundary.main(cli)
+    assert invoked and not failed and unsent
