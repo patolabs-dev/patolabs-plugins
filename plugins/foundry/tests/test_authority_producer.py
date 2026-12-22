@@ -1064,8 +1064,12 @@ def test_concurrent_watchdog_does_not_inherit_reused_standard_descriptor(tmp_pat
         os.close(probe)
         (root / 'passed').touch()
     ''')
+    # pytest injects tooling into sys.path, not necessarily PYTHONPATH.
+    from foundry import authority_producer as module
+    tooling = os.path.dirname(os.path.dirname(os.path.realpath(module.__file__)))
+    env = {**os.environ, "PYTHONPATH": tooling}
     result = subprocess.run([sys.executable, '-c', script, str(tmp_path), str(low_fd)],
-                            capture_output=True, timeout=10)
+                            capture_output=True, timeout=10, env=env)
     assert result.returncode == 0 and (tmp_path / 'passed').exists(), result.stderr
 
 
