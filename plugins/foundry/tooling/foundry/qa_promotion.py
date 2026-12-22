@@ -74,6 +74,9 @@ class QAPromotionHttpClient:
         query = urllib.parse.urlencode({"request_id": request_id, "reservation_id": reservation_id})
         return self._request(project, command_id, "status?" + query)
 
+    def abandon(self, *, project, command_id, payload):
+        return self._request(project, command_id, "abandon", payload)
+
     def observe_merge(self, *, project, command_id, payload):
         return self._request(project, command_id, "observe-merge", payload)
 
@@ -143,3 +146,124 @@ def observe_fixture_delivery(client, *, read_source, project, command_id, reserv
     return client.observe_delivery(project=project, command_id=command_id, payload={
         "reservation_id": reservation_id, "dispatch_id": dispatch_id, "receipt": receipt,
     })
+
+
+@dataclass(frozen=True)
+class QAPromotionFixture:
+    """Programmatic synthetic harness only; no CLI or environment activation."""
+    client: QAPromotionHttpClient
+    command_bindings: tuple[tuple[str, str, str], ...]
+    primitive_runner: object
+    executor_factory: object
+    fixture_codehost: object
+    isolated_qa: bool = False
+
+    def __post_init__(self):
+        if (self.isolated_qa is not True or type(self.client) is not QAPromotionHttpClient
+                or not self.command_bindings or not callable(self.primitive_runner)
+                or not callable(self.executor_factory)
+                or getattr(self.fixture_codehost, "isolated_qa", False) is not True
+                or any(not callable(getattr(self.fixture_codehost, method, None))
+                       for method in ("get_pr", "merge_pr", "resolve_repo"))
+                or any(project not in {"NRP", "NRS"} or not _ID.fullmatch(command)
+                       or not re.fullmatch(r"[0-9a-f]{64}", binding)
+                       for project, command, binding in self.command_bindings)):
+            raise ValueError("explicit scoped synthetic QA fixture required")
+
+    def permits(self, command, binding):
+        return (command.project, command.id, binding) in self.command_bindings
+
+
+def reconcile_status(response, record):
+    """Read-only reconciliation grants no dispatch authority, including after TTL."""
+    armed = record.get("armed")
+    cas = record["cas"]
+    if (record.get("phase") != "armed" or not isinstance(armed, dict)
+            or not isinstance(response, dict)
+            or response.get("dispatch_authority") is not False
+            or response.get("stage") not in {"armed", "merged_waiting_proof", "verified"}
+            or response.get("id") != cas["id"]
+            or response.get("context_digest") != cas["context_digest"]
+            or response.get("dispatch_id") != armed["dispatch_id"]
+            or response.get("deadline_ms") != armed["deadline_ms"]
+            or type(response.get("version")) is not int
+            or response["version"] < armed["version"]):
+        raise CampaignRevalidationError("qa_promotion_dispatch_unknown")
+    return armed
+
+
+def abandon_stored_unarmed_fixture(client, *, read_coordinate, effect_id):
+    """Explicit QA-only CAS; neither timeout nor an uncertain arm can release a lane."""
+    record = read_coordinate(effect_id)
+    if (not isinstance(record, dict) or record.get("phase") != "held"
+            or record.get("armed") is not None
+            or record["envelope"]["effect_id"] != effect_id):
+        raise CampaignRevalidationError("qa_promotion_abandon_unknown")
+    envelope, cas, payload = record["envelope"], record["cas"], record["payload"]
+    coordinates = {"project": envelope["project"], "command_id": envelope["command_id"]}
+    status = client.status(**coordinates, request_id=payload["request_id"], reservation_id=cas["id"])
+    def matches(response, stage, version):
+        return (isinstance(response, dict) and response.get("stage") == stage
+                and response.get("dispatch_authority") is False
+                and response.get("dispatch_id") is None and response.get("deadline_ms") is None
+                and response.get("id") == cas["id"]
+                and response.get("context_digest") == cas["context_digest"]
+                and type(response.get("version")) is int and response["version"] == version)
+
+    # A previous lost abandon response can be read back; no new write.
+    if matches(status, "abandoned_before_dispatch", cas["version"] + 1):
+        return status
+    if not matches(status, "held", cas["version"]):
+        raise CampaignRevalidationError("qa_promotion_abandon_unknown")
+    result = client.abandon(**coordinates, payload={**payload, "cas": cas})
+    if not matches(result, "abandoned_before_dispatch", cas["version"] + 1):
+        raise CampaignRevalidationError("qa_promotion_abandon_unknown")
+    return result
+
+
+def observe_stored_fixture_merge(client, *, read_coordinate, effect_id, read_source):
+    """Read local dispatch identity separately from independent codehost facts."""
+    record = read_coordinate(effect_id)
+    if (not isinstance(record, dict) or record.get("phase") != "armed"
+            or record["envelope"]["effect_id"] != effect_id
+            or not isinstance(record.get("armed"), dict)):
+        raise ValueError("durable armed fixture coordinate required")
+    envelope, armed = record["envelope"], record["armed"]
+    pr = {k: v for k, v in record["payload"]["pr"].items()
+          if k not in {"ci_digest", "review_digest"}}
+    return observe_fixture_merge(
+        client, read_source=read_source, project=envelope["project"],
+        command_id=envelope["command_id"], reservation_id=record["cas"]["id"],
+        dispatch_id=armed["dispatch_id"], pr=pr,
+    )
+
+
+def observe_stored_fixture_delivery(client, *, read_coordinate, effect_id,
+                                    read_merge_source, read_target_source, contract, evaluated_at):
+    """Use stored identities and independently read codehost/target facts for PLP-415."""
+    from datetime import datetime, timezone
+
+    record = read_coordinate(effect_id)
+    if (not isinstance(record, dict) or record.get("phase") != "armed"
+            or record["envelope"]["effect_id"] != effect_id
+            or not isinstance(record.get("armed"), dict)):
+        raise ValueError("durable armed fixture coordinate required")
+    envelope, armed = record["envelope"], record["armed"]
+    pr = {k: v for k, v in record["payload"]["pr"].items()
+          if k not in {"ci_digest", "review_digest"}}
+    merged = read_merge_source(pr)
+    if (not isinstance(merged, FixtureMergeObservation)
+            or not _SHA.fullmatch(merged.merge_commit_sha)
+            or merged.merge_commit_sha == pr["head_sha"]
+            or type(merged.merged_at_ms) is not int or merged.merged_at_ms <= 0
+            or merged.merged_at_ms > armed["deadline_ms"]
+            or merged.ticket_ids != (envelope["issue_id"],)):
+        raise ValueError("exact independent fixture merge required")
+    not_before = datetime.fromtimestamp(merged.merged_at_ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return observe_fixture_delivery(
+        client, read_source=read_target_source, project=envelope["project"],
+        command_id=envelope["command_id"], reservation_id=record["cas"]["id"],
+        dispatch_id=armed["dispatch_id"], contract=contract, commit=merged.merge_commit_sha,
+        artifact_id=merged.artifact_id, ticket_ids=merged.ticket_ids,
+        not_before=not_before, evaluated_at=evaluated_at,
+    )

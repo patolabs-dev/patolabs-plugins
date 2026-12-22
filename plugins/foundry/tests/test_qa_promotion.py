@@ -8,10 +8,10 @@ import pytest
 
 from foundry import issue, merge_boundary, write
 from foundry.campaign_coordinator import CampaignRevalidationError, EffectEnvelope, StepReceipt, _digest
-from foundry.campaign_runtime import FoundryPrimitiveRunner
+from foundry.campaign_runtime import CampaignEffectStore, FoundryPrimitiveRunner
 from foundry.devhub_recipe_consent import DevHubConsentPort
 from foundry.qa_promotion import (
-    FixtureMergeObservation, QAPromotionHttpClient, observe_fixture_merge,
+    FixtureMergeObservation, QAPromotionHttpClient, observe_stored_fixture_merge,
 )
 from test_issue_merge import _valid_review_proof, _youtrack_transport
 
@@ -40,11 +40,17 @@ class FixtureAdmission:
         self.armed = True
         if self.mode == "lost":
             return None
-        return {**self.cas, "version": 2, "stage": "armed", "dispatch_id": "dispatch-1",
-                "dispatch_authority": True, "deadline_ms": int(time.time() * 1000) + 60_000}
+        self.arm_response = {**self.cas, "version": 2, "stage": "armed", "dispatch_id": "dispatch-1",
+                             "dispatch_authority": True, "deadline_ms": int(time.time() * 1000) + 60_000}
+        return self.arm_response
+
+    def status(self, **request):
+        self.events.append("status")
+        assert request["reservation_id"] == self.cas["id"]
+        return {**getattr(self, "arm_response", {}), "dispatch_authority": False}
 
 
-@pytest.mark.parametrize("mode", ["ok", "busy", "lost", "lost_merge", "base_drift"])
+@pytest.mark.parametrize("mode", ["ok", "busy", "lost", "lost_merge", "base_drift", "crash_armed"])
 def test_native_qa_boundary(tmp_path, monkeypatch, mode):
     events, journal = [], []
     native = {"state": "review"}
@@ -86,14 +92,14 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
     digests = {"ci": _digest(write.ci_proof_material("effect-ci", HEAD, gate, named=True)),
                "review": _digest(["effect-review", "d" * 64, "all-ac-pass"])}
     records = []
-    class Receipts:
+    class Receipts(CampaignEffectStore):
         def coordinates(self, _campaign, _issue, _attempt, step):
             return StepReceipt("effect-" + step, "completed", digests.get(step, "d" * 64)), 12, HEAD, BASE
         def record(self, envelope, receipt, **_):
             records.append(receipt)
             return receipt
     promotion = FixtureAdmission(events, mode)
-    runner = FoundryPrimitiveRunner(tmp_path, worktree_directory=tmp_path / "trees", receipts=Receipts(),
+    runner = FoundryPrimitiveRunner(tmp_path, worktree_directory=tmp_path / "trees", receipts=Receipts(tmp_path / "effects.sqlite3"),
                                     attempt_id="attempt-1", devhub_consent=DevHubConsentPort(lambda _: None),
                                     qa_promotion=promotion)
     runner.worktree = lambda *_: tmp_path
@@ -116,6 +122,8 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
         deadline = authority()
         markers.append(True)
         events.append("marker")
+        if mode == "crash_armed":
+            raise RuntimeError("fixture stopped after armed journal")
         return deadline
     if mode == "ok":
         receipt = runner.merge_issue(envelope, engage=engage)
@@ -124,24 +132,63 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
         with pytest.raises((CampaignRevalidationError, RuntimeError)):
             runner.merge_issue(envelope, engage=engage)
     assert len(journal) == (1 if mode in {"ok", "lost_merge"} else 0)
-    assert markers == ([True] if mode in {"ok", "lost_merge", "base_drift"} else [])
+    assert markers == ([True] if mode in {"ok", "lost_merge", "base_drift", "crash_armed"} else [])
     if mode == "lost":
-        with pytest.raises(CampaignRevalidationError, match="arm_unknown"):
+        with pytest.raises(CampaignRevalidationError, match="dispatch_unknown"):
             runner.merge_issue(envelope, engage=engage)
         assert not journal and not markers
-    if mode == "lost_merge":
-        runner.merge_issue(envelope, engage=None)
-        assert len(journal) == 1
+    if mode in {"lost_merge", "crash_armed"}:
+        # Reopen the private native SQLite store and runner after process loss.
+        recovered = FoundryPrimitiveRunner(
+            tmp_path, worktree_directory=tmp_path / "trees",
+            receipts=Receipts(tmp_path / "effects.sqlite3"), attempt_id="attempt-1",
+            devhub_consent=DevHubConsentPort(lambda _: None), qa_promotion=promotion,
+        )
+        recovered._codehost_coordinates = runner._codehost_coordinates
+        if mode == "lost_merge":
+            recovered.merge_issue(envelope, engage=None)
+            assert len(journal) == 1
+        else:
+            with pytest.raises(CampaignRevalidationError, match="dispatch_held"):
+                recovered.merge_issue(envelope, engage=None)
+            assert not journal
+        assert events.count("arm") == 1
     if journal:
         class Observer:
             def observe_merge(self, **request):
                 assert request["payload"]["merge_commit_sha"] == RESULT != HEAD
                 return request
-        observed = observe_fixture_merge(Observer(), read_source=lambda exact: journal[0],
-                                        project="NRP", command_id="command-1", reservation_id="reservation-1",
-                                        dispatch_id="dispatch-1", pr={k: v for k, v in promotion.payload["pr"].items()
-                                                                    if k not in {"review_digest", "ci_digest"}})
+        independent_store = CampaignEffectStore(tmp_path / "effects.sqlite3")
+        observed = observe_stored_fixture_merge(
+            Observer(), read_coordinate=independent_store.qa_coordinate,
+            effect_id=envelope.effect_id, read_source=lambda exact: journal[0],
+        )
         assert observed["payload"]["artifact_id"] == journal[0].artifact_id
+
+        from datetime import datetime, timezone
+        from foundry.qa_promotion import observe_stored_fixture_delivery
+        observed_at = datetime.fromtimestamp((journal[0].merged_at_ms + 1) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        contract = {"schema": "foundry-native-delivery-contract.v1", "project": "acme/demo",
+                    "target": {"id": "fixture-target", "kind": "oci_runtime"},
+                    "source": {"id": "fixture-source", "adapter": "oci_runtime_readonly", "version": "v1"},
+                    "max_age_seconds": 60}
+        target_facts = {"schema": "foundry-native-delivery-observation.v1", "project": "acme/demo",
+                        "target": dict(contract["target"]), "source": dict(contract["source"]),
+                        "commit": journal[0].merge_commit_sha, "artifact_id": journal[0].artifact_id,
+                        "observed_at": observed_at, "state": "present",
+                        "checks": {"healthy": True, "smoke": True}}
+        class DeliveryObserver:
+            def observe_delivery(self, **request):
+                return request["payload"]
+        delivery = observe_stored_fixture_delivery(
+            DeliveryObserver(), read_coordinate=independent_store.qa_coordinate,
+            effect_id=envelope.effect_id, read_merge_source=lambda exact: journal[0],
+            read_target_source=lambda: dict(target_facts), contract=contract, evaluated_at=observed_at,
+        )
+        assert delivery["dispatch_id"] == observed["payload"]["dispatch_id"]
+        assert delivery["reservation_id"] == observed["payload"]["reservation_id"]
+        assert delivery["receipt"]["status"] == "verified_on_target"
+        assert delivery["receipt"]["subject"]["commit"] == RESULT != HEAD
 
 
 def test_qa_transport_is_off_without_explicit_fixture():
@@ -247,7 +294,17 @@ def test_busy_native_journal_resumes_same_intent_without_human_click(tmp_path, i
         def resolve_effect(self, envelope, *, engage_merge=None):
             if envelope.step == "merge" and engage_merge is not None:
                 return self.merge_issue(envelope, engage=engage_merge)
-            return super().resolve_effect(envelope, engage_merge=engage_merge)
+            prior = super().resolve_effect(envelope, engage_merge=engage_merge)
+            if prior is not None:
+                return prior
+            # Mirror the native primitive's exact-identity recovery path for
+            # a sibling interrupted after intent but before its gate call.
+            # This fixture never starts a second merge or implementation.
+            methods = {"start": self.start_issue, "open-pr": self.open_pr,
+                       "review": self.review, "ci": self.ci_gate, "human-gate": self.human_gate}
+            if envelope.step in methods:
+                return methods[envelope.step](envelope)
+            return None
         def merge_issue(self, envelope, *, engage=None):
             if self.busy:
                 raise CampaignRevalidationError("qa_promotion_busy")
@@ -269,6 +326,7 @@ def test_busy_native_journal_resumes_same_intent_without_human_click(tmp_path, i
         if child in intents:
             assert completed[:2] == intents[child][:2]
         assert completed[2] == "completed"
+        assert pipeline.calls.count((child, 1, "merge")) == 1
 
 
 @pytest.mark.parametrize("field,value", [
@@ -284,3 +342,154 @@ def test_invalid_or_replayed_arm_cannot_authorize(field, value):
     response[field] = value
     with pytest.raises(CampaignRevalidationError, match="arm_unknown"):
         armed_deadline(response, cas, now_ms=100)
+
+
+@pytest.mark.parametrize("mode,approved,scoped", [
+    ("named-v2", True, True), ("local-v1", True, True),
+    ("named-v2", False, True), ("named-v2", True, False),
+])
+def test_native_provider_composes_only_exact_named_fixture(tmp_path, monkeypatch, mode, approved, scoped):
+    from foundry import campaign_runtime as runtime
+    from foundry.command_worker import ExecutionAuthorization, _binding_digest
+    from foundry.qa_promotion import QAPromotionFixture
+    from test_campaign_runtime import command, observation, FakeRouting, FakeEscalationStore
+
+    item = replace(command(), project="NRP", epic_id="NRP-1")
+    authority = SimpleNamespace(observation=observation(), waves=(("NRP-2",),), blockers=(),
+                                recipe_testers=(("NRP-2", "fixture-tester"),))
+    source = SimpleNamespace(load=lambda _: authority, now_ms=lambda: 10_000)
+    client = QAPromotionHttpClient("http://127.0.0.1:8000", "x" * 32, enabled=True,
+                                   isolated_qa=True, projects=("NRP", "NRS"))
+    assembled = []
+    def fixture_primitive(*args, **kwargs):
+        runner = FoundryPrimitiveRunner(*args, **kwargs)
+        assembled.append(runner)
+        return runner
+    fixture = QAPromotionFixture(
+        client, (("NRP", item.id, _binding_digest(item) if scoped else "e" * 64),),
+        fixture_primitive, lambda *_a, **_kw: object(),
+        SimpleNamespace(isolated_qa=True, get_pr=lambda *_: None,
+                        merge_pr=lambda *_: None, resolve_repo=lambda *_: "fixture/repo"),
+        isolated_qa=True,
+    )
+    monkeypatch.setattr(runtime, "_load_claude_policy", lambda *_a, **_kw: FakeRouting())
+    monkeypatch.setattr(runtime.RecipeConsentHttpReader, "from_scoped_client",
+                        lambda _: SimpleNamespace(mode=lambda **_: mode))
+    provider = runtime.CampaignCommandEffectProvider(
+        source, root=tmp_path, state_directory=tmp_path / "state", owner_id="fixture-worker",
+        recipe_client=object(), qa_fixture=fixture,
+        escalation_store_factory=lambda _: FakeEscalationStore(),
+    )
+    monkeypatch.setattr(provider, "_recipe_port", lambda _: DevHubConsentPort(lambda _: None))
+    monkeypatch.setattr(provider, "_verified_recipe_plan", lambda *_: {} if approved else None)
+    profile = SimpleNamespace(selected_tier="balanced", cost_ceiling_cents=100,
+                              concurrency_units=1, provider_invocation_ceiling_cents=100)
+    monkeypatch.setattr(provider, "_route_limits", lambda _: (authority, None, None))
+    monkeypatch.setattr(provider, "_profile", lambda *_: profile)
+    authorization = ExecutionAuthorization(item.id, _binding_digest(item), "balanced", 100, 1,
+                                           100, 1, "balanced", 100)
+    if mode != "named-v2" or not approved or not scoped:
+        with pytest.raises(CampaignRevalidationError):
+            provider._composition(item, authorization, heartbeat=lambda: item, attempt_id="attempt-1")
+        assert assembled == []
+    else:
+        # start and resume share this actual provider assembly; no direct primitive injection.
+        for _ in range(2):
+            composition = provider._composition(item, authorization, heartbeat=lambda: item,
+                                                attempt_id="attempt-1")
+            assert composition.spec.command_id == item.id
+            assert assembled[-1].qa_promotion is client
+            assert isinstance(assembled[-1].receipts, CampaignEffectStore)
+
+
+def test_native_provider_off_does_not_compose_promotion(tmp_path, monkeypatch):
+    from foundry import campaign_runtime as runtime
+    from test_campaign_runtime import FakeSource, FakeRouting, FakeExecutor, FakePrimitives, command
+    from foundry.command_worker import ExecutionAuthorization, _binding_digest
+    monkeypatch.setattr(runtime, "_load_claude_policy", lambda *_a, **_kw: FakeRouting())
+    options = []
+    def capture(*args, **kwargs):
+        options.append(kwargs)
+        return FakePrimitives(*args, **kwargs)
+    provider = runtime.CampaignCommandEffectProvider(
+        FakeSource(), root=tmp_path, state_directory=tmp_path / "state", owner_id="fixture-worker",
+        primitive_runner=capture, executor_factory=FakeExecutor,
+        escalation_store_factory=lambda _: object(),
+    )
+    item = command()
+    profile = provider.execution_profile(item, None)
+    authorization = ExecutionAuthorization(item.id, _binding_digest(item), profile.selected_tier,
+                                           profile.cost_ceiling_cents, profile.concurrency_units,
+                                           profile.cost_ceiling_cents, profile.concurrency_units,
+                                           "frontier", profile.provider_invocation_ceiling_cents)
+    provider._composition(item, authorization, heartbeat=lambda: item)
+    assert "qa_promotion" not in options[0]
+
+
+@pytest.mark.parametrize("change", [None, "dispatch_id", "context_digest", "id", "deadline_ms", "absent", "local_marker"])
+def test_reopened_armed_coordinate_never_redispatches(tmp_path, change):
+    from foundry.qa_promotion import reconcile_status
+    from dataclasses import asdict
+
+    envelope = EffectEnvelope("campaign-1", "command-1", "NRP", "NRP-1", "NRP-2", 1,
+                              "merge", "effect-merge", "work-merge", "lease-1", 100,
+                              "d" * 64, "e" * 64, "f" * 64, None, 0)
+    cas = {"id": "reservation-1", "version": 1, "context_digest": "a" * 64}
+    armed = {**cas, "version": 2, "dispatch_id": "dispatch-1", "deadline_ms": 100}
+    store = CampaignEffectStore(tmp_path / "effects.sqlite3")
+    for phase in ("held", "arm_intent", "armed"):
+        store.record_qa_coordinate(envelope, payload={"request_id": "request-1"}, cas=cas,
+                                   phase=phase, attempt_id="attempt-1",
+                                   armed=armed if phase == "armed" else None)
+    reopened = CampaignEffectStore(tmp_path / "effects.sqlite3")
+    record = reopened.qa_coordinate(envelope.effect_id)
+    assert record["envelope"] == asdict(envelope)
+    assert record["armed"] == armed
+    status = {**armed, "stage": "armed", "dispatch_authority": False}
+    if change == "absent":
+        status = None
+    elif change == "local_marker":
+        record["phase"] = "arm_intent"
+    elif change:
+        status[change] = "mismatched"
+    if change:
+        with pytest.raises(CampaignRevalidationError, match="dispatch_unknown"):
+            reconcile_status(status, record)
+    else:
+        # Expired deadline is evidence only, never renewed dispatch authority.
+        assert reconcile_status(status, record) == armed
+    with pytest.raises(CampaignRevalidationError, match="coordinate_changed"):
+        reopened.record_qa_coordinate(envelope, payload={"request_id": "other"}, cas=cas,
+                                      phase="armed", attempt_id="attempt-1", armed=armed)
+
+@pytest.mark.parametrize("scenario", ["held", "already_abandoned", "armed", "arm_intent", "missing", "cas_changed",
+                                      "lost_abandon"])
+def test_explicit_abandon_only_definitive_unarmed_fixture(tmp_path, scenario):
+    from foundry.qa_promotion import abandon_stored_unarmed_fixture
+    envelope = EffectEnvelope("campaign-1", "command-1", "NRP", "NRP-1", "NRP-2", 1,
+                              "merge", "effect-merge", "work-merge", "lease-1", 100,
+                              "d" * 64, "e" * 64, "f" * 64, None, 0)
+    cas = {"id": "reservation-1", "version": 1, "context_digest": "a" * 64}
+    payload = {"request_id": "request-1", "lease_id": "lease-1", "pr": {}}
+    store = CampaignEffectStore(tmp_path / "effects.sqlite3")
+    store.record_qa_coordinate(envelope, payload=payload, cas=cas, phase="held", attempt_id="attempt-1")
+    if scenario == "arm_intent":
+        store.record_qa_coordinate(envelope, payload=payload, cas=cas, phase="arm_intent", attempt_id="attempt-1")
+    reopened = CampaignEffectStore(tmp_path / "effects.sqlite3")
+    held = {**cas, "stage": "held", "dispatch_authority": False}
+    abandoned = {**held, "stage": "abandoned_before_dispatch", "version": 2}
+    status = {"already_abandoned": abandoned, "armed": {**held, "stage": "armed", "dispatch_id": "dispatch"},
+              "missing": None, "cas_changed": {**held, "version": 2}}.get(scenario, held)
+    writes = []
+    def abandon(**kwargs):
+        writes.append(kwargs)
+        return None if scenario == "lost_abandon" else abandoned
+    client = SimpleNamespace(status=lambda **kwargs: status, abandon=abandon)
+    if scenario in {"held", "already_abandoned"}:
+        assert abandon_stored_unarmed_fixture(client, read_coordinate=reopened.qa_coordinate,
+                                               effect_id=envelope.effect_id) == abandoned
+    else:
+        with pytest.raises(CampaignRevalidationError, match="abandon_unknown"):
+            abandon_stored_unarmed_fixture(client, read_coordinate=reopened.qa_coordinate, effect_id=envelope.effect_id)
+    assert writes == ([{"project": "NRP", "command_id": "command-1", "payload": {**payload, "cas": cas}}]
+                      if scenario in {"held", "lost_abandon"} else [])
