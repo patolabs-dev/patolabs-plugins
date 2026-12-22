@@ -2069,16 +2069,19 @@ def test_named_boundary_refusal_after_native_ci_never_calls_github(monkeypatch):
         assert coordinates == dict(
             issue="DEMO-7", number=12, head=pr.sha, base=pr.base_sha, url=pr_url,
             ci_digest=_digest(write.ci_proof_material("effect-ci-1", pr.sha, expected, named=True)),
+            review_digest=_digest(["effect-review", "d" * 64, "all-ac-pass"]),
         )
         sequence.append("refused")
         raise SystemExit("named recipe revoked during native CI")
 
     with pytest.raises(SystemExit, match="revoked during native CI"):
-        issue.merge("DEMO-7", "12", before_codehost_write=boundary, ci_effect_id="effect-ci-1")
+        issue.merge("DEMO-7", "12", before_codehost_write=boundary, ci_effect_id="effect-ci-1",
+                    review_effect_id="effect-review")
     assert sequence[-1] == "refused" and native["state"] == "review" and posts == []
 
 
-@pytest.mark.parametrize("change", ["base", "receipt", "lease", "clock_rollback", "unknown"])
+@pytest.mark.parametrize("change", ["base", "receipt", "lease", "clock_rollback", "unknown", "diff",
+                                    "review", "ci_fingerprint", "ci_pending"])
 def test_named_merge_refuses_drift_or_elapsed_deadline_during_final_read(monkeypatch, change):
     from foundry import merge_boundary
 
@@ -2126,24 +2129,50 @@ def test_named_merge_refuses_drift_or_elapsed_deadline_during_final_read(monkeyp
     monkeypatch.setattr(write, "issue_binding", lambda *_args: None)
     monkeypatch.setattr(issue, "_observe_receipt", lambda *_args: None)
     monkeypatch.setattr(write, "preflight_merge_effect", lambda *_args: events.append("guard"))
-    monkeypatch.setattr(write, "ci_gate", lambda *_args, **_kwargs: {
-        "passed": True, "waived": False, "total": 1, "pending": [], "failing": [],
-        "native_evidence": {"check_runs": [[1, "build", "completed", "completed", "success"]],
-                            "commit_statuses": []},
-    })
+    def ci_gate(*_args, **_kwargs):
+        during_callback = "authority" in events
+        pending = during_callback and change == "ci_pending"
+        changed = during_callback and change == "ci_fingerprint"
+        return {
+            "passed": not pending, "waived": False, "total": 1,
+            "pending": ["build"] if pending else [], "failing": [],
+            "native_evidence": {"check_runs": [[2 if changed else 1, "build", "completed",
+                                                "completed", "success"]], "commit_statuses": []},
+        }
+
+    monkeypatch.setattr(write, "ci_gate", ci_gate)
     monkeypatch.setattr(issue, "_cleanup_branch", lambda _branch: "linked-worktree")
     monkeypatch.setattr(issue, "git_head", lambda: original.sha)
-    monkeypatch.setattr(issue, "git_diff", lambda **_kwargs: b"exact-diff")
+    monkeypatch.setattr(issue, "git_diff", lambda **_kwargs: (
+        b"changed-diff" if "authority" in events and change == "diff" else b"exact-diff"
+    ))
     _valid_review_proof(monkeypatch)
+    if change == "review":
+        original_review = issue.AcceptanceProofStore.valid_for_merge
+        def reissued_review(store, **coordinates):
+            proof = original_review(store, **coordinates)
+            if "authority" in events:
+                proof["proof_id"] = "f" * 64
+            return proof
+        monkeypatch.setattr(issue.AcceptanceProofStore, "valid_for_merge", reissued_review)
     def callback(**coordinates):
         assert coordinates["base"] == original.base_sha
         events.append("authority")
         if change != "unknown":
             return {"deadline_ms": 1100, "monotonic_ns": 10_100_000_000}
 
-    reason = "coordonnées GitHub.*changé" if change == "base" else "deadline unavailable or elapsed"
+    changed_reasons = {
+        "base": "coordonnées GitHub.*changé", "diff": "named review diff or HEAD changed",
+        "review": "named review proof changed", "ci_fingerprint": "named CI fingerprint changed",
+        "ci_pending": "named CI identity evidence unavailable or not green",
+    }
+    reason = changed_reasons.get(change, "deadline unavailable or elapsed")
     with pytest.raises(SystemExit, match=reason):
-        issue.merge("DEMO-7", "12", before_codehost_write=callback, ci_effect_id="effect-ci-1")
-    assert events[-2:] == ["authority", "read"]
+        issue.merge("DEMO-7", "12", before_codehost_write=callback, ci_effect_id="effect-ci-1",
+                    review_effect_id="effect-review")
+    if change in {"diff", "review", "ci_fingerprint", "ci_pending"}:
+        assert events[-1] == "authority"
+    else:
+        assert events[-2:] == ["authority", "read"]
     assert "merge" not in events and "delete" not in events
     assert posts == [] and native["state"] == "review"

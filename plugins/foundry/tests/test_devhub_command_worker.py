@@ -2302,7 +2302,7 @@ def test_expired_lease_late_terminal_scopes_authority_exception(tmp_path, mode, 
     assert c.claim_calls == c.heartbeat_calls == p.launches == p.resumes == 0
 
 
-@pytest.mark.parametrize("scenario", ["receipt_elapsed","project_rewind","monotonic_elapsed","send_elapsed","legacy_dict"])
+@pytest.mark.parametrize("scenario", ["receipt_elapsed","authority_rewind","monotonic_elapsed","send_elapsed","legacy_dict"])
 def test_named_running_keeps_proof_live_through_observation_and_actual_dispatch(tmp_path, monkeypatch, scenario):
     from foundry import merge_boundary
 
@@ -2324,28 +2324,22 @@ def test_named_running_keeps_proof_live_through_observation_and_actual_dispatch(
 
     class Provider(WakeProvider):
         recipe_resume_enabled = True
-        read = False
 
         def read_recipe_resume_provenance(self, claimed, effect):
-            self.read = True
             if scenario == "legacy_dict":
                 return {"command_id": claimed.id, "attempt_id": effect.attempt_id,
                         "issue_id": "DEVHUB-21", "source": "foundry"}
+            if scenario == "receipt_elapsed":
+                wall[0] += 1_500
+                monotonic[0] += 1_500_000_000
+            elif scenario == "authority_rewind":
+                wall[0] -= 1
+                monotonic[0] += 1_000_000
+            elif scenario == "monotonic_elapsed":
+                wall[0] += 10
+                monotonic[0] += 1_500_000_000
             return RecipeResumeAuthority(claimed.id, effect.attempt_id, "DEVHUB-21", claimed.lease.id,
                                          claimed.next_event_sequence, 11_000)
-
-        def observe(self, command):
-            if self.read:
-                if scenario == "receipt_elapsed":
-                    wall[0] += 1_500
-                    monotonic[0] += 1_500_000_000
-                elif scenario == "project_rewind":
-                    wall[0] -= 1
-                    monotonic[0] += 1_000_000
-                elif scenario == "monotonic_elapsed":
-                    wall[0] += 10
-                    monotonic[0] += 1_500_000_000
-            return super().observe(command)
 
     client = Client(item)
     provider = Provider()
@@ -2389,3 +2383,92 @@ def test_named_running_http_guard_precedes_open_and_preserves_no_send(monkeypatc
                             receipts=dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure")),
                             before_send=before_send)
     assert events == ["request_ready", "guard_expired"]
+
+
+@pytest.mark.parametrize("changed", ["none", "head", "review", "pending-ci", "new-ci-fingerprint"])
+def test_wake_rechecks_exact_proofs_after_native_receipt_before_running(tmp_path, changed):
+    from dataclasses import dataclass, replace
+    from types import SimpleNamespace
+    from foundry.campaign_coordinator import StepReceipt
+    from foundry.campaign_runtime import FoundryPrimitiveRunner
+
+    @dataclass(frozen=True)
+    class CoordinateEnvelope:
+        step: str = "human-gate"
+        effect_id: str = "effect-human"
+
+    item = command(state="paused", next_event_sequence=4)
+    state = ReceiptStore(tmp_path / "receipts.sqlite3")
+    durable = EffectReceipt(item.id, "paused", DIGEST_A, 0, 0, "existing-attempt", 9_000)
+    state.record(item, _binding_digest(item), "effect-proven", lease_id="old-lease",
+                 effect=durable, now_ms=9_000)
+    client = FakeClient(item)
+    actual = FoundryPrimitiveRunner(tmp_path, worktree_directory=tmp_path / "worktrees",
+                                    receipts=None, now_ms=lambda: 10_000)
+    pr = SimpleNamespace(number=1, sha="a"*40, base_sha="b"*40, url="https://example.invalid/pr/1",
+                         state="open", merged=False, head="some-feature", base="main")
+    review = StepReceipt("effect-review", "completed", "c"*64)
+    ci = StepReceipt("effect-ci", "completed", "d"*64)
+    review_proof = (review, pr.number, pr.sha, pr.base_sha)
+    ci_proof = (ci, pr.number, pr.sha, pr.base_sha)
+    reads = []
+    current = {"review": review, "ci": ci, "pr": pr}
+
+    def read_receipt(*_args, **_kwargs):
+        reads.append("receipt")
+        if changed == "head":
+            current["pr"] = SimpleNamespace(**{**vars(pr), "sha": "f"*40})
+        elif changed == "review":
+            current["review"] = replace(review, proof_digest="e"*64)
+        elif changed == "pending-ci":
+            current["ci"] = replace(ci, status="waiting")
+        elif changed == "new-ci-fingerprint":
+            current["ci"] = replace(ci, proof_digest="e"*64)
+        return 12_000
+
+    def observe_review(_):
+        reads.append("review")
+        return current["review"], pr, True
+
+    def observe_ci(_):
+        reads.append("ci")
+        return current["ci"], pr
+
+    def get_pr(_):
+        reads.append("head")
+        return tmp_path, None, "qa/fixture", current["pr"]
+
+    actual._read_named_authority = read_receipt
+    actual._review_observation = observe_review
+    actual._ci_observation = observe_ci
+    actual._codehost_coordinates = get_pr
+
+    class Provider(WakeProvider):
+        recipe_resume_enabled = True
+
+        def observe(self, command):
+            reads.append("project")
+            return super().observe(command)
+
+        def read_recipe_resume_provenance(self, claimed, effect):
+            deadline = actual._read_named_resume_deadline(
+                CoordinateEnvelope(), pr=pr, review=review_proof, ci=ci_proof,
+            )
+            if deadline is None:
+                return None
+            return RecipeResumeAuthority(claimed.id, effect.attempt_id, "DEVHUB-21",
+                                         claimed.lease.id, claimed.next_event_sequence, deadline)
+
+    provider = Provider()
+    controller = worker(tmp_path, client, provider)
+    outcome = controller.run_once(item.project)[0]
+    assert reads[:reads.index("receipt")][-1:] == ["project"]
+    native = reads[reads.index("receipt"):][:4 if changed in {"none", "head"} else 3]
+    assert native == ["receipt", "review", "ci"] + (["head"] if changed in {"none", "head"} else [])
+    if changed == "none":
+        assert outcome.status == "running"
+        assert [event[2] for event in client.launch_events].count("running") == 1
+    else:
+        assert outcome.status == "paused"
+        assert client.event_evidence == [] and client.launch_events == []
+        assert provider.resumes == provider.launches == 0

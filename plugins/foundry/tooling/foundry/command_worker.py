@@ -2397,6 +2397,11 @@ class CommandWorker:
                             and durable.effect.status == "paused"
                             and getattr(self.provider, "recipe_resume_enabled", False)
                             and (not callable(recipe_scope) or recipe_scope(session.command))):
+                        # Project/host revalidation must precede the receipt
+                        # reader's final code-host checks, leaving only local/CAS
+                        # checks between those native observations and dispatch.
+                        observed = self.provider.observe(session.command)
+                        project_checked = sample_authority_clock(self.now_ms)
                         try:
                             proof = gate_reader(session.command, durable.effect)
                         except (DevHubCommandError, OSError, TimeoutError):
@@ -2413,12 +2418,10 @@ class CommandWorker:
                                 or re.fullmatch(r"[A-Z][A-Z0-9]{1,15}-[1-9][0-9]*",
                                                 proof.issue_id) is None):
                             return WorkerOutcome(claimed.id, "paused", "named_recipe_not_verified")
-                        proof_bound = bound_authority_clock(proof.deadline_ms, before, checked)
-                        if not authority_clock_live(proof.deadline_ms, proof_bound, checked, checked):
-                            return WorkerOutcome(claimed.id, "paused", "named_recipe_authority_expired")
-                        observed = self.provider.observe(session.command)
-                        project_checked = sample_authority_clock(self.now_ms)
-                        if not authority_clock_live(proof.deadline_ms, proof_bound, checked, project_checked):
+                        project_bound = bound_authority_clock(proof.deadline_ms, before, project_checked)
+                        proof_bound = bound_authority_clock(proof.deadline_ms, project_checked, checked)
+                        if (not authority_clock_live(proof.deadline_ms, project_bound, project_checked, checked)
+                                or not authority_clock_live(proof.deadline_ms, proof_bound, checked, checked)):
                             return WorkerOutcome(claimed.id, "paused", "named_recipe_authority_expired")
                         latest = revalidate_command(
                             session.command, observed,
@@ -2440,12 +2443,12 @@ class CommandWorker:
                             after = sample_authority_clock(self.now_ms)
                             # Keep the earliest monotonic bound from every verified
                             # stage; a later wall sample cannot renew prior proof.
-                            sampled = (bound_authority_clock(deadline, before, checked),
-                                       bound_authority_clock(deadline, checked, project_checked),
-                                       bound_authority_clock(deadline, project_checked, after))
+                            sampled = (bound_authority_clock(deadline, before, project_checked),
+                                       bound_authority_clock(deadline, project_checked, checked),
+                                       bound_authority_clock(deadline, checked, after))
                             if any(bound is None for bound in sampled):
                                 raise RecipeResumeExpiredError()
-                            if not authority_clock_live(deadline, min(sampled), project_checked, after):
+                            if not authority_clock_live(deadline, min(sampled), checked, after):
                                 raise RecipeResumeExpiredError()
 
                         try:

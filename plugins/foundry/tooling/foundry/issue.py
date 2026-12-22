@@ -520,7 +520,8 @@ def _proof_data_dir_note() -> str:
             "~/.config/foundry) ; une preuve enregistrée ailleurs n'est pas vue.")
 
 
-def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None, ci_effect_id=None):
+def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None,
+          ci_effect_id=None, review_effect_id=None):
     allow_no_ci = "--allow-no-ci" in flags
     tr, ch = foundry.tracker(), foundry.codehost()
     binding = write.issue_binding(tr, issue_id)
@@ -921,20 +922,27 @@ def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None, ci_effec
             # path, but generic trackers retain their normal behavior.
             write.preflight_merge_effect(tr)
         if before_codehost_write is not None:
-            if not isinstance(ci_effect_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,119}", ci_effect_id):
-                raise SystemExit("named CI coordinates unavailable")
+            if any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,119}", value)
+                   for value in (ci_effect_id, review_effect_id)):
+                raise SystemExit("named CI/review coordinates unavailable")
             from foundry.command_worker import _digest
 
             named_base = _require_pr_base_sha(pr)
-            named_gate = write.ci_gate(ch, repo, pr.sha, allow_no_ci=False, named=True)
-            if not named_gate["passed"] or not named_gate.get("native_evidence"):
-                raise SystemExit("named CI identity evidence unavailable or not green")
+            def native_ci_digest():
+                named_gate = write.ci_gate(ch, repo, pr.sha, allow_no_ci=False, named=True)
+                if not named_gate["passed"] or not named_gate.get("native_evidence"):
+                    raise SystemExit("named CI identity evidence unavailable or not green")
+                return _digest(write.ci_proof_material(
+                    ci_effect_id, pr.sha, named_gate, named=True,
+                ))
+
+            expected_ci = native_ci_digest()
+            # Capture immutable values before the network receipt is requested.
+            expected_review = proof["proof_id"]
             approved = before_codehost_write(
                 issue=issue_id, number=int(pr_number), head=pr.sha, base=named_base,
-                url=pr.url,
-                ci_digest=_digest(write.ci_proof_material(
-                    ci_effect_id, pr.sha, named_gate, named=True,
-                )),
+                url=pr.url, ci_digest=expected_ci,
+                review_digest=_digest([review_effect_id, expected_review, "all-ac-pass"]),
             )
             from foundry.merge_boundary import (
                 BoundaryRefused, require_live_deadline, sample_authority_clock,
@@ -944,6 +952,20 @@ def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None, ci_effec
             # report failure from merge_pr (including transport errors) as unsent.
             try:
                 authorized_clock = sample_authority_clock()
+                latest_issue = tr.get_issue(issue_id)
+                latest_diff = git_diff(base=named_base)
+                if git_head() != pr.sha or latest_diff != review_diff:
+                    raise BoundaryRefused("named review diff or HEAD changed")
+                latest_review = proof_store.valid_for_merge(
+                    issue_id=latest_issue.id, issue_body=latest_issue.body, head=pr.sha,
+                    diff=latest_diff, base=named_base,
+                )
+                if latest_review["proof_id"] != expected_review:
+                    raise BoundaryRefused("named review proof changed")
+                if native_ci_digest() != expected_ci:
+                    raise BoundaryRefused("named CI fingerprint changed")
+                # GitHub CAS pins the head, not CI/base. Keep this final native
+                # coordinate read next to dispatch without another receipt round trip.
                 _require_unchanged_pr_coordinates(ch, repo, pr_number, pr, named_base)
                 require_live_deadline(approved, checked=authorized_clock)
             except BoundaryRefused:

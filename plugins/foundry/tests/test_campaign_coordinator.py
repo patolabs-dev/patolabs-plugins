@@ -2072,7 +2072,7 @@ def test_named_host_deadline_and_real_merge_journal_restart(tmp_path, monkeypatc
     monkeypatch.setattr(merge_boundary.time, "time_ns", lambda: wall_ns[0])
     sends, grants = [], []
 
-    def boundary_merge(_issue_id, _number, *, before_codehost_write, ci_effect_id):
+    def boundary_merge(_issue_id, _number, *, before_codehost_write, ci_effect_id, review_effect_id):
         assert ci_effect_id == "effect-ci-boundary"
         permission = before_codehost_write(head=DIGEST_A)
         grants.append(permission["deadline_ms"])
@@ -2093,7 +2093,7 @@ def test_named_host_deadline_and_real_merge_journal_restart(tmp_path, monkeypatc
     def subprocess_adapter(argv, **kwargs):
         assert kwargs["pass_fds"] == (int(argv[-2]),)
         try:
-            merge_boundary.main([argv[-4], argv[-3], str(os.dup(int(argv[-2]))), argv[-1]])
+            merge_boundary.main([argv[-5], argv[-4], argv[-3], str(os.dup(int(argv[-2]))), argv[-1]])
         except SystemExit as exc:
             return CompletedProcess(argv, 1, "", str(exc))
         return CompletedProcess(argv, 0, "", "")
@@ -2109,7 +2109,7 @@ def test_named_host_deadline_and_real_merge_journal_restart(tmp_path, monkeypatc
             primitive._issue_command(
                 envelope, "merge", "1",
                 merge_boundary_check=lambda _coords: engage(lambda: 19_000),
-                ci_effect_id="effect-ci-boundary",
+                ci_effect_id="effect-ci-boundary", review_effect_id="effect-review",
             )
             return self._perform(envelope)
 

@@ -120,9 +120,9 @@ def main(argv=None):
     from foundry import issue
 
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 4 or not args[2].isdigit() or int(args[2]) < 3:
+    if len(args) != 5 or not args[3].isdigit() or int(args[3]) < 3:
         raise SystemExit("named merge boundary unavailable")
-    with socket.socket(fileno=int(args[2])) as peer:
+    with socket.socket(fileno=int(args[3])) as peer:
         peer.settimeout(45)
 
         admitted = False
@@ -142,7 +142,8 @@ def main(argv=None):
             return approved
 
         try:
-            issue.merge(args[0], args[1], before_codehost_write=before_write, ci_effect_id=args[3])
+            issue.merge(args[1], args[2], before_codehost_write=before_write,
+                        ci_effect_id=args[4], review_effect_id=args[0])
         except BoundaryRefused:
             if admitted:
                 with suppress(OSError):

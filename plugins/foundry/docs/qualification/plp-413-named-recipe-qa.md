@@ -25,3 +25,22 @@ arrêt et retour
 Le vrai producteur d'autorité hôte, la notification/surveillance réelle et
 l'exploitation d'un worker sur un hôte permanent restent PLP-433. Ce test
 ne qualifie ni ce producteur, ni un déclenchement de production.
+
+## Frontière de preuve après lecture du reçu
+
+Sur le chemin nominatif, une dernière série bornée relit le HEAD,
+la preuve de review liée au diff et l'empreinte native CI complète après
+la lecture réseau du reçu. Un rerun en cours ou une nouvelle empreinte
+au même SHA ne réutilise donc pas le feu vert précédent. Pour la reprise,
+les observations de projet précèdent cette série ; le worker vérifie
+encore l'échéance au transport, et DevHub compare sous transaction le
+bail, la génération, la séquence de pause et le reçu. Pour la fusion,
+le sous-processus de confiance relit aussi la PR juste avant l'appel,
+et GitHub compare le SHA tête à l'écriture.
+
+Ces lectures ne sont pas un verrou distribué entre GitHub et DevHub :
+une transition CI, base ou preuve après la dernière observation ne peut
+pas être atomiquement comparée par leur API d'écriture. La protection de
+branche reste l'autorité côté GitHub pour ses checks requis. On ne
+reboucle pas entre services ; une dérive observée ou une échéance ambiguë
+arrête la tentative sans émettre d'effet.

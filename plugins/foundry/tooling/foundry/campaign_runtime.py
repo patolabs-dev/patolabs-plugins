@@ -856,6 +856,7 @@ class FoundryPrimitiveRunner:
         before_dispatch: Callable[[], None] | None = None,
         merge_boundary_check: Callable[[object], int] | None = None,
         ci_effect_id: str | None = None,
+        review_effect_id: str | None = None,
     ) -> object:
         cwd = (
             self.root if action == "close-epic"
@@ -873,7 +874,8 @@ class FoundryPrimitiveRunner:
             )
         if merge_boundary_check is not None:
             if (action != "merge" or before_dispatch is not None or len(extra) != 1
-                    or ci_effect_id is None or _IDENTIFIER.fullmatch(ci_effect_id) is None):
+                    or any(not isinstance(effect_id, str) or _IDENTIFIER.fullmatch(effect_id) is None
+                           for effect_id in (ci_effect_id, review_effect_id))):
                 raise CampaignError("frontière nominative de merge invalide")
             from foundry.merge_boundary import KnownMergeNotDispatched, bridge
 
@@ -900,8 +902,8 @@ class FoundryPrimitiveRunner:
             try:
                 with bridge(merge_boundary_check) as (descriptor, invoked, failure, not_dispatched):
                     result = self._run(
-                        [sys.executable, "-I", "-S", str(entry), envelope.issue_id,
-                         extra[0], str(descriptor), ci_effect_id], cwd=cwd, operation=action, env=environment,
+                        [sys.executable, "-I", "-S", str(entry), review_effect_id,
+                         envelope.issue_id, extra[0], str(descriptor), ci_effect_id], cwd=cwd, operation=action, env=environment,
                         pass_fds=(descriptor,),
                     )
             except RuntimeError:
@@ -1218,17 +1220,45 @@ class FoundryPrimitiveRunner:
         if (self.attempt_id is None or review[1:] != (pr.number, pr.sha, pr.base_sha)
                 or ci[1:] != (pr.number, pr.sha, pr.base_sha)):
             return None
+        if not self._named_gate_proofs_current(envelope, pr=pr, review=review, ci=ci):
+            return None
+        return self._read_named_authority(envelope, pr=pr, review=review, ci=ci, deadline=deadline)
+
+    def _named_gate_proofs_current(self, envelope, *, pr, review, ci, final=False) -> bool:
         current_review, review_pr, recordable = self._review_observation(
             replace(envelope, step="review", effect_id=review[0].effect_id),
         )
         current_ci, ci_pr = self._ci_observation(
             replace(envelope, step="ci", effect_id=ci[0].effect_id),
         )
+        expected = (pr.number, pr.sha, pr.base_sha, pr.url)
+        def coordinates(candidate):
+            return candidate.number, candidate.sha, candidate.base_sha, candidate.url
+
         if (not recordable or current_review != review[0] or current_ci != ci[0]
-                or (review_pr.number, review_pr.sha, review_pr.base_sha) != review[1:]
-                or (ci_pr.number, ci_pr.sha, ci_pr.base_sha) != ci[1:]):
+                or review[1:] != expected[:3] or ci[1:] != expected[:3]
+                or coordinates(review_pr) != expected or coordinates(ci_pr) != expected):
+            return False
+        if final:
+            _worktree, _codehost, _repo, latest = self._codehost_coordinates(envelope)
+            if (coordinates(latest) != expected or latest.state != "open" or latest.merged
+                    or latest.head != pr.head or latest.base != pr.base):
+                return False
+        return True
+
+    def _read_named_resume_deadline(self, envelope, *, pr, review, ci) -> int | None:
+        received = self._read_named_authority(envelope, pr=pr, review=review, ci=ci, deadline=True)
+        if type(received) is not int or received <= self.now_ms():
             return None
-        return self._read_named_authority(envelope, pr=pr, review=review, ci=ci, deadline=deadline)
+        # The receipt API may have taken long enough for an exact approved
+        # proof to change. Re-read all native proofs once, then let the worker
+        # check its absolute time and the server CAS the same pause/lease.
+        try:
+            if not self._named_gate_proofs_current(envelope, pr=pr, review=review, ci=ci, final=True):
+                return None
+        except (CampaignError, RoutingConfigError):
+            return None
+        return received
 
     def _read_named_authority(self, envelope, *, pr, review, ci, deadline=False):
         assert self.devhub_consent is not None
@@ -1313,15 +1343,18 @@ class FoundryPrimitiveRunner:
         else:
             expected = dict(issue=envelope.issue_id, number=pr.number,
                             head=pr.sha, base=pr.base_sha, url=pr.url,
-                            ci_digest=ci[0].proof_digest)
+                            ci_digest=ci[0].proof_digest, review_digest=review[0].proof_digest)
 
             def before_write(coordinates) -> int:
+                digests = {"ci_digest", "review_digest"}
                 if (not isinstance(coordinates, dict)
-                        or {key: value for key, value in coordinates.items() if key != "ci_digest"}
-                        != {key: value for key, value in expected.items() if key != "ci_digest"}):
+                        or {key: value for key, value in coordinates.items() if key not in digests}
+                        != {key: value for key, value in expected.items() if key not in digests}):
                     raise CampaignRevalidationError("merge_recipe_coordinates_changed")
                 if coordinates.get("ci_digest") != expected["ci_digest"]:
                     raise CampaignRevalidationError("merge_recipe_ci_changed")
+                if coordinates.get("review_digest") != expected["review_digest"]:
+                    raise CampaignRevalidationError("merge_recipe_review_changed")
 
                 def final_authority() -> int:
                     observed = self._read_named_authority(
@@ -1337,7 +1370,7 @@ class FoundryPrimitiveRunner:
 
             self._issue_command(
                 envelope, "merge", str(pr.number), merge_boundary_check=before_write,
-                ci_effect_id=ci[0].effect_id,
+                ci_effect_id=ci[0].effect_id, review_effect_id=review[0].effect_id,
             )
         receipt = self._receipt(
             envelope, "completed", [envelope.effect_id, pr.number, pr.sha],
@@ -2661,8 +2694,8 @@ class CampaignCommandEffectProvider:
                 binding=binding_to_publish, lease_id=current.lease.id,
             ):
                 return None
-        received = runner._human_authority(envelope, pr=pr, review=review, ci=ci, deadline=True)
-        if type(received) is not int:
+        received = runner._read_named_resume_deadline(envelope, pr=pr, review=review, ci=ci)
+        if received is None:
             return None
         host = runtime.observation
         deadline = min(received, host.valid_until, host.preview_expires_at,

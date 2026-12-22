@@ -4194,7 +4194,7 @@ def test_campaign_runtime_rejects_untranslated_claude_model_before_state(tmp_pat
     assert not state.exists()
 
 
-@pytest.mark.parametrize("failure_point", ["slow_ci", "dispatch", "revoked", "head_drift", "ci_drift"])
+@pytest.mark.parametrize("failure_point", ["slow_ci", "dispatch", "revoked", "head_drift", "ci_drift", "review_drift"])
 def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypatch, failure_point):
     from foundry import write
     from foundry.devhub_recipe_consent import DevHubConsentPort
@@ -4249,7 +4249,7 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
 
     runner.worktree = lambda *_: tmp_path
 
-    def child_merge(issue_id, number, *, before_codehost_write, ci_effect_id):
+    def child_merge(issue_id, number, *, before_codehost_write, ci_effect_id, review_effect_id):
         if failure_point in {"dispatch", "revoked"}:
             clock[0] = 11_000
         native_ci = dict(initial_ci)
@@ -4264,6 +4264,7 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
             head="9" * 40 if failure_point == "head_drift" else pr.sha,
             base=pr.base_sha, url=pr.url,
             ci_digest=_digest(write.ci_proof_material(ci_effect_id, pr.sha, native_ci, named=True)),
+            review_digest=DIGEST_B if failure_point == "review_drift" else DIGEST_A,
         )
         pytest.fail("GitHub write must be unreachable after revoked consent or HEAD drift")
 
@@ -4271,7 +4272,7 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
         assert argv[1:4] == ["-I", "-S", str(runner.tooling_root / "foundry" / "merge_boundary.py")]
         assert kwargs["pass_fds"] == (int(argv[-2]),)
         with pytest.raises(SystemExit, match="named merge boundary refused"):
-            merge_boundary.main([argv[-4], argv[-3], str(os.dup(int(argv[-2]))), argv[-1]])
+            merge_boundary.main([argv[-5], argv[-4], argv[-3], str(os.dup(int(argv[-2]))), argv[-1]])
         raise RuntimeError("simulated unsuccessful trusted subprocess")
 
     monkeypatch.setattr(issue, "merge", child_merge)
@@ -4286,10 +4287,11 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
         pytest.fail("Do not mark an effect after expiry or changed coordinates")
 
     expected = {"head_drift": "merge_recipe_coordinates_changed",
-                "ci_drift": "merge_recipe_ci_changed"}.get(failure_point, "human_gate_expired")
+                "ci_drift": "merge_recipe_ci_changed",
+                "review_drift": "merge_recipe_review_changed"}.get(failure_point, "human_gate_expired")
     with pytest.raises(CampaignRevalidationError, match=expected):
         runner.merge_issue(envelope, engage=engage)
-    assert events == (["live"] if failure_point in {"slow_ci", "head_drift", "ci_drift"} else ["live", "live"])
+    assert events == (["live"] if failure_point in {"slow_ci", "head_drift", "ci_drift", "review_drift"} else ["live", "live"])
 
 
 @pytest.mark.parametrize("source", ["check_runs", "commit_statuses"])
@@ -4351,7 +4353,7 @@ def test_named_merge_boundary_launches_installed_code_in_real_isolated_python(tm
     # stops the CLI without any tracker/CI/code-host operation.
     actual = runtime.tooling_root / "foundry" / "merge_boundary.py"
     smoke = subprocess.run(
-        [sys.executable, "-I", "-S", str(actual), "APP-2", "1", "0", "effect-ci-boundary"],
+        [sys.executable, "-I", "-S", str(actual), "effect-review", "APP-2", "1", "0", "effect-ci-boundary"],
         cwd=candidate, capture_output=True, text=True, timeout=10, check=False,
     )
     assert smoke.returncode == 1
@@ -4368,7 +4370,7 @@ def test_named_merge_boundary_launches_installed_code_in_real_isolated_python(tm
     (package / "issue.py").write_text(
         "import os, sys\n"
         "from foundry.merge_boundary import BoundaryRefused\n"
-        "def merge(issue, number, *, before_codehost_write, ci_effect_id):\n"
+        "def merge(issue, number, *, before_codehost_write, ci_effect_id, review_effect_id):\n"
         f"    assert os.getcwd() == {str(candidate.resolve())!r}\n"
         "    assert sys.flags.isolated and sys.flags.no_site\n"
         "    assert not any(key.startswith('PYTHON') for key in os.environ)\n"
@@ -4391,7 +4393,7 @@ def test_named_merge_boundary_launches_installed_code_in_real_isolated_python(tm
     with pytest.raises(merge_boundary.KnownMergeNotDispatched):
         runtime._issue_command(
             envelope, "merge", "7", merge_boundary_check=authorize,
-            ci_effect_id="effect-ci-boundary",
+            ci_effect_id="effect-ci-boundary", review_effect_id="effect-review",
         )
     assert observed == [{"issue": "DEVHUB-21", "number": 7, "ci": "effect-ci-boundary"}]
     assert not marker.exists()
@@ -4401,5 +4403,5 @@ def test_named_merge_boundary_launches_installed_code_in_real_isolated_python(tm
     with pytest.raises(CampaignRevalidationError, match="merge_recipe_boundary_unavailable"):
         runtime._issue_command(
             envelope, "merge", "7", merge_boundary_check=lambda *_: pytest.fail("child started"),
-            ci_effect_id="effect-ci-boundary",
+            ci_effect_id="effect-ci-boundary", review_effect_id="effect-review",
         )
