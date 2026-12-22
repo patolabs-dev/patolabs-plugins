@@ -444,3 +444,10 @@ blocked until independently obtained host availability, capacity, quota, budget
 and canonical authority are demonstrated on the actual operating host, and
 activation is explicitly approved. Do not rely on a process listing or fixture
 values as a substitute.
+
+For a produced snapshot composed with live DevHub recipe mode/plan, the final
+HEAD, inode/generation and expiry witness belongs to the original local read.
+It executes after the last DevHub response, also bounding the shorter approved
+recipe-plan lifetime. Replacement, disappearance, HEAD drift or expiry fails
+closed; no second publication is used to mask the change. Legacy unproduced
+V1 handling is unaffected.

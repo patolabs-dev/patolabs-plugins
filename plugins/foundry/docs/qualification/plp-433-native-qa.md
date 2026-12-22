@@ -111,3 +111,33 @@ No activation is claimed. The initial benchmark and the failed harness trials
 were not reused as passing receipts; the static harness preparation was made
 durable before the measured power cut. The product worker's persistence was not
 flushed artificially after that cut. The actual native flow supplies the proof.
+
+## G4: final generation witness across the live DevHub read
+
+Review of G3 accepted the independent host recovery and producer criteria,
+but identified a composition gap: a live recipe-mode or plan read could outlive
+an otherwise valid local snapshot. G4 carries a private in-memory witness for
+that *same* produced generation and rechecks the HEAD, generation and applicable
+clock deadline after the last DevHub call, including the approved plan's
+shorter lifetime. No second publish or transport call occurs after the witness;
+a disappearance, replacement or expiration is a typed revalidation refusal.
+The existing V1/legacy path and named-recipe checks are retained. The nine new
+regressions exercise HEAD drift, unlink, same-bytes replacement, expiry during
+both mode and plan reads, and expiry of the shorter plan at the final witness.
+
+The exact corrected runtime was requalified with the same DevHub merged
+revision `50a82a3b1d7787ddb5e3705ec0d4e059554ada28` and same isolated VM harness.
+The two G4 receipts, `plp-433-native-vm-g4-missing.json` and
+`plp-433-native-vm-g4-revoked.json`, independently bind the new runtime hash;
+the G3 receipts remain historical. Both passed actual QEMU shutdown and
+unreachability, offline consent, natural old lease expiry, same disk and distinct
+kernel boot ID, automatic systemd recovery, zero append on refusal, exactly one
+native running event on the new lease and no campaign effect/provider execution.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,042 | 11,912 | 11,828 | 0 | 1 |
+| Revoked approval | 41,657 | 12,559 | 12,371 | 0 | 1 |
+
+As for G3, the fixture cannot certify real provider quota, deployment, or a
+permanent production worker. No activation or deployment occurred.

@@ -781,3 +781,102 @@ def test_failed_producer_does_not_abort_scan(tmp_path):
         (second.id, "refused", "revalidation_failed"),
     ]
     assert not client.launch_events
+
+
+@pytest.mark.parametrize("mode", ["local-v1", "named-v2"])
+@pytest.mark.parametrize("drift", ["head", "unlink", "replace", "expiry"])
+def test_claimed_composition_rechecks_same_generation_after_last_devhub_read(tmp_path, mode, drift):
+    from unittest.mock import Mock
+
+    from foundry.command_runtime import LiveRecipeAuthoritySource
+    from foundry.command_worker import CommandRevalidationError, _digest
+    from foundry.devhub_recipe_consent import PLAN_SCHEMA
+
+    command, producer, _, clock, head = setup_producer(tmp_path)
+    path = tmp_path / f"{command.id}.json"
+    transport = Mock()
+    source = LiveRecipeAuthoritySource.for_claimed_producer(producer, lambda: transport)
+    publish = Mock(wraps=producer.publish)
+    producer.publish = publish
+    tester = "human:00000000-0000-0000-0000-000000000001"
+    binding = {
+        "schema_version": PLAN_SCHEMA, "project": command.project, "preview_id": command.preview_id,
+        "preview_version": 1, "preview_digest": command.preview_digest,
+        "snapshot_digest": command.snapshot_digest, "policy_digest": command.policy_digest,
+        "plan_digest": _digest(producer.canonical(command)["value"]["preview"]["plan"]),
+        "access_epoch": 1, "governance_version": 2, "approver": tester, "expires_at": 15_000,
+        "recipe_testers": {"DEVHUB-21": tester, "DEVHUB-22": tester},
+    }
+    live = {"schema_version": PLAN_SCHEMA, "approved": {
+        "digest": _digest(binding), "approval_id": "00000000-0000-0000-0000-000000000002",
+        "approved_at": 9000, "binding": binding,
+    }}
+
+    def invalidate():
+        assert path.is_file()  # The original snapshot has already been published/read.
+        if drift == "head":
+            head[0] = "b" * 40
+        elif drift == "unlink":
+            path.unlink()
+        elif drift == "replace":
+            replacement_path = tmp_path / "other-generation"
+            replacement_path.write_bytes(path.read_bytes())
+            replacement_path.chmod(0o600)
+            os.replace(replacement_path, path)  # Identical bytes, different generation.
+        else:
+            clock[0] = 15_000
+
+    if mode == "local-v1":
+        def mode_read(**_):
+            invalidate()
+            return mode
+        transport.mode.side_effect = mode_read
+    else:
+        transport.mode.return_value = mode
+        def plan_read(**_):
+            invalidate()
+            return live
+        transport.plan.side_effect = plan_read
+
+    with pytest.raises(CommandRevalidationError):
+        source.load(command)
+    assert publish.call_count == 1  # Retrying with a new generation would hide the failure.
+    if mode == "local-v1":
+        transport.plan.assert_not_called()
+    else:
+        transport.plan.assert_called_once()
+
+
+def test_named_plan_expiry_is_bounded_by_final_generation_witness(tmp_path):
+    from unittest.mock import Mock
+
+    from foundry.command_runtime import LiveRecipeAuthoritySource
+    from foundry.command_worker import CommandRevalidationError, _digest
+    from foundry.devhub_recipe_consent import PLAN_SCHEMA
+
+    command, producer, _, _, _ = setup_producer(tmp_path)
+    transport = Mock()
+    source = LiveRecipeAuthoritySource.for_claimed_producer(producer, lambda: transport)
+    tester = "human:00000000-0000-0000-0000-000000000001"
+    binding = {
+        "schema_version": PLAN_SCHEMA, "project": command.project, "preview_id": command.preview_id,
+        "preview_version": 1, "preview_digest": command.preview_digest,
+        "snapshot_digest": command.snapshot_digest, "policy_digest": command.policy_digest,
+        "plan_digest": _digest(producer.canonical(command)["value"]["preview"]["plan"]),
+        "access_epoch": 1, "governance_version": 2, "approver": tester, "expires_at": 11_000,
+        "recipe_testers": {"DEVHUB-21": tester, "DEVHUB-22": tester},
+    }
+    transport.mode.return_value = "named-v2"
+
+    def plan_read(**_):
+        # The local observation lives until 15000; the newly read plan expires
+        # earlier, during the final witness, so the combined authority is stale.
+        source.base.reader.now_ms = lambda: 12_000
+        return {"schema_version": PLAN_SCHEMA, "approved": {
+            "digest": _digest(binding), "approval_id": "00000000-0000-0000-0000-000000000002",
+            "approved_at": 9000, "binding": binding,
+        }}
+
+    transport.plan.side_effect = plan_read
+    with pytest.raises(CommandRevalidationError, match="generation changed"):
+        source.load(command)

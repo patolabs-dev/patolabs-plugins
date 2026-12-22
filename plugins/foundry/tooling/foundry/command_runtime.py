@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol, Sequence
 
@@ -35,6 +35,7 @@ from foundry.command_worker import (
     REQUIRED_GATES,
     CommandWorker,
     CommandWorkerError,
+    CommandRevalidationError,
     EffectReceipt,
     ExecutionAuthorization,
     ExecutionProfile,
@@ -98,6 +99,13 @@ class RuntimeAuthority:
     recipe_testers: tuple[tuple[str, str], ...] | None = None
     recipe_plan_digest: str | None = None
     native_plan_digest: str | None = None
+    # Private in-memory witness for the exact produced file read. It is not
+    # stored, serialized, an authority token, or part of value equality.
+    _verify_generation: Callable[[int | None], None] | None = field(default=None, compare=False, repr=False)
+
+    def verify_generation(self, deadline_ms: int | None = None) -> None:
+        if self._verify_generation is not None:
+            self._verify_generation(deadline_ms)
 
 
 def _exact(value: object, keys: set[str], where: str) -> dict:
@@ -402,31 +410,35 @@ class FileAuthoritySource:
         if produced:
             if produced_lifetime != (observed, valid_until) or valid_until > min(preview_expires, approval_expires):
                 raise CommandWorkerError("produced authority lifetime binding changed")
-            # Sample the clock before the final head witness. Account for all
-            # elapsed monotonic time through IPC, HEAD validation and stat.
-            # Never return a stale observation because a callback took time.
-            started = time.monotonic_ns()
-            checked_now = self.now_ms()
-            if type(checked_now) is not int or checked_now < observed or checked_now >= valid_until:
-                raise CommandWorkerError("produced authority generation changed")
-            if self.current_head is None or self.current_head() != produced_head:
-                raise CommandWorkerError("produced authority HEAD mismatch")
-            # An open descriptor can outlive unlink. No external callbacks
-            # after this generation witness.
-            try:
-                current_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            def verify_generation(deadline_ms: int | None) -> None:
+                deadline = min(valid_until, deadline_ms) if deadline_ms is not None else valid_until
+                # Sample the clock before the final head witness. Account for all
+                # elapsed monotonic time through IPC, HEAD validation and stat.
+                # Never return a stale observation because a callback took time.
+                started = time.monotonic_ns()
+                checked_now = self.now_ms()
+                if type(checked_now) is not int or checked_now < observed or checked_now >= deadline:
+                    raise CommandRevalidationError("produced authority generation changed")
+                if self.current_head is None or self.current_head() != produced_head:
+                    raise CommandRevalidationError("produced authority HEAD mismatch")
+                # An open descriptor can outlive unlink. No external callbacks
+                # after this generation witness.
                 try:
-                    current_dir = os.fstat(current_fd)
-                    current = os.stat(name, dir_fd=current_fd, follow_symlinks=False)
-                finally:
-                    os.close(current_fd)
-            except OSError:
-                raise CommandWorkerError("produced authority generation disappeared") from None
-            if ((current_dir.st_dev, current_dir.st_ino) != (directory.st_dev, directory.st_ino)
-                    or (current.st_dev, current.st_ino, current.st_ctime_ns, current.st_mode)
-                    != (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mode)
-                    or checked_now + (time.monotonic_ns() - started + 999_999) // 1_000_000 >= valid_until):
-                raise CommandWorkerError("produced authority generation changed")
+                    current_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        current_dir = os.fstat(current_fd)
+                        current = os.stat(name, dir_fd=current_fd, follow_symlinks=False)
+                    finally:
+                        os.close(current_fd)
+                except OSError:
+                    raise CommandRevalidationError("produced authority generation disappeared") from None
+                if ((current_dir.st_dev, current_dir.st_ino) != (directory.st_dev, directory.st_ino)
+                        or (current.st_dev, current.st_ino, current.st_ctime_ns, current.st_mode)
+                        != (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mode)
+                        or checked_now + (time.monotonic_ns() - started + 999_999) // 1_000_000 >= deadline):
+                    raise CommandRevalidationError("produced authority generation changed")
+            result = replace(result, _verify_generation=verify_generation)
+            result.verify_generation()
         return result
 
 
@@ -458,12 +470,14 @@ class LiveRecipeAuthoritySource:
         transport = self.transport()
         mode = transport.mode(command=command)
         if mode == "local-v1" and authority.recipe_testers is None:
+            # Even the mode lookup can invalidate the original produced file.
+            authority.verify_generation()
             return authority
         if mode != "named-v2" or authority.native_plan_digest is None:
             raise CommandWorkerError("mode de recette incompatible ou inconnu")
         now = self.now_ms()
         observation = authority.observation
-        if (observation.approval_state != "approved"
+        if (type(now) is not int or observation.approval_state != "approved"
                 or not observation.observed_at <= now < observation.valid_until
                 or now >= min(observation.preview_expires_at, observation.approval_expires_at)
                 or observation.provider_invocation_ceiling_cents is None):
@@ -471,6 +485,11 @@ class LiveRecipeAuthoritySource:
         live = transport.plan(
             project=command.project, command_id=command.id, preview_id=command.preview_id,
         )
+        # Do not validate a live plan against the pre-network timestamp.
+        now = self.now_ms()
+        if (type(now) is not int or not observation.observed_at <= now < observation.valid_until
+                or now >= min(observation.preview_expires_at, observation.approval_expires_at)):
+            raise CommandRevalidationError("autorité locale expirée pendant la lecture DevHub")
         if not isinstance(live, dict) or not isinstance(live.get("approved"), dict):
             raise CommandWorkerError("plan de recette DevHub approuvé absent")
         approved = live["approved"]
@@ -490,9 +509,13 @@ class LiveRecipeAuthoritySource:
                     native_plan_digest=authority.native_plan_digest, testers=testers, now_ms=now,
                 ) is None):
             raise CommandWorkerError("plan de recette DevHub incompatible avec l'autorité locale")
-        return replace(
+        result = replace(
             authority, recipe_testers=tuple(sorted(testers.items())), recipe_plan_digest=digest,
         )
+        # The witness belongs to the SAME local read, rather than a new publish.
+        # No transport calls, clock callbacks or other external reads after it.
+        result.verify_generation(binding["expires_at"])
+        return result
 
 
 class ClaudeCommandEffectProvider:

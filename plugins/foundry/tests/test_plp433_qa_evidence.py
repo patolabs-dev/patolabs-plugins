@@ -62,11 +62,16 @@ def test_native_qa_receipts(case, durations):
 
 
 @pytest.mark.parametrize("case", ["missing", "revoked"])
-def test_native_vm_cold_boot_receipts(case):
-    """The G3 proof used independent Linux kernels and the same retained disk."""
+@pytest.mark.parametrize("generation, runtime_hash", [
+    ("g3", "9d3323ca89a95fd62e3b26fab67521cbe1d49b29bf862f22fa1b9886e8d8edb2"),
+    ("g4", "00e9e4f3b3b819a7685f48a5691a3201496e5f102306913a239f2213d43fa47b"),
+])
+def test_native_vm_cold_boot_receipts(case, generation, runtime_hash):
+    """Each exact revision used independent Linux kernels and the same retained disk."""
     from uuid import UUID
 
-    result = json.loads((ROOT / f"plp-433-native-vm-{case}.json").read_text())
+    suffix = "" if generation == "g3" else "-g4"
+    result = json.loads((ROOT / f"plp-433-native-vm{suffix}-{case}.json").read_text())
     assert result["schema"] == "plp433-native-qa.v1"
     assert result["devhub_revision"] == "50a82a3b1d7787ddb5e3705ec0d4e059554ada28"
     assert result["scope"] == {
@@ -75,7 +80,7 @@ def test_native_vm_cold_boot_receipts(case):
     }
     assert result["source_hashes"]["foundry"] == {
         "authority_producer.py": "65d2a20b36e985b507212738b159d19b04e7513aa29e8b8e127bf3eca7adf3c5",
-        "command_runtime.py": "9d3323ca89a95fd62e3b26fab67521cbe1d49b29bf862f22fa1b9886e8d8edb2",
+        "command_runtime.py": runtime_hash,
         "command_worker.py": "592365bf4f795bf316d17601a66ce4b883e1a67280fef1495b20cb9f90e195a1",
     }
     assert set(result["source_hashes"]["harness"]) == {
