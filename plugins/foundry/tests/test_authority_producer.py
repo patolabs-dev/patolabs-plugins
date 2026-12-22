@@ -784,7 +784,7 @@ def test_failed_producer_does_not_abort_scan(tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["local-v1", "named-v2"])
-@pytest.mark.parametrize("drift", ["head", "unlink", "replace", "expiry"])
+@pytest.mark.parametrize("drift", ["head", "unlink", "replace", "expiry", "directory-mode"])
 def test_claimed_composition_rechecks_same_generation_after_last_devhub_read(tmp_path, mode, drift):
     from unittest.mock import Mock
 
@@ -823,6 +823,8 @@ def test_claimed_composition_rechecks_same_generation_after_last_devhub_read(tmp
             replacement_path.write_bytes(path.read_bytes())
             replacement_path.chmod(0o600)
             os.replace(replacement_path, path)  # Identical bytes, different generation.
+        elif drift == "directory-mode":
+            tmp_path.chmod(0o755)  # Same directory inode, no longer private.
         else:
             clock[0] = 15_000
 
@@ -838,8 +840,11 @@ def test_claimed_composition_rechecks_same_generation_after_last_devhub_read(tmp
             return live
         transport.plan.side_effect = plan_read
 
-    with pytest.raises(CommandRevalidationError):
-        source.load(command)
+    try:
+        with pytest.raises(CommandRevalidationError):
+            source.load(command)
+    finally:
+        tmp_path.chmod(0o700)
     assert publish.call_count == 1  # Retrying with a new generation would hide the failure.
     if mode == "local-v1":
         transport.plan.assert_not_called()
@@ -880,3 +885,37 @@ def test_named_plan_expiry_is_bounded_by_final_generation_witness(tmp_path):
     transport.plan.side_effect = plan_read
     with pytest.raises(CommandRevalidationError, match="generation changed"):
         source.load(command)
+
+
+def test_produced_legacy_body_is_refused_without_breaking_standalone_legacy(tmp_path):
+    import json
+
+    from foundry.command_runtime import LEGACY_AUTHORITY_CONTRACT
+    from foundry.command_worker import CommandRevalidationError
+
+    command, producer, reader, _, _ = setup_producer(tmp_path)
+    path = producer.publish(command)
+    envelope = json.loads(path.read_text())
+    body = envelope["document"]
+    body["contract"] = LEGACY_AUTHORITY_CONTRACT
+    body["local"].pop("provider_invocation_ceiling_cents")
+    path.write_text(json.dumps(envelope))
+    with pytest.raises(CommandRevalidationError, match="non-legacy contract"):
+        reader.load(command)
+    # The historic file-based compatibility path is intentionally not an
+    # independently produced snapshot and remains readable as before.
+    path.write_text(json.dumps(body))
+    authority = reader.load(command)
+    assert authority.observation.provider_invocation_ceiling_cents is None
+
+
+def test_produced_reader_rejects_reused_source_identity(tmp_path):
+    import json
+
+    command, producer, reader, _, _ = setup_producer(tmp_path)
+    path = producer.publish(command)
+    envelope = json.loads(path.read_text())
+    envelope["sources"]["quota"]["provenance"] = envelope["sources"]["budget"]["provenance"]
+    path.write_text(json.dumps(envelope))
+    with pytest.raises(CommandWorkerError, match="identities must be distinct"):
+        reader.load(command)

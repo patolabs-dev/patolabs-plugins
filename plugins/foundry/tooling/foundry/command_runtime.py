@@ -185,6 +185,10 @@ class FileAuthoritySource:
         }:
             raise CommandWorkerError("contrat d'autorité Foundry inconnu")
         legacy_authority = document["contract"] == LEGACY_AUTHORITY_CONTRACT
+        if produced and legacy_authority:
+            # The producer never emits historical authority lacking the quota
+            # ceiling. Only standalone legacy files retain compatibility.
+            raise CommandRevalidationError("produced authority requires a non-legacy contract")
         bound = _exact(document["command"], {
             "id", "project", "preview_id", "approval_id", "epic_id",
             "planning_version_id", "snapshot_digest", "policy_digest",
@@ -433,6 +437,9 @@ class FileAuthoritySource:
                 except OSError:
                     raise CommandRevalidationError("produced authority generation disappeared") from None
                 if ((current_dir.st_dev, current_dir.st_ino) != (directory.st_dev, directory.st_ino)
+                        or current_dir.st_uid != os.getuid() or stat.S_IMODE(current_dir.st_mode) != 0o700
+                        or not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid()
+                        or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1
                         or (current.st_dev, current.st_ino, current.st_ctime_ns, current.st_mode)
                         != (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mode)
                         or checked_now + (time.monotonic_ns() - started + 999_999) // 1_000_000 >= deadline):

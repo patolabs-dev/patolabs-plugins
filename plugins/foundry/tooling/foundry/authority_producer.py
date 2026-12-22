@@ -211,6 +211,7 @@ def unwrap_snapshot(raw, command, now, current_head):
     sources = raw["sources"]
     if not isinstance(sources, dict) or set(sources) != set(SENSOR_FIELDS) | {"canonical"}:
         raise CommandWorkerError("independent authority source absent")
+    provenance_ids = set()
     for observation in sources.values():
         if (not isinstance(observation, dict)
                 or set(observation) != {"provenance", "observed_at", "valid_until"}
@@ -221,6 +222,9 @@ def unwrap_snapshot(raw, command, now, current_head):
                 or not observation["observed_at"] <= start < end <= observation["valid_until"]
                 or observation["valid_until"] > observation["observed_at"] + MAX_OBSERVATION_AGE_MS):
             raise CommandWorkerError("invalid authority provenance or observation lifetime")
+        if observation["provenance"] in provenance_ids:
+            raise CommandWorkerError("independent authority source identities must be distinct")
+        provenance_ids.add(observation["provenance"])
     return raw["document"]
 
 

@@ -141,3 +141,36 @@ native running event on the new lease and no campaign effect/provider execution.
 
 As for G3, the fixture cannot certify real provider quota, deployment, or a
 permanent production worker. No activation or deployment occurred.
+
+## G5: producer/reader parity and final private-generation validation
+
+The G4 independent review accepted the live DevHub generation check and the
+independent VM recovery. It identified two remaining reader parity gaps: the
+last directory descriptor check did not revalidate owner-private permissions;
+and a produced envelope could contain the historical standalone authority
+contract without the per-invocation quota ceiling. G5 checks the final directory
+owner and `0700` mode, the regular single-link file owner and `0600` mode, and
+rejects a historical body inside a produced envelope. The standalone legacy
+file path remains compatible. Produced source provenance identities must also
+be distinct at the read boundary, as they already are at publication. Tests
+cover loss of directory privacy during the last V1/V2 transport read and
+legacy/duplicate-provenance envelope refusals.
+
+The exact G5 producer and runtime were requalified with the same DevHub merged
+revision `50a82a3b1d7787ddb5e3705ec0d4e059554ada28` and isolated VM harness.
+`plp-433-native-vm-g5-missing.json` and `plp-433-native-vm-g5-revoked.json`
+bind the revised producer and runtime SHA-256 values. The previous generations
+are retained as historical evidence, not relabelled. Both cases again prove
+actual QEMU shutdown and SSH/QMP unreachability, offline consent, natural old
+lease expiry, distinct guest boot ID and same disk, automatic systemd recovery,
+zero appends on refusal, exactly one native running event on the replacement
+lease and no campaign effect/provider execution.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,194 | 12,090 | 11,934 | 0 | 1 |
+| Revoked approval | 41,923 | 12,794 | 12,695 | 0 | 1 |
+
+As before, these disposable fixtures do not qualify real production host
+availability, provider quota, activation or deployment. No real effect was
+executed.
