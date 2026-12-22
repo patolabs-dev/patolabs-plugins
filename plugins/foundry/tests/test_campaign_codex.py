@@ -165,8 +165,8 @@ class CampaignCodexTests(unittest.TestCase):
             self.assert_no_effect(result)
             self.assertEqual(result["reason"], "native_trace_unproven")
 
-    def test_reasoning_tokens_must_be_contained_in_output(self):
-        for reasoning in (0, 3, 99):
+    def test_reasoning_tokens_must_leave_positive_proposal_output(self):
+        for reasoning in (0, 2, 3, 99):
             with self.subTest(reasoning=reasoning):
                 raw = fixture()
                 events = [json.loads(line) for line in raw["trace"].splitlines()]
@@ -174,7 +174,7 @@ class CampaignCodexTests(unittest.TestCase):
                 raw["trace"] = "".join(json.dumps(event) + "\n" for event in events)
                 result = qualify_fixture(raw)
                 self.assert_no_effect(result)
-                if reasoning > 3:
+                if reasoning >= 3:
                     self.assertEqual(result["status"], "blocked")
                     self.assertEqual(result["reason"], "native_trace_unproven")
                 else:
@@ -212,7 +212,7 @@ class CampaignCodexTests(unittest.TestCase):
                 raw["bounds"]["token_ceiling"] = ceiling
                 events = [json.loads(line) for line in raw["trace"].splitlines()]
                 usage = events[-1]["usage"]
-                usage["reasoning_output_tokens"] = 3
+                usage["reasoning_output_tokens"] = 2
                 if writes == "missing":
                     del usage["cache_write_input_tokens"]
                 else:

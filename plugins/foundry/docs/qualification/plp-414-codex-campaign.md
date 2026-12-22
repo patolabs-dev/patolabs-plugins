@@ -18,7 +18,7 @@ and `::_trace`; the executable cases are in `tests/test_campaign_codex.py`.
 For this synthetic quota only, `::_trace` adds input, explicitly reported cache
 writes, and output. Cache reads and reasoning are already included in the native
 input and output totals respectively. Missing or unknown cache writes and
-contradictory usage block, including zero total input/output for a nonempty turn. A reported zero cache write, cache read or reasoning subtotal is valid.
+contradictory usage block, including zero total input/output for a nonempty turn, or no output outside reasoning for a nonempty proposal. A reported zero cache write, cache read or reasoning subtotal is valid.
 
 No paid invocation, provider fallback, tracker write, PR operation, deployment
 or global setting is exposed by this qualifier (`::main` and

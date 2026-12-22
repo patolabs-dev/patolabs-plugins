@@ -95,7 +95,7 @@ def _trace(raw: bytes, expected_id: str | None):
             # an empty total input or output. Zero cache/reasoning is valid.
             or usage["input_tokens"] <= 0 or usage["output_tokens"] <= 0
             or usage["cached_input_tokens"] > usage["input_tokens"]
-            or usage.get("reasoning_output_tokens", 0) > usage["output_tokens"]):
+            or usage.get("reasoning_output_tokens", 0) >= usage["output_tokens"]):
         raise ValueError("usage unavailable")
     # Cache reads and reasoning are already included in the native totals.
     return observed_id, proposal, (
