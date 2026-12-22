@@ -9,6 +9,7 @@ from dataclasses import replace
 import pytest
 
 from foundry.command_worker import (
+    RecipeResumeAuthority,
     CommandRevalidationError,
     CommandJournalEventTransport,
     CommandWorker,
@@ -667,8 +668,10 @@ class FakeClient:
     def append_event(
         self, item, *, event_id, sequence, event_type, occurred_at, lease_id,
         cost_cents, duration_ms, idempotency_key, attempt_id=None, issue_id=None,
-        receipts=None,
+        receipts=None, before_send=None,
     ):
+        if before_send is not None:
+            before_send()
         self.launch_events.append((event_id, sequence, event_type, cost_cents, duration_ms))
         self.event_evidence.append((attempt_id, issue_id, receipts))
         self.item = replace(
@@ -2043,3 +2046,457 @@ def test_restart_reconciles_terminal_effect_after_authority_expiry_without_provi
     assert [event[2:] for event in client.launch_events] == [
         ("accepted", None, None), ("running", None, None), ("completed", 120, 2_000),
     ]
+
+
+def _record_suspended_wake(tmp_path, item, *, phase="effect-proven"):
+    store = ReceiptStore(tmp_path / "receipts.sqlite3")
+    store.record(
+        item, _binding_digest(item), phase, lease_id="old-lease",
+        effect=EffectReceipt(item.id, "paused", DIGEST_A, 0, 0), now_ms=9_000,
+    )
+
+
+class WakeProvider(FakeProvider):
+    """Two distinct phases of an already-engaged provider effect."""
+
+    def resume(self, item, receipt, authorization, *, heartbeat, reconcile_capacity):
+        reconcile_capacity(self.observe(item))
+        self.resumes += 1
+        status = "running" if item.state == "paused" else "completed"
+        return replace(receipt, status=status)
+
+
+def test_targeted_wake_after_restart_confirms_running_before_next_effect(tmp_path):
+    item = command(state="paused")
+    _record_suspended_wake(tmp_path, item)
+    client = FakeClient(item)
+    provider = WakeProvider()
+
+    # Reconstruction uses the same durable receipt store; no wake state in memory.
+    first = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+    retry = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+
+    assert [o.status for o in first] == ["running", "completed"]
+    assert [(o.status, o.detail) for o in retry] == [
+        ("completed", "terminal_observed"),
+    ]
+    assert [event[2] for event in client.launch_events] == ["running", "completed"]
+    assert provider.resumes == 2
+    assert provider.launches == 0
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"state": "pause-requested"}, "wake_not_actionable"),
+    ({"state": "cancel-requested"}, "wake_not_actionable"),
+    ({"state": "unknown"}, "wake_not_actionable"),
+    ({"projection_stale": True}, "wake_not_actionable"),
+    ({"policy_digest": DIGEST_B}, "wake_effect_unproven"),
+    ({"project": "TOOLS"}, "wake_scope_mismatch"),
+    ({"id": "command-2"}, "wake_scope_mismatch"),
+    ({"scheduled_for": 11_000}, "wake_not_due"),
+    ({"lease": CommandLease("lease-2", "worker-2", 30_000, 9_000)}, "wake_lease_held"),
+])
+def test_wake_limits_scope_before_any_claim(tmp_path, changes, reason):
+    item = command(state="paused", scheduled_for=changes.get("scheduled_for"))
+    _record_suspended_wake(tmp_path, item)
+    client = FakeClient(replace(item, **changes))
+    provider = WakeProvider()
+    result = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+    assert [o.detail for o in result] == [reason]
+    assert client.claim_calls == client.heartbeat_calls == provider.resumes == 0
+    assert provider.launches == 0
+
+
+def test_wake_never_starts_an_unproven_effect(tmp_path):
+    item = command(state="paused")
+    client = FakeClient(item)
+    provider = WakeProvider()
+    result = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+    assert [o.detail for o in result] == ["wake_effect_unproven"]
+    assert client.claim_calls == provider.launches == provider.resumes == 0
+
+
+def test_irrelevant_wake_leaves_unchanged_gate_paused(tmp_path):
+    item = command(state="paused")
+    _record_suspended_wake(tmp_path, item)
+    client = FakeClient(item)
+    provider = FakeProvider(resume_result=EffectReceipt(item.id, "paused", DIGEST_A, 0, 0))
+    result = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+    assert [o.status for o in result] == ["paused"]
+    assert client.launch_events == []
+    assert provider.resumes == 1
+    assert provider.launches == 0
+
+
+@pytest.mark.parametrize("stale_readback", [False, True])
+def test_wake_has_no_second_effect_without_running_readback(tmp_path, stale_readback):
+    class GapClient(FakeClient):
+        def get_command(self, command_id):
+            item = super().get_command(command_id)
+            if item.state == "running":
+                if stale_readback:
+                    return replace(item, state="paused")
+                raise DevHubCommandTransportError("GET", "/commands", None, "command_unavailable_service")
+            return item
+
+    item = command(state="paused")
+    _record_suspended_wake(tmp_path, item)
+    client = GapClient(item)
+    provider = WakeProvider()
+    result = worker(tmp_path, client, provider).resume_command(item.project, item.id)
+    assert [o.status for o in result] == ["running", "deferred"]
+    assert [event[2] for event in client.launch_events] == ["running"]
+    assert provider.resumes == 1
+    assert provider.launches == 0
+
+
+def test_lost_wake_falls_back_to_two_normal_scans(tmp_path):
+    item = command(state="paused")
+    _record_suspended_wake(tmp_path, item)
+    client = FakeClient(item)
+    provider = WakeProvider()
+    for expected in ("running", "completed"):
+        assert [o.status for o in worker(tmp_path, client, provider).run_once(item.project)] == [expected]
+    assert provider.resumes == 2
+    assert provider.launches == 0
+
+
+def test_command_worker_cli_wake_uses_unchanged_ledger_and_timestamps(tmp_path, monkeypatch, capsys):
+    from foundry import command_runtime
+
+    item = command(state="paused")
+    state = tmp_path / "command-worker" / item.project
+    state.mkdir(parents=True)
+    _record_suspended_wake(state, item)
+    client = FakeClient(item)
+    provider = WakeProvider()
+    monkeypatch.setattr(command_runtime, "DevHubCommandClient", lambda: client)
+    monkeypatch.setattr(command_runtime, "CampaignCommandEffectProvider", lambda *a, **k: provider)
+    monkeypatch.setattr(command_runtime.time, "time", lambda: 10)
+
+    command_runtime.main([
+        item.project, "--worker-id", "worker-1", "--root", str(tmp_path),
+        "--authority-dir", str(tmp_path), "--state-dir", str(tmp_path),
+        "--resume-command", item.id,
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["wake_started_at"] == payload["wake_observed_at"] == 10_000
+    assert [r["status"] for r in payload["outcomes"]] == ["running", "completed"]
+    assert provider.launches == 0
+
+
+def test_command_worker_cli_rejects_bad_wake_before_opening_state(tmp_path):
+    from foundry import command_runtime
+
+    with pytest.raises(SystemExit) as exc:
+        command_runtime.main([
+            "../OTHER", "--worker-id", "worker-1", "--root", str(tmp_path),
+            "--authority-dir", str(tmp_path), "--state-dir", str(tmp_path),
+            "--resume-command", "command-1",
+        ])
+    assert exc.value.code == 2
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_command_worker_cli_wake_defers_stale_terminal_projection(tmp_path, monkeypatch, capsys):
+    from foundry import command_runtime
+
+    item = command(state="completed", projection_stale=True)
+    client = FakeClient(item)
+    provider = WakeProvider()
+    monkeypatch.setattr(command_runtime, "DevHubCommandClient", lambda: client)
+    monkeypatch.setattr(command_runtime, "CampaignCommandEffectProvider", lambda *a, **k: provider)
+
+    command_runtime.main([
+        item.project, "--worker-id", "worker-1", "--root", str(tmp_path),
+        "--authority-dir", str(tmp_path), "--state-dir", str(tmp_path),
+        "--resume-command", item.id,
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["outcomes"] == [
+        {"command_id": item.id, "status": "deferred", "detail": "wake_not_actionable"},
+    ]
+    assert client.claim_calls == client.heartbeat_calls == provider.resumes == provider.launches == 0
+    assert client.launch_events == []
+
+
+@pytest.mark.parametrize("consent", ["verified", "absent", "wrong_attempt"])
+@pytest.mark.parametrize("delivery", ["wake", "poll"])
+def test_named_recipe_running_uses_exact_existing_attempt(tmp_path, consent, delivery):
+    item = command(state="paused")
+    state = ReceiptStore(tmp_path / "receipts.sqlite3")
+    state.record(
+        item, _binding_digest(item), "effect-proven", lease_id="old-lease",
+        effect=EffectReceipt(item.id, "paused", DIGEST_A, 0, 0, "attempt-existing", 9000),
+        now_ms=9000,
+    )
+    client = FakeClient(item)
+
+    class Provider(WakeProvider):
+        recipe_resume_enabled = True
+
+        def read_recipe_resume_provenance(self, claimed, effect):
+            assert claimed.lease.worker_id == "worker-1"
+            assert effect.attempt_id == "attempt-existing"
+            if consent == "absent":
+                return None
+            return RecipeResumeAuthority(item.id, effect.attempt_id if consent == "verified" else "foreign",
+                                         "DEVHUB-21", claimed.lease.id, claimed.next_event_sequence, 12_000)
+
+    provider = Provider()
+    controller = worker(tmp_path, client, provider)
+    outcomes = (
+        controller.resume_command(item.project, item.id)
+        if delivery == "wake" else controller.run_once(item.project)
+    )
+    if consent == "verified":
+        assert outcomes[0].status == "running"
+        assert client.event_evidence[0] == (
+            "attempt-existing", "DEVHUB-21",
+            dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure")),
+        )
+        assert [e[2] for e in client.launch_events].count("running") == 1
+        assert provider.resumes == (1 if delivery == "wake" else 0)
+    else:
+        assert outcomes[0].status == "paused"
+        assert client.event_evidence == []
+        assert provider.resumes == 0
+    assert provider.launches == 0
+
+
+@pytest.mark.parametrize("mode,has_proof,expected", [
+    ("local-v1", True, "late_terminal_fact_published"),
+    ("local-v1", False, "terminal_evidence_unavailable"),
+    ("named-v2", True, "recipe_mode_unverified"),
+    (None, True, "recipe_mode_unverified"),
+])
+def test_expired_lease_late_terminal_scopes_authority_exception(tmp_path, mode, has_proof, expected):
+    item = command(state="unknown", projection_stale=True,
+                   lease=CommandLease("old-lease", "worker-1", 9000, 8000))
+
+    class Client(FakeClient):
+        def publish_late_terminal(self, command, **payload):
+            assert command == item and payload["lease_id"] == item.lease.id
+            assert payload["attempt_id"] == "attempt-original"
+            self.launch_events.append("historical-fact")
+
+    class Provider(FakeProvider):
+        def preflight_recipe_lease(self, _):
+            return False  # The host authority file no longer exists.
+
+        def late_terminal_local_mode(self, _):
+            return mode == "local-v1"
+
+        def late_terminal_evidence(self, _):
+            assert mode == "local-v1"
+            return True, ({"attempt_id": "attempt-original", "original_closure": {
+                "outcome": {"receipt": {"issued_at": 8500}},
+            }} if has_proof else None)
+
+    c, p = Client(item), Provider()
+    outcomes = worker(tmp_path, c, p).run_once(item.project)
+    assert [outcome.detail for outcome in outcomes] == [expected]
+    assert c.launch_events == (["historical-fact"] if expected == "late_terminal_fact_published" else [])
+    assert c.claim_calls == c.heartbeat_calls == p.launches == p.resumes == 0
+
+
+@pytest.mark.parametrize("scenario", ["receipt_elapsed","authority_rewind","monotonic_elapsed","send_elapsed","legacy_dict"])
+def test_named_running_keeps_proof_live_through_observation_and_actual_dispatch(tmp_path, monkeypatch, scenario):
+    from foundry import merge_boundary
+
+    wall = [10_000]
+    monotonic = [20_000_000_000]
+    monkeypatch.setattr(merge_boundary.time, "monotonic_ns", lambda: monotonic[0])
+    item = command(state="paused", next_event_sequence=4)
+    state = ReceiptStore(tmp_path / "receipts.sqlite3")
+    durable = EffectReceipt(item.id, "paused", DIGEST_A, 0, 0, "existing-attempt", 9_000)
+    state.record(item, _binding_digest(item), "effect-proven", lease_id="old-lease",
+                 effect=durable, now_ms=9_000)
+
+    class Client(FakeClient):
+        def append_event(self, claimed, **kwargs):
+            if scenario == "send_elapsed" and kwargs.get("before_send"):
+                wall[0] += 1_500
+                monotonic[0] += 1_500_000_000
+            return super().append_event(claimed, **kwargs)
+
+    class Provider(WakeProvider):
+        recipe_resume_enabled = True
+
+        def read_recipe_resume_provenance(self, claimed, effect):
+            if scenario == "legacy_dict":
+                return {"command_id": claimed.id, "attempt_id": effect.attempt_id,
+                        "issue_id": "DEVHUB-21", "source": "foundry"}
+            if scenario == "receipt_elapsed":
+                wall[0] += 1_500
+                monotonic[0] += 1_500_000_000
+            elif scenario == "authority_rewind":
+                wall[0] -= 1
+                monotonic[0] += 1_000_000
+            elif scenario == "monotonic_elapsed":
+                wall[0] += 10
+                monotonic[0] += 1_500_000_000
+            return RecipeResumeAuthority(claimed.id, effect.attempt_id, "DEVHUB-21", claimed.lease.id,
+                                         claimed.next_event_sequence, 11_000)
+
+    client = Client(item)
+    provider = Provider()
+    controller = CommandWorker(client, state, provider, worker_id="worker-1",
+                               lease_seconds=60, now_ms=lambda: wall[0])
+    outcome = controller.run_once(item.project)[0]
+    assert outcome.status == "paused"
+    assert outcome.detail == ("named_recipe_not_verified" if scenario == "legacy_dict"
+                              else "named_recipe_authority_expired")
+    assert client.event_evidence == [] and client.launch_events == []
+    assert provider.resumes == provider.launches == 0
+    assert controller.store.get(item.id).effect == durable
+
+
+def test_named_running_http_guard_precedes_open_and_preserves_no_send(monkeypatch):
+    from foundry.command_worker import RecipeResumeExpiredError
+
+    events = []
+    item = command(state="paused", next_event_sequence=4)
+    native = DevHubCommandClient(url="https://devhub.example.test", token="synthetic-local-credential-only")
+    native.authorize_named_recipe_protocol(item)
+
+    class Opener:
+        def open(self, *_args, **_kwargs):
+            pytest.fail("A failed deadline guard must not dispatch the DevHub request")
+
+    def build(*_handlers):
+        events.append("request_ready")
+        return Opener()
+
+    def before_send():
+        assert events == ["request_ready"]
+        events.append("guard_expired")
+        raise RecipeResumeExpiredError()
+
+    monkeypatch.setattr("urllib.request.build_opener", build)
+    with pytest.raises(RecipeResumeExpiredError):
+        native.append_event(item, event_id="event-4", sequence=4, event_type="running",
+                            occurred_at=10_000, lease_id="lease-1", attempt_id="exact-attempt",
+                            issue_id="DEVHUB-21", idempotency_key="exact-event-4",
+                            receipts=dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure")),
+                            before_send=before_send)
+    assert events == ["request_ready", "guard_expired"]
+
+
+@pytest.mark.parametrize("changed", ["none", "head", "review", "pending-ci", "new-ci-fingerprint", "version_only"])
+def test_wake_rechecks_exact_proofs_after_native_receipt_before_running(tmp_path, changed):
+    from dataclasses import dataclass, replace
+    from types import SimpleNamespace
+    from foundry.campaign_coordinator import StepReceipt
+    from foundry.campaign_runtime import FoundryPrimitiveRunner
+    from foundry.devhub_recipe_consent import VerifiedRecipeAuthority
+
+    @dataclass(frozen=True)
+    class CoordinateEnvelope:
+        step: str = "human-gate"
+        effect_id: str = "effect-human"
+
+    item = command(state="paused", next_event_sequence=4)
+    state = ReceiptStore(tmp_path / "receipts.sqlite3")
+    durable = EffectReceipt(item.id, "paused", DIGEST_A, 0, 0, "existing-attempt", 9_000)
+    state.record(item, _binding_digest(item), "effect-proven", lease_id="old-lease",
+                 effect=durable, now_ms=9_000)
+    client = FakeClient(item)
+    actual = FoundryPrimitiveRunner(tmp_path, worktree_directory=tmp_path / "worktrees",
+                                    receipts=None, now_ms=lambda: 10_000)
+    pr = SimpleNamespace(number=1, sha="a"*40, base_sha="b"*40, url="https://example.invalid/pr/1",
+                         state="open", merged=False, head="some-feature", base="main")
+    review = StepReceipt("effect-review", "completed", "c"*64)
+    ci = StepReceipt("effect-ci", "completed", "d"*64)
+    review_proof = (review, pr.number, pr.sha, pr.base_sha)
+    ci_proof = (ci, pr.number, pr.sha, pr.base_sha)
+    reads = []
+    current = {"review": review, "ci": ci, "pr": pr}
+
+    def read_receipt(*_args, **_kwargs):
+        reads.append("receipt")
+        if changed == "head":
+            current["pr"] = SimpleNamespace(**{**vars(pr), "sha": "f"*40})
+        elif changed == "review":
+            current["review"] = replace(review, proof_digest="e"*64)
+        elif changed == "pending-ci":
+            current["ci"] = replace(ci, status="waiting")
+        elif changed == "new-ci-fingerprint":
+            current["ci"] = replace(ci, proof_digest="e"*64)
+        return VerifiedRecipeAuthority("receipt", 12_000, 3)
+
+    def observe_review(_, *, expected_issue_version):
+        assert expected_issue_version == 3
+        if changed == "version_only":
+            reads.append("review")
+            return current["review"], pr, False
+        reads.append("review")
+        return current["review"], pr, True
+
+    def observe_ci(_):
+        reads.append("ci")
+        return current["ci"], pr
+
+    def get_pr(_):
+        reads.append("head")
+        return tmp_path, None, "qa/fixture", current["pr"]
+
+    actual._read_named_authority = read_receipt
+    actual._review_observation = observe_review
+    actual._ci_observation = observe_ci
+    actual._codehost_coordinates = get_pr
+
+    class Provider(WakeProvider):
+        recipe_resume_enabled = True
+
+        def observe(self, command):
+            reads.append("project")
+            return super().observe(command)
+
+        def read_recipe_resume_provenance(self, claimed, effect):
+            deadline = actual._read_named_resume_deadline(
+                CoordinateEnvelope(), pr=pr, review=review_proof, ci=ci_proof,
+            )
+            if deadline is None:
+                return None
+            return RecipeResumeAuthority(claimed.id, effect.attempt_id, "DEVHUB-21",
+                                         claimed.lease.id, claimed.next_event_sequence, deadline)
+
+    provider = Provider()
+    controller = worker(tmp_path, client, provider)
+    outcome = controller.run_once(item.project)[0]
+    assert reads[:reads.index("receipt")][-1:] == ["project"]
+    native = reads[reads.index("receipt"):][:4 if changed in {"none", "head"} else 3]
+    assert native == ["receipt", "review", "ci"] + (["head"] if changed in {"none", "head"} else [])
+    if changed == "none":
+        assert outcome.status == "running"
+        assert [event[2] for event in client.launch_events].count("running") == 1
+    else:
+        assert outcome.status == "paused"
+        assert client.event_evidence == [] and client.launch_events == []
+        assert provider.resumes == provider.launches == 0
+
+
+def test_native_named_pause_serializes_child_attempt_and_empty_receipts(monkeypatch):
+    client = DevHubCommandClient(url="https://devhub.example", token="x" * 24)
+    outbound = []
+    def request(method, path, body=None, **_kwargs):
+        outbound.append(body)
+        return raw_command(state="paused", version=4, next_event_sequence=4)
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(client, "_recipe_capability", lambda _: "devhub-foundry-recipe-mode.v2")
+    empty = dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure"))
+    result = client.append_event(
+        command(state="running"), event_id="event-paused", sequence=3,
+        event_type="paused", occurred_at=100, lease_id="lease-1",
+        attempt_id="attempt-0123456789abcdef01234567", issue_id="DEVHUB-21",
+        receipts=empty, idempotency_key="event-paused-key",
+    )
+    assert result.state == "paused"
+    assert outbound[0]["provenance"] == {
+        "command_id": "command-1", "issue_id": "DEVHUB-21",
+        "attempt_id": "attempt-0123456789abcdef01234567", "source": "foundry",
+    }
+    assert outbound[0]["receipts"] == empty

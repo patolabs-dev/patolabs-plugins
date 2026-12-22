@@ -2028,3 +2028,157 @@ def test_unreadable_issue_is_not_recovered_without_override_port(monkeypatch):
             flags={"--allow-incomplete-ac", "--ac-override-reason=human_confirmed"},
         )
     assert events == []
+
+
+def test_named_boundary_refusal_after_native_ci_never_calls_github(monkeypatch):
+    native = {"state": "review"}
+    pr_url = "https://github.com/acme/demo/pull/12"
+    tracker, posts = _youtrack_transport(monkeypatch, native, pr_url=pr_url)
+    pr = SimpleNamespace(
+        number=12, url=pr_url, sha="a"*40, base_sha="c"*40,
+        head="feat/demo-7", base="main", state="open", merged=False, merge_sha=None,
+    )
+    sequence = []
+    codehost = SimpleNamespace(
+        name="github", resolve_repo=lambda: "acme/demo",
+        get_pr=lambda *_: sequence.append("read") or pr,
+        merge_pr=lambda *_a, **_kw: pytest.fail("No GitHub merge after final consent refusal"),
+    )
+    monkeypatch.setattr(issue.foundry, "tracker", lambda: tracker)
+    monkeypatch.setattr(issue.foundry, "codehost", lambda: codehost)
+    monkeypatch.setattr(write, "issue_binding", lambda *_args: None)
+    monkeypatch.setattr(issue, "_observe_receipt", lambda *_args: None)
+    monkeypatch.setattr(write, "preflight_merge_effect", lambda *_args: sequence.append("preflight"))
+    monkeypatch.setattr(write, "ci_gate", lambda *_args, **_kwargs: sequence.append("ci") or {
+        "passed": True, "waived": False, "total": 1, "pending": [], "failing": [],
+        "native_evidence": {"check_runs": [[1, "build", "completed", "completed", "success"]],
+                            "commit_statuses": []},
+    })
+    monkeypatch.setattr(issue, "git_head", lambda: pr.sha)
+    monkeypatch.setattr(issue, "git_diff", lambda **_kwargs: b"exact-diff")
+    _valid_review_proof(monkeypatch)
+
+    def boundary(**coordinates):
+        assert sequence[-3:] == ["preflight", "read", "ci"]
+        assert "ci" in sequence
+        from foundry.command_worker import _digest
+
+        expected = {"passed": True, "waived": False, "total": 1, "pending": [], "failing": [],
+                    "native_evidence": {"check_runs": [[1, "build", "completed", "completed", "success"]],
+                                        "commit_statuses": []}}
+        assert coordinates == dict(
+            issue="DEMO-7", number=12, head=pr.sha, base=pr.base_sha, url=pr_url,
+            ci_digest=_digest(write.ci_proof_material("effect-ci-1", pr.sha, expected, named=True)),
+            review_digest=_digest(["effect-review", "d" * 64, "all-ac-pass"]),
+        )
+        sequence.append("refused")
+        raise SystemExit("named recipe revoked during native CI")
+
+    with pytest.raises(SystemExit, match="revoked during native CI"):
+        issue.merge("DEMO-7", "12", before_codehost_write=boundary, ci_effect_id="effect-ci-1",
+                    review_effect_id="effect-review")
+    assert sequence[-1] == "refused" and native["state"] == "review" and posts == []
+
+
+@pytest.mark.parametrize("change", ["base", "receipt", "lease", "clock_rollback", "unknown", "diff",
+                                    "review", "ci_fingerprint", "ci_pending", "issue_version"])
+def test_named_merge_refuses_drift_or_elapsed_deadline_during_final_read(monkeypatch, change):
+    from dataclasses import replace
+    from foundry import merge_boundary
+
+    wall = [1_000_000_000]
+    mono = [10_000_000_000]
+    monkeypatch.setattr(merge_boundary.time, "time_ns", lambda: wall[0])
+    monkeypatch.setattr(merge_boundary.time, "monotonic_ns", lambda: mono[0])
+    native = {"state": "review"}
+    events = []
+    pr_url = "https://github.com/acme/demo/pull/12"
+    tracker, posts = _youtrack_transport(monkeypatch, native, pr_url=pr_url)
+    get_issue = tracker.get_issue
+    monkeypatch.setattr(tracker, "get_issue", lambda issue_id: replace(
+        get_issue(issue_id), version=4 if "authority" in events and change == "issue_version" else 3,
+    ))
+    original = SimpleNamespace(
+        number=12, url=pr_url, sha="a" * 40, base_sha="c" * 40,
+        head="feat/demo-7", base="main", state="open", merged=False, merge_sha=None,
+    )
+    reads = 0
+
+    def get_pr(*_args):
+        nonlocal reads
+        reads += 1
+        events.append("read")
+        if "authority" in events:
+            if change == "base":
+                return SimpleNamespace(**{**vars(original), "base_sha": "d" * 40})
+            if change in {"receipt", "lease"}:
+                wall[0] += 100_000_000
+            if change == "clock_rollback":
+                wall[0] -= 50_000_000
+                mono[0] += 10_000_000
+                assert wall[0] < 1_100_000_000 and mono[0] < 10_100_000_000
+        return original
+
+    def merge_pr(*_args, **kwargs):
+        assert events[-1] == "read"
+        assert kwargs["sha"] == original.sha
+        events.append("merge")
+        return SimpleNamespace(merged=True, sha="b" * 40, head=original.head)
+
+    codehost = SimpleNamespace(
+        name="github", resolve_repo=lambda: "acme/demo", get_pr=get_pr,
+        merge_pr=merge_pr, delete_branch=lambda *_args: events.append("delete"),
+    )
+    monkeypatch.setattr(issue.foundry, "tracker", lambda: tracker)
+    monkeypatch.setattr(issue.foundry, "codehost", lambda: codehost)
+    monkeypatch.setattr(write, "issue_binding", lambda *_args: None)
+    monkeypatch.setattr(issue, "_observe_receipt", lambda *_args: None)
+    monkeypatch.setattr(write, "preflight_merge_effect", lambda *_args: events.append("guard"))
+    def ci_gate(*_args, **_kwargs):
+        during_callback = "authority" in events
+        pending = during_callback and change == "ci_pending"
+        changed = during_callback and change == "ci_fingerprint"
+        return {
+            "passed": not pending, "waived": False, "total": 1,
+            "pending": ["build"] if pending else [], "failing": [],
+            "native_evidence": {"check_runs": [[2 if changed else 1, "build", "completed",
+                                                "completed", "success"]], "commit_statuses": []},
+        }
+
+    monkeypatch.setattr(write, "ci_gate", ci_gate)
+    monkeypatch.setattr(issue, "_cleanup_branch", lambda _branch: "linked-worktree")
+    monkeypatch.setattr(issue, "git_head", lambda: original.sha)
+    monkeypatch.setattr(issue, "git_diff", lambda **_kwargs: (
+        b"changed-diff" if "authority" in events and change == "diff" else b"exact-diff"
+    ))
+    _valid_review_proof(monkeypatch)
+    if change == "review":
+        original_review = issue.AcceptanceProofStore.valid_for_merge
+        def reissued_review(store, **coordinates):
+            proof = original_review(store, **coordinates)
+            if "authority" in events:
+                proof["proof_id"] = "f" * 64
+            return proof
+        monkeypatch.setattr(issue.AcceptanceProofStore, "valid_for_merge", reissued_review)
+    def callback(**coordinates):
+        assert coordinates["base"] == original.base_sha
+        events.append("authority")
+        if change != "unknown":
+            return {"deadline_ms": 1100, "monotonic_ns": 10_100_000_000, "issue_version": 3}
+
+    changed_reasons = {
+        "base": "coordonnées GitHub.*changé", "diff": "named review diff or HEAD changed",
+        "review": "named review proof changed", "ci_fingerprint": "named CI fingerprint changed",
+        "issue_version": "named recipe issue version changed",
+        "ci_pending": "named CI identity evidence unavailable or not green",
+    }
+    reason = changed_reasons.get(change, "deadline unavailable or elapsed")
+    with pytest.raises(SystemExit, match=reason):
+        issue.merge("DEMO-7", "12", before_codehost_write=callback, ci_effect_id="effect-ci-1",
+                    review_effect_id="effect-review")
+    if change in {"diff", "review", "ci_fingerprint", "ci_pending", "issue_version", "unknown"}:
+        assert events[-1] == "authority"
+    else:
+        assert events[-2:] == ["authority", "read"]
+    assert "merge" not in events and "delete" not in events
+    assert posts == [] and native["state"] == "review"

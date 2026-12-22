@@ -140,8 +140,8 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
                 )
             selected.append(matches[0])
     try:
-        check_runs = [asdict(check) for check in ch.check_runs(repo, pr.sha)]
-        commit_statuses = [asdict(check) for check in ch.commit_statuses(repo, pr.sha)]
+        check_runs = [dict(name=check.name, status=check.status, conclusion=check.conclusion) for check in ch.check_runs(repo, pr.sha)]
+        commit_statuses = [dict(name=check.name, status=check.status, conclusion=check.conclusion) for check in ch.commit_statuses(repo, pr.sha)]
         ci_expected = ch.ci_expected(repo, pr.sha)
     except RoutingConfigError:
         raise

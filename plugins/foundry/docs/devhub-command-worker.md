@@ -251,3 +251,144 @@ unrecognized ambient credential. Only the pull worker can claim/heartbeat and ap
 command events. The outer campaign identity is atomically journaled before any child
 effect, and every trusted primitive or proposal is journaled under deterministic
 campaign/issue/attempt/work coordinates.
+
+## Réveiller une seule commande après recette
+
+Sur le poste authentifié du développeur (AGENTS.md R6), après le reçu explicite
+de `campaign-gate`, la planification locale peut lancer :
+
+```bash
+python3 tooling/foundry_cli.py command-worker DEVHUB \
+  --worker-id foundry-worker-1 \
+  --root /absolute/trusted/project/root \
+  --authority-dir /absolute/private/authority-snapshots \
+  --resume-command command-123
+```
+
+L’option est un indice de réveil, pas une approbation. `CommandWorker.resume_command`
+ne choisit ni la commande par défaut, ni un ticket, ni une branche : il exige l’ID
+exact du projet et le reçu local `effect-proven` lié à son empreinte approuvée.
+Le worker réutilise `CommandWorker._execute` et les garde-fous du fournisseur ; ni
+le corps d’un signal, ni une projection étrangère, ni la seule présence d’un
+identifiant ne peuvent enregistrer une validation humaine. La recette reste liée
+aux preuves de revue et CI et au HEAD courant (`FoundryPrimitiveRunner.human_gate`,
+`FoundryPrimitiveRunner.merge_issue`).
+
+Le réveil fait au plus deux passes pour cet effet : une passe sur `paused`, qui peut
+publier le fait `running`, puis une seconde seulement si un nouveau GET confirme
+`running` sur la même commande. Timeout du readback, pause, résultat ambigu ou bail
+tenu par un autre worker n’autorisent pas une seconde passe. Un rejeu terminal
+observe seulement la clôture. Sans l’option, le scan borné intact
+(`CommandWorker.run_once`) reste le filet en cas de perte du signal.
+
+La sortie JSON ciblée comporte `wake_started_at`, `wake_observed_at` (millisecondes
+UTC) et `outcomes` (`command_runtime.main`). Le délai de reprise se mesure entre
+l’événement du reçu humain et le fait `running` du journal DevHub ; ne pas mesurer
+le délai à partir de la seule fin du processus, qui peut inclure la CI ou d’autres
+étapes. La commande ne fournit ni service de notification ni hôte permanent. Si
+le Mac est indisponible, la preuve et la commande restent en attente jusqu’au
+retour du worker qualifié, ou d’un autre hôte explicitement qualifié pour cet
+exécuteur ; un objectif de deux minutes hors CI doit être validé sur ce dernier
+trajet, pas déduit du test local.
+
+Essai synthétique de l’entrée de commande et du redémarrage du worker :
+`tests/test_devhub_command_worker.py::test_command_worker_cli_wake_uses_unchanged_ledger_and_timestamps`
+et `::test_targeted_wake_after_restart_confirms_running_before_next_effect`.
+Aucun runner réel ni déploiement n’est invoqué par ces essais.
+
+### Recette DevHub nominative (opt-in)
+
+La reprise DevHub nominative exige soit `foundry-command-authority.v4`, soit un
+snapshot hôte v3 déjà valide enrichi en mémoire via le sidecar DevHub canonique
+actif ; aucun fichier v4 n'est fabriqué ni réécrit. Les deux digests (aperçu
+natif et sidecar) sont recoupés et le sidecar doit porter la carte approuvée
+`recipe_testers` explicite `human:<uuid>` pour chaque ticket. Sans cette
+autorité, aucune reprise nominative ni recours au gate local. Le workflow local et les plans antérieurs
+ne changent pas. Le mode natif immuable est relu avant le bail, indépendamment
+de la validité courante du sidecar. Un worker ancien ne peut pas acquérir ou
+étendre un bail nommé. Un mode inconnu, ou un v3 que le sidecar actif ne
+permet pas d'enrichir, bloque avant le bail. Une ancienne identité collective ne permet aucune conversion. Le choix ou la confirmation du destinataire doit
+être visible avant approbation ; le worker ne choisit jamais le testeur.
+
+Sous bail courant, le worker peut publier une demande pour l'unique gate
+humain en attente, après vérification indépendante des preuves de revue et CI
+de la PR exacte, du HEAD et de l'ancien effet suspendu. L'affectation
+authentifiée scoped DevHub doit confirmer les coordonnées déjà approuvées,
+notamment la version de commande et la séquence de pause. La publication ne
+constitue pas une approbation. Un signal ne transporte ni verdict ni acteur
+et peut être perdu : le scan borné reste valable. Une lecture séparée de la
+demande et du reçu canonique, sous le même bail et avec revalidation des
+preuves, est exigée pour reconnaître running, consommer le gate ou fusionner.
+Le reçu n'est jamais importé dans le registre d'approbations locales V1.
+
+Le fonctionnement nécessite le contrat et l'activation DevHub correspondants,
+un aperçu v4 nominatif réellement approuvé et des preuves de test du parcours.
+Les tests QA jetables utilisent une composition aval inerte ; ne pas assimiler
+ces résultats à l'activation ou à une recette de production.
+
+Ordre de déploiement : publier d'abord un DevHub compatible avec la lecture
+du mode et conserver le flag nominatif à OFF. Vérifier qu'une commande
+historique est toujours `local-v1` et qu'un mode inconnu ou un ancien DevHub
+qui répond 404 bloque les nouveaux workers (sans fallback). Publier ensuite
+Foundry. N'activer le mode V2 qu'après validation explicite du parcours,
+y compris rejet de claim, heartbeat et écriture par un runtime ancien.
+
+For named V2 merges, the CI approval digest uses `foundry-named-ci.v1`.
+It binds the native Check Run and legacy Commit Status identities and states
+observed by the merge gate, grouped by source and sorted by provider ID.
+Missing native identity evidence cannot authorize a named merge. Before dispatch
+the native gate observes those same sources again; different identities are a
+different proof even when both verdicts are green. The named human gate rechecks
+those proofs, PR coordinates and the receipt’s exact issue version after receipt
+lookup. The review proof and version come from the same native issue read
+(`campaign_runtime.py::_review_observation`). The targeted wake uses that same
+check before returning consent provenance; the merge child independently compares
+the version with its final tracker read (`issue.py::merge`). It retains the verified
+receipt deadline and checks wall and monotonic time immediately before writing
+and before committing the local receipt (`campaign_runtime.py::human_gate`,
+`CampaignEffectStore.record`). This does not make remote revocation and local
+SQLite commit atomic. After the authorization callback
+the worker re-reads the exact PR URL, HEAD, base and state before the write.
+GitHub's expected-SHA merge request is atomic for HEAD only: GitHub does not expose
+an expected-base CAS parameter, so a change after the final read is inherently not
+covered by that separate check. Local V1 digests and approval paths are unchanged.
+
+The parent hands the named merge subprocess the immutable receipt
+`issue_version` and the earliest verified expiry
+of the host observation, native preview, local approval, named plan, immutable
+recipe receipt and active lease bounds, plus a monotonic bound, over its
+private one-shot socket. The child compares that version with its final tracker
+read even if the body and HEAD are unchanged (`issue.py::merge`). It checks
+both clocks immediately after the final
+PR read and will not request a merge if either deadline has elapsed or is unknown.
+Only an explicit pre-write refusal from that same inherited peer may move the
+exact in-flight intent back to a safe pre-dispatch state in the durable ledger.
+Restart can revalidate that same intent; no success or continued authorization
+is inferred. A missing report, crash before the durable transition or any
+uncertain codehost response retains the dispatch marker for observation only.
+This bounds the local decision to send the request; it cannot make revocation,
+GitHub base changes, or GitHub processing atomic across services.
+
+A named human-gate pause emits native event provenance for the child issue
+and the already persisted command attempt, with empty receipt slots. It reads
+the exact waiting proof in both local journals
+(`campaign_runtime.py::_named_waiting_checkpoint`); a missing or ambiguous
+checkpoint cannot supply that provenance, and a candidate request is not its
+source. Generic and V1 pauses do not add named provenance.
+
+The scoped service publication and reads of named requests/receipts send
+`X-DevHub-Recipe-Lease` with the exact current opaque lease identifier. It is not
+a bearer credential and does not replace the independently authenticated scoped
+service. V1, mode, sidecar and assignment reads do not send this header.
+If DevHub has already projected a new pause generation, a receipt from the
+old sequence is not reusable. The case is safely resumable only after fresh
+canonical verification for the exact current candidate and pause.
+
+Clock bounds for named decisions are sampled before and after authority reads;
+the earliest wall-derived monotonic deadline wins, and an observed clock
+rewind refuses dispatch. Resume proof retains command, attempt, issue, exact
+lease and pause sequence plus the earliest verified expiry. After re-reading
+project authority, Foundry checks the same proof under the lease lock and
+again at transport dispatch for the `running` event. In case of expiry or
+drift, it emits no event and preserves the exact waiting journal; DevHub
+independently checks the current receipt when accepting an event.

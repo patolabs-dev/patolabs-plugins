@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Mapping, Protocol
 
 from foundry.escalation import review_verdict_is_failed_attempt
+from foundry.merge_boundary import KnownMergeNotDispatched
 from foundry.routing import LEVELS, RoutingConfigError
 
 
@@ -2657,6 +2658,33 @@ class CampaignStore:
                 raise CampaignError("frontière de dispatch merge perdue")
             connection.commit()
 
+    def record_merge_not_dispatched(self, envelope: EffectEnvelope, owner: str) -> None:
+        """CAS the exact intent after an explicit trusted pre-write refusal.
+
+        If the parent died before this write or another owner took over, the
+        dispatch marker stays set and only read-only reconciliation is allowed.
+        """
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = connection.execute(
+                """UPDATE campaign_issues SET state = 'merge-pre-dispatch-refused',
+                    merge_dispatch_started = 0 WHERE campaign_id = ? AND issue_id = ?
+                    AND attempt = ? AND next_step = 'merge' AND state = 'merge-dispatch-started'
+                    AND merge_dispatch_started = 1 AND engaged_merge = 0
+                    AND EXISTS (SELECT 1 FROM campaign_effects e WHERE e.campaign_id = ?
+                        AND e.issue_id = ? AND e.attempt = ? AND e.step = 'merge'
+                        AND e.effect_id = ? AND e.status = 'intent')
+                    AND EXISTS (SELECT 1 FROM campaigns c WHERE c.campaign_id = ?
+                        AND c.lease_id = ? AND c.lease_owner = ?)""",
+                (envelope.campaign_id, envelope.issue_id, envelope.attempt,
+                 envelope.campaign_id, envelope.issue_id, envelope.attempt, envelope.effect_id,
+                 envelope.campaign_id, envelope.lease_id, owner),
+            ).rowcount
+            if updated != 1:
+                connection.rollback()
+                raise CampaignError("frontière merge sans dispatch non confirmée")
+            connection.commit()
+
     def reserve_budget(
         self, spec: CampaignSpec, issue_id: str, attempt: int, ceiling: int, *,
         observed_remaining: int, now_ms: int,
@@ -4128,7 +4156,7 @@ class CampaignCoordinator:
             envelope, selected_tier=None, cost_ceiling=0,
         )
 
-        def prepare_effect(*, observe_engaged_merge: bool = False) -> None:
+        def prepare_effect(*, observe_engaged_merge: bool = False) -> CampaignObservation | None:
             # The durable intent is not authority to dispatch.  Re-read human
             # control and all Foundry-owned authority after it exists and directly
             # before either a first call or a recovery call that may mutate.
@@ -4137,20 +4165,34 @@ class CampaignCoordinator:
             )
             self._lease(spec)
             if not (recovering_engaged_merge and observe_engaged_merge):
-                self._observe(spec)
+                return self._observe(spec)
+            return None
 
-        def engage_merge() -> None:
+        def engage_merge(final_authority: Callable[[], int] | None = None) -> int | None:
             nonlocal engaged
             if step != "merge" or engaged:
                 raise CampaignError("engagement merge contradictoire")
             # Called by the trusted pipeline at the irreversible merge dispatch
             # boundary, after its gate/PR preflight.  A control observed here wins
             # and leaves the intent explicitly not engaged.
-            prepare_effect()
+            observation = prepare_effect()
+            deadline = None
+            if final_authority is not None:
+                consent_deadline = final_authority()
+                # Production observation.expires_at is the exact minimum of
+                # native preview and local approval; validate all live bounds.
+                if (observation is None or type(consent_deadline) is not int
+                        or type(self._lease_expires_at) is not int):
+                    raise CampaignRevalidationError("merge_authority_deadline_unavailable")
+                deadline = min(consent_deadline, observation.valid_until,
+                               observation.expires_at, spec.expires_at, self._lease_expires_at)
+                if deadline <= self.now_ms():
+                    raise CampaignRevalidationError("merge_authority_expired")
             self.store.mark_merge_dispatch_started(
                 spec.campaign_id, issue_id, attempt,
             )
             engaged = True
+            return deadline
 
         def resolve_effect() -> StepReceipt | None:
             prepare_effect(observe_engaged_merge=engaged)
@@ -4172,28 +4214,34 @@ class CampaignCoordinator:
                 return receipt
             return getattr(self.pipeline, method_name)(envelope)
 
-        if row[2] == "intent":
-            # A fresh intent proves no provider call has started, so resolution is
-            # both unnecessary and unsafe: production resolution may re-enter a
-            # mutating Foundry primitive.  Recovered intents must instead resolve
-            # the same identity and may never be blindly launched.
-            if created:
-                receipt = perform_effect()
+        try:
+            if row[2] == "intent":
+                # A fresh intent proves no provider call has started, so resolution is
+                # both unnecessary and unsafe: production resolution may re-enter a
+                # mutating Foundry primitive.  Recovered intents must instead resolve
+                # the same identity and may never be blindly launched.
+                if created:
+                    receipt = perform_effect()
+                else:
+                    resolved = resolve_effect()
+                    if resolved is None:
+                        return StepReceipt(
+                            envelope.effect_id, "unknown",
+                            _digest([envelope.effect_id, "unknown"]),
+                        )
+                    receipt = resolved
             else:
-                resolved = resolve_effect()
-                if resolved is None:
-                    return StepReceipt(
-                        envelope.effect_id, "unknown",
-                        _digest([envelope.effect_id, "unknown"]),
-                    )
-                receipt = resolved
-        else:
-            prior = StepReceipt(row[0], row[2], row[3])
-            if prior.status == "completed":
-                return prior
-            receipt = resolve_effect()
-            if receipt is None:
-                return prior
+                prior = StepReceipt(row[0], row[2], row[3])
+                if prior.status == "completed":
+                    return prior
+                receipt = resolve_effect()
+                if receipt is None:
+                    return prior
+        except KnownMergeNotDispatched:
+            if step != "merge" or not engaged:
+                raise
+            self.store.record_merge_not_dispatched(envelope, self.owner_id)
+            raise CampaignRevalidationError("named_merge_certainly_unsent") from None
         if not isinstance(receipt, StepReceipt) or receipt.effect_id != envelope.effect_id:
             raise CampaignError("reçu pipeline contradictoire")
         self.store.finish_effect(

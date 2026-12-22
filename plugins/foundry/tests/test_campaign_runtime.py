@@ -4192,3 +4192,335 @@ def test_campaign_runtime_rejects_untranslated_claude_model_before_state(tmp_pat
             object(), root=tmp_path, state_directory=state, owner_id="owner-1",
         )
     assert not state.exists()
+
+
+@pytest.mark.parametrize("failure_point", ["slow_ci", "dispatch", "revoked", "head_drift", "ci_drift", "review_drift"])
+def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypatch, failure_point):
+    from foundry import write
+    from foundry.devhub_recipe_consent import DevHubConsentPort
+
+    events = []
+    clock = [10_000]
+    initial_ci = {"passed": True, "pending": [], "failing": [], "total": 1, "waived": False}
+    initial_ci["native_evidence"] = {
+        "check_runs": [(1, "build", "completed", "completed", "success")],
+        "commit_statuses": [(3, "legacy", "success", "completed", "success")],
+    }
+    approved_ci_digest = _digest(
+        write.ci_proof_material("effect-ci-12345678", HEAD, initial_ci, named=True)
+    )
+
+    class MergeReceipts:
+        def coordinates(self, _campaign_id, _issue_id, _attempt, step):
+            return StepReceipt(f"effect-{step}-12345678", "completed",
+                               approved_ci_digest if step == "ci" else DIGEST_A), 7, HEAD, BASE
+
+        def record(self, *_args, **_kwargs):
+            pytest.fail("No merge receipt may be recorded after revocation or expiry")
+
+    def live(_local):
+        events.append("live")
+        return ({}, {}) if clock[0] < 11_000 else None
+
+    # This injectable test seam returns the verdict of validated transport at its read point.
+    class TimedPort(DevHubConsentPort):
+        def read_authority(self, *, now_ms, **_local):
+            return "valid-before-deadline" if live(_local) is not None and now_ms < 11_000 else None
+
+    runner = FoundryPrimitiveRunner(
+        tmp_path, worktree_directory=tmp_path / "worktrees", receipts=MergeReceipts(),
+        now_ms=lambda: clock[0], attempt_id="attempt-42", devhub_consent=TimedPort(live),
+    )
+    pr = SimpleNamespace(number=7, sha=HEAD, base_sha=BASE, url="https://example.invalid/pr/7")
+    runner._codehost_coordinates = lambda _: (tmp_path, object(), "owner/repo", pr)
+    runner._review_observation = lambda _: (
+        StepReceipt("effect-review-12345678", "completed", DIGEST_A), pr, True,
+    )
+
+    def read_ci(_):
+        if failure_point == "slow_ci":
+            clock[0] = 11_000
+        return StepReceipt("effect-ci-12345678", "completed", approved_ci_digest), pr
+
+    runner._ci_observation = read_ci
+
+    import os
+    from foundry import issue, merge_boundary
+
+    runner.worktree = lambda *_: tmp_path
+
+    def child_merge(issue_id, number, *, before_codehost_write, ci_effect_id, review_effect_id):
+        if failure_point in {"dispatch", "revoked"}:
+            clock[0] = 11_000
+        native_ci = dict(initial_ci)
+        if failure_point == "ci_drift":
+            native_ci["native_evidence"] = {
+                **initial_ci["native_evidence"],
+                "check_runs": [(2, "build", "completed", "completed", "success")],
+            }
+        assert initial_ci["passed"] and native_ci["passed"]
+        before_codehost_write(
+            issue=issue_id, number=int(number),
+            head="9" * 40 if failure_point == "head_drift" else pr.sha,
+            base=pr.base_sha, url=pr.url,
+            ci_digest=_digest(write.ci_proof_material(ci_effect_id, pr.sha, native_ci, named=True)),
+            review_digest=DIGEST_B if failure_point == "review_drift" else DIGEST_A,
+        )
+        pytest.fail("GitHub write must be unreachable after revoked consent or HEAD drift")
+
+    def child(argv, **kwargs):
+        assert argv[1:4] == ["-I", "-S", str(runner.tooling_root / "foundry" / "merge_boundary.py")]
+        assert kwargs["pass_fds"] == (int(argv[-2]),)
+        with pytest.raises(SystemExit, match="named merge boundary refused"):
+            merge_boundary.main([argv[-5], argv[-4], argv[-3], str(os.dup(int(argv[-2]))), argv[-1]])
+        raise RuntimeError("simulated unsuccessful trusted subprocess")
+
+    monkeypatch.setattr(issue, "merge", child_merge)
+    runner._run = child
+    envelope = EffectEnvelope(
+        "campaign-1", "command-1", "DEVHUB", "DEVHUB-20", "DEVHUB-21", 1,
+        "merge", "effect-merge-12345678", "work-merge-12345678", "lease-1",
+        20_000, DIGEST_A, DIGEST_B, DIGEST_C, None, 0,
+    )
+    def engage(final_authority):
+        final_authority()
+        pytest.fail("Do not mark an effect after expiry or changed coordinates")
+
+    expected = {"head_drift": "merge_recipe_coordinates_changed",
+                "ci_drift": "merge_recipe_ci_changed",
+                "review_drift": "merge_recipe_review_changed"}.get(failure_point, "human_gate_expired")
+    with pytest.raises(CampaignRevalidationError, match=expected):
+        runner.merge_issue(envelope, engage=engage)
+    assert events == (["live"] if failure_point in {"slow_ci", "head_drift", "ci_drift", "review_drift"} else ["live", "live"])
+
+
+@pytest.mark.parametrize("source", ["check_runs", "commit_statuses"])
+def test_named_ci_material_binds_both_native_sources(source):
+    from foundry import write
+    from foundry.models import Check
+
+    rows = {
+        "check_runs": [Check("check", "completed", "success", 1, "completed")],
+        "commit_statuses": [Check("legacy", "completed", "success", 1, "success")],
+    }
+    host = SimpleNamespace(**{key: lambda *_, key=key: rows[key] for key in rows})
+
+    def observed(*, named=True):
+        verdict = write.ci_gate(host, "acme/demo", HEAD, named=named)
+        return write.ci_proof_material("effect-ci-1", HEAD, verdict, named=named)
+
+    original = observed()
+    legacy = observed(named=False)
+    before = rows[source][0]
+    rows[source] = [replace(before, native_id=2)]
+    assert observed()["passed"] and observed() != original
+    assert observed(named=False) == legacy
+    rows[source] = [replace(before, native_id=None)]
+    with pytest.raises(ValueError, match="identity evidence unavailable"):
+        observed()
+
+
+def test_named_merge_boundary_launches_installed_code_in_real_isolated_python(tmp_path, monkeypatch):
+    import shutil
+    import sys
+    from pathlib import Path
+
+    from foundry import merge_boundary
+
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    injected = tmp_path / "ambient-pythonpath"
+    injected.mkdir()
+    marker = tmp_path / "untrusted-import"
+    shadow = f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+    for location in (candidate, injected):
+        package = location / "foundry"
+        package.mkdir()
+        (package / "__init__.py").write_text(shadow)
+        (package / "merge_boundary.py").write_text(shadow)
+        (location / "sitecustomize.py").write_text(shadow)
+        (location / "json.py").write_text(shadow)
+    monkeypatch.setenv("PYTHONPATH", str(injected))
+    monkeypatch.setenv("PYTHONSTARTUP", str(injected / "sitecustomize.py"))
+    monkeypatch.setenv("PATH", f".:{candidate}:/usr/bin:/bin")
+
+    runtime = FoundryPrimitiveRunner(
+        tmp_path, worktree_directory=tmp_path / "worktrees", receipts=None,
+    )
+    monkeypatch.setattr(runtime, "worktree", lambda *_args: candidate)
+
+    # Real installed imports under the entrypoint flags; invalid descriptor
+    # stops the CLI without any tracker/CI/code-host operation.
+    actual = runtime.tooling_root / "foundry" / "merge_boundary.py"
+    smoke = subprocess.run(
+        [sys.executable, "-I", "-S", str(actual), "effect-review", "APP-2", "1", "0", "effect-ci-boundary"],
+        cwd=candidate, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert smoke.returncode == 1
+    assert smoke.stderr.strip() == "named merge boundary unavailable"
+    assert not marker.exists()
+
+    # Real bridge subprocess + inherited socket, replacing the downstream
+    # issue only in the trusted disposable installed tree (no code-host call).
+    installed = tmp_path / "installed"
+    package = installed / "foundry"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    shutil.copyfile(merge_boundary.__file__, package / "merge_boundary.py")
+    (package / "issue.py").write_text(
+        "import os, sys\n"
+        "from foundry.merge_boundary import BoundaryRefused\n"
+        "def merge(issue, number, *, before_codehost_write, ci_effect_id, review_effect_id):\n"
+        f"    assert os.getcwd() == {str(candidate.resolve())!r}\n"
+        "    assert sys.flags.isolated and sys.flags.no_site\n"
+        "    assert not any(key.startswith('PYTHON') for key in os.environ)\n"
+        "    assert os.environ['PATH'] == '/usr/bin:/bin'\n"
+        "    before_codehost_write(issue=issue, number=int(number), ci=ci_effect_id)\n"
+        "    raise BoundaryRefused('safe disposable pre-dispatch stop')\n"
+    )
+    runtime.tooling_root = Path(installed.resolve())
+    envelope = EffectEnvelope(
+        "campaign-1", "command-1", "DEVHUB", "DEVHUB-20", "DEVHUB-21", 1,
+        "merge", "effect-merge-12345678", "work-merge-12345678", "lease-1",
+        20_000, DIGEST_A, DIGEST_B, DIGEST_C, None, 0,
+    )
+    observed = []
+
+    def authorize(coordinates):
+        observed.append(coordinates)
+        return time.time_ns() // 1_000_000 + 5_000, 3
+
+    with pytest.raises(merge_boundary.KnownMergeNotDispatched):
+        runtime._issue_command(
+            envelope, "merge", "7", merge_boundary_check=authorize,
+            ci_effect_id="effect-ci-boundary", review_effect_id="effect-review",
+        )
+    assert observed == [{"issue": "DEVHUB-21", "number": 7, "ci": "effect-ci-boundary"}]
+    assert not marker.exists()
+
+    # PATH="" would search cwd, so the intersection cannot be empty.
+    monkeypatch.setenv("PATH", f".:{candidate}")
+    with pytest.raises(CampaignRevalidationError, match="merge_recipe_boundary_unavailable"):
+        runtime._issue_command(
+            envelope, "merge", "7", merge_boundary_check=lambda *_: pytest.fail("child started"),
+            ci_effect_id="effect-ci-boundary", review_effect_id="effect-review",
+        )
+
+
+@pytest.mark.parametrize("drift", [
+    "none", "head", "review", "same_sha_ci_pending", "receipt_time", "review_time",
+    "ci_time", "pr_time", "journal_time", "commit_time", "clock_rollback", "version_only",
+])
+def test_named_human_gate_revalidates_after_receipt_read(tmp_path, monkeypatch, drift):
+    from foundry.devhub_recipe_consent import VerifiedRecipeAuthority
+
+    receipt_read = False
+    clock = [10_000]
+    pr = SimpleNamespace(number=7, sha=HEAD, base_sha=BASE,
+                         url="https://example.invalid/pr/7", state="open", merged=False,
+                         head="feat", base="main")
+    review = StepReceipt("effect-review-1234", "completed", DIGEST_A)
+    ci = StepReceipt("effect-ci-123456", "completed", DIGEST_B)
+
+    def advance(point):
+        if receipt_read and drift == point:
+            clock[0] = 9_999 if point == "clock_rollback" else 11_000
+
+    store = CampaignEffectStore(tmp_path / "receipt.sqlite")
+    monkeypatch.setattr(store, "coordinates", lambda *_args:
+                        (review if _args[-1] == "review" else ci, 7, HEAD, BASE))
+    record = store.record
+
+    def record_at_boundary(*args, **kwargs):
+        check = kwargs.get("check_before_persist")
+        if check is not None:
+            call_count = 0
+
+            def check_in_transaction():
+                nonlocal call_count
+                call_count += 1
+                advance("journal_time" if call_count == 1 else "commit_time")
+                return check()
+
+            kwargs["check_before_persist"] = check_in_transaction
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(store, "record", record_at_boundary)
+
+    def read_authority(**_kwargs):
+        nonlocal receipt_read
+        receipt_read = True
+        advance("receipt_time")
+        advance("clock_rollback")
+        return VerifiedRecipeAuthority("accepted", 11_000, 3)
+
+    runner = FoundryPrimitiveRunner(
+        tmp_path, worktree_directory=tmp_path / "worktrees", receipts=store,
+        now_ms=lambda: clock[0], attempt_id="attempt-42",
+        devhub_consent=SimpleNamespace(read_verified_authority=read_authority),
+    )
+
+    native_review = runner._review_observation
+    monkeypatch.setattr("foundry.campaign_runtime.git_head", lambda _: HEAD)
+
+    def get_issue(issue_id):
+        return SimpleNamespace(id=issue_id, body="same", version=4 if receipt_read else 3)
+
+    monkeypatch.setattr("foundry.campaign_runtime.foundry.tracker",
+                        lambda: SimpleNamespace(get_issue=get_issue))
+
+    def read_review(envelope, *, expected_issue_version=None):
+        if receipt_read and drift == "version_only":
+            assert expected_issue_version == 3
+            return native_review(envelope, expected_issue_version=expected_issue_version)
+        advance("review_time")
+        current = replace(review, proof_digest=DIGEST_C) if receipt_read and drift == "review" else review
+        return current, pr, True
+
+    def read_ci(_):
+        advance("ci_time")
+        current = (replace(ci, status="waiting", proof_digest=DIGEST_C)
+                   if receipt_read and drift == "same_sha_ci_pending" else ci)
+        return current, pr
+
+    def read_pr(_):
+        advance("pr_time")
+        current = (SimpleNamespace(**{**vars(pr), "sha": "9" * 40})
+                   if receipt_read and drift == "head" else pr)
+        return tmp_path, object(), "owner/repo", current
+
+    runner._review_observation = read_review
+    runner._ci_observation = read_ci
+    runner._codehost_coordinates = read_pr
+    envelope = EffectEnvelope(
+        "campaign-1", "command-1", "DEVHUB", "DEVHUB-20", "DEVHUB-21", 1,
+        "human-gate", "effect-human-1234", "work-human-1234", "lease-1",
+        20_000, DIGEST_A, DIGEST_B, DIGEST_C, None, 0,
+    )
+    receipt = runner.human_gate(envelope)
+    assert receipt_read
+    assert receipt.status == ("completed" if drift == "none" else "waiting")
+    with store._connect() as connection:
+        assert connection.execute(
+            "SELECT status FROM primitive_receipts WHERE effect_id = ?", (envelope.effect_id,),
+        ).fetchone() == (receipt.status,)
+
+
+def test_named_pause_uses_only_exact_durable_checkpoint(monkeypatch):
+    provider = object.__new__(CampaignCommandEffectProvider)
+    command = SimpleNamespace(id="command-1")
+    effect = SimpleNamespace(status="paused", effect_id=command.id, attempt_id="durable-attempt")
+    monkeypatch.setattr(provider, "requires_named_resume", lambda _: True)
+    monkeypatch.setattr(provider, "_persisted_attempt_id", lambda _: "durable-attempt")
+    monkeypatch.setattr(provider, "_named_waiting_checkpoint", lambda _: (None, "DEVHUB-21", 2, "gate", "binding"))
+    evidence = provider.verified_named_pause_evidence(command, effect)
+    assert evidence["issue_id"] == "DEVHUB-21"
+    assert evidence["attempt_id"] == "durable-attempt"
+    assert all(value is None for value in evidence["receipts"].values())
+    with pytest.raises(CommandWorkerError, match="provenance"):
+        provider.verified_named_pause_evidence(command, SimpleNamespace(
+            status="paused", effect_id=command.id, attempt_id="another-attempt",
+        ))
+    monkeypatch.setattr(provider, "_named_waiting_checkpoint", lambda _: None)
+    with pytest.raises(CommandWorkerError, match="provenance"):
+        provider.verified_named_pause_evidence(command, effect)

@@ -16,11 +16,12 @@ import subprocess
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Sequence
 
 from foundry import config, registry
+from foundry.devhub_recipe_consent import ACTOR, RecipeConsentHttpReader, verified_recipe_plan
 from foundry.campaign_coordinator import LEGACY_F89_CAMPAIGN_ID
 from foundry.campaign_runtime import CampaignCommandEffectProvider
 from foundry.command_worker import (
@@ -58,6 +59,7 @@ from foundry.routing_facades import (
 
 
 AUTHORITY_CONTRACT = "foundry-command-authority.v3"
+RECIPE_AUTHORITY_CONTRACT = "foundry-command-authority.v4"
 LEGACY_AUTHORITY_CONTRACT = "foundry-command-authority.v2"
 MAX_AUTHORITY_BYTES = 64 * 1024
 MAX_RUNTIME_OUTPUT_BYTES = 2 * 1024 * 1024
@@ -88,6 +90,9 @@ class RuntimeAuthority:
     waves: tuple[tuple[str, ...], ...]
     blockers: tuple[str, ...]
     acceptance_mapping: tuple[tuple[str, str, str], ...] = ()
+    recipe_testers: tuple[tuple[str, str], ...] | None = None
+    recipe_plan_digest: str | None = None
+    native_plan_digest: str | None = None
 
 
 def _exact(value: object, keys: set[str], where: str) -> dict:
@@ -145,12 +150,13 @@ class FileAuthoritySource:
             raw = json.loads(raw_bytes.decode("utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
             raise CommandWorkerError("observation d'autorité Foundry invalide") from None
-        document = _exact(
-            raw, {"contract", "command", "preview", "approval", "policy", "local"},
-            "racine",
-        )
+        recipe_authority = isinstance(raw, dict) and raw.get("contract") == RECIPE_AUTHORITY_CONTRACT
+        fields = {"contract", "command", "preview", "approval", "policy", "local"}
+        if recipe_authority:
+            fields.add("recipe_plan")
+        document = _exact(raw, fields, "racine")
         if document["contract"] not in {
-            AUTHORITY_CONTRACT, LEGACY_AUTHORITY_CONTRACT,
+            AUTHORITY_CONTRACT, LEGACY_AUTHORITY_CONTRACT, RECIPE_AUTHORITY_CONTRACT,
         }:
             raise CommandWorkerError("contrat d'autorité Foundry inconnu")
         legacy_authority = document["contract"] == LEGACY_AUTHORITY_CONTRACT
@@ -192,9 +198,7 @@ class FileAuthoritySource:
         legacy_plan_keys = {"waves", "blockers", "required_gates"}
         mapped_plan_keys = legacy_plan_keys | {"acceptance_mapping"}
         if (not isinstance(raw_plan, dict)
-                or frozenset(raw_plan) not in {
-                    frozenset(legacy_plan_keys), frozenset(mapped_plan_keys),
-                }
+                or frozenset(raw_plan) not in {frozenset(legacy_plan_keys), frozenset(mapped_plan_keys)}
                 or (frozenset(raw_plan) == frozenset(legacy_plan_keys)
                     and command.id != LEGACY_F89_CAMPAIGN_ID)):
             raise CommandWorkerError("autorité locale plan invalide")
@@ -249,6 +253,20 @@ class FileAuthoritySource:
             acceptance_mapping.append((criterion_id, criterion_digest, issue_id))
         if acceptance_mapping and mapped_children != seen:
             raise CommandWorkerError("mapping AC approuvé hors graphe")
+        recipe_testers = None
+        recipe_plan_digest = None
+        if recipe_authority:
+            recipe = _exact(document["recipe_plan"], {"digest", "recipe_testers"}, "recipe_plan")
+            recipe_plan_digest = recipe["digest"]
+            if not isinstance(recipe_plan_digest, str) or re.fullmatch(r"[a-f0-9]{64}", recipe_plan_digest) is None:
+                raise CommandWorkerError("digest du plan nominatif invalide")
+            assignments = recipe["recipe_testers"]
+            if (not isinstance(assignments, dict) or set(assignments) != seen
+                    or any(not isinstance(actor, str) or ACTOR.fullmatch(actor) is None
+                           for actor in assignments.values())):
+                raise CommandWorkerError("affectation nominative de recette invalide")
+            recipe_testers = tuple(sorted(assignments.items()))
+
 
         preview_expires = _integer(
             preview["expires_at"], "preview.expires_at", maximum=4_102_444_800_000,
@@ -362,6 +380,57 @@ class FileAuthoritySource:
             raise CommandWorkerError("disponibilité hôte Foundry invalide")
         return RuntimeAuthority(
             observation, tuple(waves), tuple(plan["blockers"]), tuple(acceptance_mapping),
+            recipe_testers, recipe_plan_digest, _digest(plan) if not legacy_authority else None,
+        )
+
+
+class LiveRecipeAuthoritySource:
+    """Enrich an existing validated host snapshot with independently live DevHub authority."""
+
+    def __init__(self, base: FileAuthoritySource, transport: Callable[[], RecipeConsentHttpReader]):
+        self.base = base
+        self.transport = transport
+        self.now_ms = base.now_ms
+
+    def load(self, command: DevHubCommand) -> RuntimeAuthority:
+        authority = self.base.load(command)
+        transport = self.transport()
+        mode = transport.mode(command=command)
+        if mode == "local-v1" and authority.recipe_testers is None:
+            return authority
+        if mode != "named-v2" or authority.native_plan_digest is None:
+            raise CommandWorkerError("mode de recette incompatible ou inconnu")
+        now = self.now_ms()
+        observation = authority.observation
+        if (observation.approval_state != "approved"
+                or not observation.observed_at <= now < observation.valid_until
+                or now >= min(observation.preview_expires_at, observation.approval_expires_at)
+                or observation.provider_invocation_ceiling_cents is None):
+            raise CommandWorkerError("autorité locale expirée ou insuffisante")
+        live = transport.plan(
+            project=command.project, command_id=command.id, preview_id=command.preview_id,
+        )
+        if not isinstance(live, dict) or not isinstance(live.get("approved"), dict):
+            raise CommandWorkerError("plan de recette DevHub approuvé absent")
+        approved = live["approved"]
+        binding = approved.get("binding")
+        if not isinstance(binding, dict) or not isinstance(binding.get("recipe_testers"), dict):
+            raise CommandWorkerError("plan de recette DevHub invalide")
+        testers = binding["recipe_testers"]
+        digest = approved.get("digest")
+        children = {issue for wave in authority.waves for issue in wave}
+        if (set(testers) != children or any(
+                not isinstance(actor, str) or ACTOR.fullmatch(actor) is None for actor in testers.values()
+            ) or not isinstance(digest, str)
+                or authority.recipe_testers is not None and dict(authority.recipe_testers) != testers
+                or authority.recipe_plan_digest is not None and authority.recipe_plan_digest != digest
+                or verified_recipe_plan(
+                    live, command=command, approved_digest=digest,
+                    native_plan_digest=authority.native_plan_digest, testers=testers, now_ms=now,
+                ) is None):
+            raise CommandWorkerError("plan de recette DevHub incompatible avec l'autorité locale")
+        return replace(
+            authority, recipe_testers=tuple(sorted(testers.items())), recipe_plan_digest=digest,
         )
 
 
@@ -632,20 +701,32 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--page-size", type=int, default=50)
     parser.add_argument("--max-pages", type=int, default=10)
     parser.add_argument("--max-commands", type=int, default=16)
+    parser.add_argument(
+        "--resume-command", metavar="ID",
+        help="réveiller un seul effet déjà prouvé ; ne transmet aucune approbation",
+    )
     args = parser.parse_args(argv)
+    if args.resume_command is not None and (
+        re.fullmatch(r"[A-Z][A-Z0-9]{1,15}", args.project) is None
+        or _IDENTIFIER.fullmatch(args.resume_command) is None
+    ):
+        parser.error("coordonnées de commande ciblée invalides")
     host_state = Path(args.state_dir or registry.data_dir()) / "command-worker"
     state = host_state / args.project
     state.mkdir(parents=True, exist_ok=True)
     host_state.chmod(0o700)
     state.chmod(0o700)
-    source = FileAuthoritySource(args.authority_dir)
+    command_client = DevHubCommandClient()
+    source = LiveRecipeAuthoritySource(
+        FileAuthoritySource(args.authority_dir),
+        lambda: RecipeConsentHttpReader.from_scoped_client(command_client),
+    )
     execution_receipts = ExecutionReceiptStore(state / "execution-receipts")
     provider = CampaignCommandEffectProvider(
         source, root=args.root, state_directory=state / "campaign-runtime",
         owner_id=args.worker_id,
-        execution_receipts=execution_receipts,
+        execution_receipts=execution_receipts, recipe_client=command_client,
     )
-    command_client = DevHubCommandClient()
     worker = CommandWorker(
         command_client, ReceiptStore(state / "receipts.sqlite3"), provider,
         worker_id=args.worker_id, lease_seconds=args.lease_seconds,
@@ -657,7 +738,16 @@ def main(argv: list[str] | None = None) -> None:
         ),
         execution_receipts=execution_receipts,
     )
-    print(_outcomes_json(worker.run_once(args.project)))
+    if args.resume_command is None:
+        print(_outcomes_json(worker.run_once(args.project)))
+    else:
+        started_at = int(time.time() * 1000)
+        outcomes = worker.resume_command(args.project, args.resume_command)
+        print(json.dumps({
+            "wake_started_at": started_at,
+            "wake_observed_at": int(time.time() * 1000),
+            "outcomes": json.loads(_outcomes_json(outcomes)),
+        }, sort_keys=True))
 
 
 if __name__ == "__main__":

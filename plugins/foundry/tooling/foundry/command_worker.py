@@ -27,6 +27,21 @@ from foundry.devhub_commands import (
 from foundry.devhub_events import PassiveEventPublisher
 from foundry.execution_receipts import ExecutionReceiptStore, ReceiptStoreError
 from foundry.routing import LEVELS
+from foundry.merge_boundary import authority_clock_live, bound_authority_clock, sample_authority_clock
+
+
+@dataclass(frozen=True)
+class RecipeResumeAuthority:
+    command_id: str
+    attempt_id: str
+    issue_id: str
+    lease_id: str
+    pause_sequence: int
+    deadline_ms: int
+
+
+class RecipeResumeExpiredError(RuntimeError):
+    """No running append was dispatched under a stale named authorization."""
 
 
 RECEIPT_CONTRACT = "foundry-command-receipt.v1"
@@ -1933,6 +1948,7 @@ class CommandWorker:
         receipt: EffectReceipt | None = None,
         terminal_evidence: Mapping[str, object] | None = None,
         terminal: bool = True,
+        before_append: Callable[[DevHubCommand], None] | None = None,
     ) -> DevHubCommand:
         def append(command: DevHubCommand) -> DevHubCommand:
             sequence = command.next_event_sequence
@@ -1943,14 +1959,22 @@ class CommandWorker:
                     command, event_type=event_type, effect=receipt,
                 )
             )
+            if event_type == "paused" and receipt is not None:
+                pause_reader = getattr(self.provider, "verified_named_pause_evidence", None)
+                if callable(pause_reader):
+                    evidence = pause_reader(command, receipt)
+            occurred_at = self.now_ms()
+            if before_append is not None:
+                before_append(command)
             try:
                 updated = self.client.append_event(
                     command, event_id=event_id, sequence=sequence,
-                    event_type=event_type, occurred_at=self.now_ms(),
+                    event_type=event_type, occurred_at=occurred_at,
                     lease_id=session.lease_id,
                     cost_cents=receipt.cost_cents if receipt else None,
                     duration_ms=receipt.duration_ms if receipt else None,
                     idempotency_key=key,
+                    **({"before_send": lambda: before_append(command)} if before_append is not None else {}),
                     **evidence,
                 )
             except DevHubCommandTransportError:
@@ -2230,9 +2254,17 @@ class CommandWorker:
         ), phase
 
     def _execute(self, command: DevHubCommand) -> WorkerOutcome:
+        preflight_recipe = getattr(self.provider, "preflight_recipe_lease", None)
+        terminal_mode = getattr(self.provider, "late_terminal_local_mode", None)
+        checked_authority = False
         late_hook = getattr(self.provider, "late_terminal_evidence", None)
         if (command.lease is not None and command.lease.expires_at <= self.now_ms()
                 and callable(late_hook)):
+            local_terminal_only = callable(terminal_mode) and terminal_mode(command)
+            if not local_terminal_only and callable(preflight_recipe):
+                if not preflight_recipe(command):
+                    return WorkerOutcome(command.id, "deferred", "recipe_mode_unverified")
+                checked_authority = True
             required, evidence = late_hook(command)
             if required:
                 if evidence is None:
@@ -2250,6 +2282,8 @@ class CommandWorker:
                     lease_id=command.lease.id, **evidence,
                 )
                 return WorkerOutcome(command.id, "completed", "late_terminal_fact_published")
+        if not checked_authority and callable(preflight_recipe) and not preflight_recipe(command):
+            return WorkerOutcome(command.id, "deferred", "recipe_mode_unverified")
         stale_recovery = command.state == "unknown" and command.projection_stale
         claimed = self._claim(command)
         binding = _binding_digest(claimed)
@@ -2359,7 +2393,86 @@ class CommandWorker:
                 else:
                     if initial_limits is None and initial_capacity_error is None:
                         raise CommandWorkerError("limites pré-effet absentes")
+                    before = sample_authority_clock(self.now_ms)
                     session.heartbeat()
+                    gate_reader = getattr(self.provider, "read_recipe_resume_provenance", None)
+                    recipe_scope = getattr(self.provider, "requires_named_resume", None)
+                    if (callable(gate_reader) and session.command.state == "paused"
+                            and durable.effect.status == "paused"
+                            and getattr(self.provider, "recipe_resume_enabled", False)
+                            and (not callable(recipe_scope) or recipe_scope(session.command))):
+                        # Project/host revalidation must precede the receipt
+                        # reader's final code-host checks, leaving only local/CAS
+                        # checks between those native observations and dispatch.
+                        observed = self.provider.observe(session.command)
+                        project_checked = sample_authority_clock(self.now_ms)
+                        try:
+                            proof = gate_reader(session.command, durable.effect)
+                        except (DevHubCommandError, OSError, TimeoutError):
+                            return WorkerOutcome(claimed.id, "deferred", "named_recipe_unavailable")
+                        checked = sample_authority_clock(self.now_ms)
+                        if (not isinstance(proof, RecipeResumeAuthority)
+                                or proof.command_id != session.command.id
+                                or durable.effect.attempt_id is None
+                                or proof.attempt_id != durable.effect.attempt_id
+                                or proof.lease_id != session.lease_id
+                                or proof.pause_sequence != session.command.next_event_sequence
+                                or type(proof.deadline_ms) is not int
+                                or not isinstance(proof.issue_id, str)
+                                or re.fullmatch(r"[A-Z][A-Z0-9]{1,15}-[1-9][0-9]*",
+                                                proof.issue_id) is None):
+                            return WorkerOutcome(claimed.id, "paused", "named_recipe_not_verified")
+                        project_bound = bound_authority_clock(proof.deadline_ms, before, project_checked)
+                        proof_bound = bound_authority_clock(proof.deadline_ms, project_checked, checked)
+                        if (not authority_clock_live(proof.deadline_ms, project_bound, project_checked, checked)
+                                or not authority_clock_live(proof.deadline_ms, proof_bound, checked, checked)):
+                            return WorkerOutcome(claimed.id, "paused", "named_recipe_authority_expired")
+                        latest = revalidate_command(
+                            session.command, observed,
+                            now_ms=self.now_ms(), allow_zero_budget_reconciliation=can_reconcile_without_budget,
+                        )
+                        if initial_limits is None or initial_capacity_error is not None:
+                            return WorkerOutcome(claimed.id, "deferred", "recipe_resume_capacity_unverified")
+                        _tighten_limits(initial_limits, latest)
+                        limit = min(proof.deadline_ms, observed.valid_until,
+                                    observed.preview_expires_at, observed.approval_expires_at)
+
+                        def require_named_resume(current: DevHubCommand) -> None:
+                            lease = current.lease
+                            if (current.id != proof.command_id or current.state != "paused" or current.projection_stale
+                                    or current.next_event_sequence != proof.pause_sequence or lease is None
+                                    or lease.id != proof.lease_id or lease.worker_id != self.worker_id):
+                                raise RecipeResumeExpiredError()
+                            deadline = min(limit, lease.expires_at)
+                            after = sample_authority_clock(self.now_ms)
+                            # Keep the earliest monotonic bound from every verified
+                            # stage; a later wall sample cannot renew prior proof.
+                            sampled = (bound_authority_clock(deadline, before, project_checked),
+                                       bound_authority_clock(deadline, project_checked, checked),
+                                       bound_authority_clock(deadline, checked, after))
+                            if any(bound is None for bound in sampled):
+                                raise RecipeResumeExpiredError()
+                            if not authority_clock_live(deadline, min(sampled), checked, after):
+                                raise RecipeResumeExpiredError()
+
+                        try:
+                            restored = self._event(
+                                session, "running", terminal=False, before_append=require_named_resume,
+                                terminal_evidence={"attempt_id": proof.attempt_id,
+                                                   "issue_id": proof.issue_id,
+                                                   "receipts": dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure"))},
+                            )
+                        except RecipeResumeExpiredError:
+                            return WorkerOutcome(claimed.id, "paused", "named_recipe_authority_expired")
+                        if (restored.state != "running" or restored.projection_stale
+                                or restored.lease is None or restored.lease.id != session.lease_id
+                                or restored.lease.worker_id != self.worker_id):
+                            raise AmbiguousEffectError("projection DevHub de reprise recette non résolue")
+                        self.store.record(
+                            restored, binding, "effect-proven", lease_id=restored.lease.id,
+                            effect=durable.effect, now_ms=self.now_ms(),
+                        )
+                        return WorkerOutcome(claimed.id, "running", "named_recipe_resume_observed")
                     if stale_recovery:
                         if (durable.effect.status not in _RESUMABLE_EFFECT_STATUSES
                                 or session.command.state != "unknown"
@@ -2662,6 +2775,66 @@ class CommandWorker:
         finally:
             if not session._stop.is_set():
                 session.stop()
+
+    def resume_command(self, project: str, command_id: str) -> tuple[WorkerOutcome, ...]:
+        """Wake one previously engaged command without conveying approval authority."""
+        if not isinstance(project, str) or re.fullmatch(r"[A-Z][A-Z0-9]{1,15}", project) is None:
+            raise ValueError("projet worker Foundry invalide")
+        if not isinstance(command_id, str) or _IDENTIFIER.fullmatch(command_id) is None:
+            raise ValueError("identité commande Foundry invalide")
+
+        outcomes: list[WorkerOutcome] = []
+        binding: str | None = None
+        for expected_running in (False, True):
+            try:
+                command = self.client.get_command(command_id)
+                if command.id != command_id or command.project != project:
+                    outcomes.append(WorkerOutcome(command_id, "refused", "wake_scope_mismatch"))
+                    break
+                if command.projection_stale:
+                    outcomes.append(WorkerOutcome(command_id, "deferred", "wake_not_actionable"))
+                    break
+                if command.terminal:
+                    outcomes.append(WorkerOutcome(command_id, command.state, "terminal_observed"))
+                    break
+                if (command.state not in {"paused", "running"}
+                        or (expected_running and command.state != "running")):
+                    outcomes.append(WorkerOutcome(command_id, "deferred", "wake_not_actionable"))
+                    break
+                current_binding = _binding_digest(command)
+                durable = self.store.get(command_id)
+                if (durable is None or durable.phase != "effect-proven"
+                        or durable.binding_digest != current_binding
+                        or (binding is not None and current_binding != binding)
+                        or durable.effect is None
+                        or durable.effect.status not in {"paused", "running"}):
+                    outcomes.append(WorkerOutcome(command_id, "refused", "wake_effect_unproven"))
+                    break
+                binding = current_binding
+                if command.scheduled_for is not None and command.scheduled_for > self.now_ms():
+                    outcomes.append(WorkerOutcome(command_id, "deferred", "wake_not_due"))
+                    break
+                lease = command.lease
+                if (lease is not None and lease.expires_at > self.now_ms()
+                        and lease.worker_id != self.worker_id):
+                    outcomes.append(WorkerOutcome(command_id, "deferred", "wake_lease_held"))
+                    break
+                outcome = self._execute(command)
+                outcomes.append(outcome)
+                # A paused gate must first publish its proven running projection.
+                # Only a new GET before the second pass confirms that transition.
+                if command.state != "paused" or outcome.status != "running":
+                    break
+            except DevHubCommandError as exc:
+                outcomes.append(WorkerOutcome(command_id, "deferred", exc.code))
+                break
+            except CommandRevalidationError:
+                outcomes.append(WorkerOutcome(command_id, "refused", "revalidation_failed"))
+                break
+            except AmbiguousEffectError:
+                outcomes.append(WorkerOutcome(command_id, "unknown", "identity_unresolved"))
+                break
+        return tuple(outcomes)
 
     def run_once(self, project: str) -> tuple[WorkerOutcome, ...]:
         """Scan a bounded cursor window and process at most ``max_commands``."""
