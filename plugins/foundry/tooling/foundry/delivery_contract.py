@@ -1,9 +1,10 @@
-"""Closed, read-only GitHub check-runs delivery-proof pilot.
+"""Read-only delivery evidence contracts.
 
 The pilot is intentionally bound to one public repository, one proof source, and
 one GET-only adapter. It cannot execute work or carry credentials. Receipts are
 derived from adapter observations; caller-built receipt mappings are never an
-append authority.
+append authority. The native delivery evaluator is a separate, pure data seam
+that neither reads providers nor appends to the pilot journal.
 """
 from __future__ import annotations
 
@@ -838,3 +839,231 @@ def codex_delivery_receipt(
         sha=sha,
         adapter=adapter,
     )
+
+
+# This is a separate schema and does not change the v1 GitHub pilot or its journal.
+NATIVE_DELIVERY_CONTRACT_SCHEMA = "foundry-native-delivery-contract.v1"
+NATIVE_DELIVERY_OBSERVATION_SCHEMA = "foundry-native-delivery-observation.v1"
+NATIVE_DELIVERY_RECEIPT_SCHEMA = "foundry-native-delivery-receipt.v1"
+_NATIVE_ADAPTERS = {
+    "oci_runtime": ("oci_runtime_readonly", ("healthy", "smoke")),
+    "installed_build": ("installed_build_readonly", ("installed", "smoke")),
+}
+_NATIVE_ADAPTER_VERSION = "v1"
+_NATIVE_TICKET = re.compile(r"[A-Z][A-Z0-9]{0,15}-[1-9][0-9]{0,11}\Z")
+_NATIVE_BUILD_ID = re.compile(r"build:[1-9][0-9]{0,18}\Z")
+_NATIVE_OCI_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_NATIVE_MAX_AGE_SECONDS = 86_400
+_NATIVE_MAX_TICKETS = 64
+_NATIVE_CHECK_STATES = ("present", "pending", "failed", "unavailable")
+
+
+def _native_closed(
+    value: object, fields: tuple[str, ...], label: str,
+) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or set(value) != set(fields):
+        raise DeliveryContractError(f"{label} has missing or unsupported fields")
+    return value
+
+
+def validate_native_delivery_contract(contract: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a closed declaration; no deployment selectors, URLs or commands."""
+    value = _native_closed(
+        contract, ("schema", "project", "target", "source", "max_age_seconds"),
+        "native delivery contract",
+    )
+    _supported_literal(value["schema"], NATIVE_DELIVERY_CONTRACT_SCHEMA, "contract schema")
+    project = _project(value["project"])
+    raw_target = _native_closed(value["target"], ("id", "kind"), "native delivery target")
+    raw_source = _native_closed(
+        value["source"], ("id", "adapter", "version"), "native delivery source",
+    )
+    kind = raw_target["kind"]
+    if not isinstance(kind, str) or kind not in _NATIVE_ADAPTERS:
+        raise DeliveryContractError("unsupported native delivery target kind")
+    adapter, _ = _NATIVE_ADAPTERS[kind]
+    max_age = value["max_age_seconds"]
+    if type(max_age) is not int or not 1 <= max_age <= _NATIVE_MAX_AGE_SECONDS:
+        raise DeliveryContractError("native delivery max_age_seconds is outside bounds")
+    return {
+        "schema": NATIVE_DELIVERY_CONTRACT_SCHEMA,
+        "project": project,
+        "target": {"id": _identifier(raw_target["id"], "target id"), "kind": kind},
+        "source": {
+            "id": _identifier(raw_source["id"], "source id"),
+            "adapter": _supported_literal(raw_source["adapter"], adapter, "adapter"),
+            "version": _supported_literal(
+                raw_source["version"], _NATIVE_ADAPTER_VERSION, "adapter version",
+            ),
+        },
+        "max_age_seconds": max_age,
+    }
+
+
+def _native_artifact(value: object, kind: str) -> str:
+    allowed = _NATIVE_OCI_ID if kind == "oci_runtime" else _NATIVE_BUILD_ID
+    if not isinstance(value, str) or allowed.fullmatch(value) is None:
+        raise DeliveryContractError("native artifact must be an immutable identity for its kind")
+    return value
+
+
+def _native_tickets(value: object) -> list[str]:
+    if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= _NATIVE_MAX_TICKETS:
+        raise DeliveryContractError("native delivery requires bounded ticket identities")
+    if any(not isinstance(item, str) or not _NATIVE_TICKET.fullmatch(item) for item in value):
+        raise DeliveryContractError("native delivery ticket identity is invalid")
+    if len(set(value)) != len(value):
+        raise DeliveryContractError("native delivery ticket identities are duplicated")
+    return sorted(value)
+
+
+def _native_subject(
+    *, commit: str, artifact_id: str, ticket_ids: list[str] | tuple[str, ...],
+    not_before: str, kind: str,
+) -> dict[str, Any]:
+    return {
+        "commit": _sha(commit, "delivery commit"),
+        "artifact_id": _native_artifact(artifact_id, kind),
+        "ticket_ids": _native_tickets(ticket_ids),
+        "not_before": _timestamp(not_before),
+    }
+
+
+def _native_read_observation(
+    observation: object,
+) -> dict[str, Any]:
+    """Accept only an observation envelope, never a webhook or provider payload."""
+    raw = _native_closed(
+        observation,
+        ("schema", "project", "target", "source", "commit", "artifact_id",
+         "observed_at", "state", "checks"),
+        "native delivery observation",
+    )
+    _supported_literal(
+        raw["schema"], NATIVE_DELIVERY_OBSERVATION_SCHEMA, "observation schema",
+    )
+    target = _native_closed(raw["target"], ("id", "kind"), "observed target")
+    source = _native_closed(raw["source"], ("id", "adapter", "version"), "observed source")
+    state = raw["state"]
+    if not isinstance(state, str) or state not in _NATIVE_CHECK_STATES:
+        raise DeliveryContractError("unsupported native observation state")
+    observed_kind = target["kind"]
+    if not isinstance(observed_kind, str) or observed_kind not in _NATIVE_ADAPTERS:
+        raise DeliveryContractError("unsupported observed target kind")
+    observed_adapter, required_checks = _NATIVE_ADAPTERS[observed_kind]
+    checks = raw["checks"]
+    if not isinstance(checks, Mapping) or set(checks) - set(required_checks):
+        raise DeliveryContractError("unsupported native delivery checks")
+    if any(item is not None and type(item) is not bool for item in checks.values()):
+        raise DeliveryContractError("native delivery checks must be Boolean or null")
+    return {
+        "schema": NATIVE_DELIVERY_OBSERVATION_SCHEMA,
+        "project": _project(raw["project"], "observed project"),
+        "target": {"id": _identifier(target["id"], "observed target id"), "kind": observed_kind},
+        "source": {
+            "id": _identifier(source["id"], "observed source id"),
+            "adapter": _supported_literal(source["adapter"], observed_adapter, "observed adapter"),
+            "version": _supported_literal(
+                source["version"], _NATIVE_ADAPTER_VERSION, "observed adapter version",
+            ),
+        },
+        "commit": _optional_native_commit(raw["commit"]),
+        "artifact_id": (
+            None if raw["artifact_id"] is None else _native_artifact(raw["artifact_id"], observed_kind)
+        ),
+        "observed_at": _timestamp(raw["observed_at"]),
+        "state": state,
+        "checks": {key: checks.get(key) for key in required_checks},
+    }
+
+
+def _optional_native_commit(value: object) -> str | None:
+    return None if value is None else _sha(value, "observed delivery commit")
+
+
+def observe_native_delivery(
+    contract: Mapping[str, Any],
+    *,
+    commit: str,
+    artifact_id: str,
+    ticket_ids: list[str] | tuple[str, ...],
+    not_before: str,
+    evaluated_at: str,
+    observation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate independently read facts. No source fetching, persistence or authority.
+
+    Only results from the declared trusted read path belong in `observation`.
+    A webhook may wake the caller, but it does not supply these facts. This
+    pure seam produces a detached record; it cannot append to the v1 journal.
+    """
+    canonical = validate_native_delivery_contract(contract)
+    kind = canonical["target"]["kind"]
+    subject = _native_subject(
+        commit=commit, artifact_id=artifact_id, ticket_ids=ticket_ids,
+        not_before=not_before, kind=kind,
+    )
+    evaluated_at = _timestamp(evaluated_at)
+    if subject["not_before"] > evaluated_at:
+        raise DeliveryContractError("delivery observation window is inverted")
+    facts = None
+    status, reason = "merged", "not-observed"
+    if observation is not None:
+        try:
+            facts = _native_read_observation(observation)
+        except DeliveryContractError:
+            status, reason = "pending", "unsupported-observation"
+        else:
+            status, reason = _native_outcome(canonical, subject, facts, evaluated_at)
+            if reason in {"wrong-project", "wrong-source", "wrong-target"}:
+                facts = None  # Do not expose identifiers from an unbound source.
+    return {
+        "schema": NATIVE_DELIVERY_RECEIPT_SCHEMA,
+        "contract": {"schema": canonical["schema"], "digest": _digest(canonical)},
+        "project": canonical["project"],
+        "target": canonical["target"],
+        "source": canonical["source"],
+        "subject": subject,
+        "observation": facts,
+        "evaluated_at": evaluated_at,
+        "status": status,
+        "reason": reason,
+    }
+
+
+def _native_outcome(
+    contract: Mapping[str, Any],
+    subject: Mapping[str, Any],
+    facts: Mapping[str, Any],
+    evaluated_at: str,
+) -> tuple[str, str]:
+    if facts["project"] != contract["project"]:
+        return "failed", "wrong-project"
+    if facts["target"] != contract["target"]:
+        return "failed", "wrong-target"
+    if facts["source"] != contract["source"]:
+        return "failed", "wrong-source"
+    observed_at = facts["observed_at"]
+    age = datetime.strptime(evaluated_at, "%Y-%m-%dT%H:%M:%SZ") - datetime.strptime(
+        observed_at, "%Y-%m-%dT%H:%M:%SZ",
+    )
+    if age.total_seconds() < 0:
+        return "pending", "future-observation"
+    if observed_at < subject["not_before"] or age.total_seconds() > contract["max_age_seconds"]:
+        return "pending", "stale-observation"
+    if facts["state"] in {"pending", "unavailable"}:
+        return "pending", "source-" + facts["state"]
+    if facts["state"] == "failed":
+        return "failed", "source-failed"
+    if facts["commit"] is None or facts["artifact_id"] is None:
+        return "pending", "unknown-artifact-or-commit"
+    if facts["commit"] != subject["commit"]:
+        return "pending", "different-commit-observed"
+    if facts["artifact_id"] != subject["artifact_id"]:
+        return "failed", "different-artifact-observed"
+    checks = facts["checks"].values()
+    if any(check is False for check in checks):
+        return "failed", "required-check-failed"
+    if any(check is None for check in checks):
+        return "pending", "required-check-unknown"
+    return "verified_on_target", "exact-target-and-identity-verified"

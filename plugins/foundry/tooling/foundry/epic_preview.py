@@ -501,11 +501,13 @@ def build_preview(
     base_floor = request["routing"]["implementer_minimum_tier"]
     base_source = request["routing"]["implementer_minimum_source"]
     host = request["host"]
-    reviewer = routing_policy.resolve("reviewer", host)
+    reviewer = routing_policy.preview("reviewer", host)
 
     categories = classify_nodes(graph)
 
     eligible, blocked, omitted, human_gates, unknowns = [], [], [], [], []
+    if any(warning.code == "REVIEWER_AVAILABILITY_UNVERIFIED" for warning in reviewer.warnings):
+        unknowns.append("reviewer:runtime_availability")
     routes_by_issue: dict[str, list[dict]] = {}
     for issue_id in sorted(graph.nodes):
         node = graph.nodes[issue_id]

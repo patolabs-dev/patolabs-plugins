@@ -1,6 +1,8 @@
+import fcntl
 import hashlib
 import json
 import multiprocessing
+import os
 from threading import Event, Thread
 from pathlib import Path
 
@@ -998,6 +1000,129 @@ def test_old_owner_cannot_read_or_complete_after_recovery(monkeypatch, tmp_path)
     ) == diff
     with pytest.raises(RoutingConfigError, match="sans preuve AC structurée"):
         ledger.complete(current.diff_hash, current.claim_id)
+
+
+def test_claimed_read_opens_existing_lock_read_only_and_shares_with_readers(
+    monkeypatch, tmp_path,
+):
+    repository, state, diff = "owner/readonly", tmp_path / "state", b"verified read"
+    ledger = ReviewDeduplicator(repository, state)
+    claim = _git_claim_fixture(monkeypatch, ledger, diff, _review_coordinates(tmp_path))
+    lock_path = ledger.directory / ".ledger.lock"
+    lock_inode = lock_path.stat().st_ino
+    marker = ledger.directory / claim.diff_hash
+    marker_bytes = marker.read_bytes()
+    original_open = os.open
+    observed = []
+
+    def spy_open(path, flags, *args, **kwargs):
+        if path == lock_path:
+            observed.append(flags)
+        return original_open(path, flags, *args, **kwargs)
+
+    def consume(received):
+        with lock_path.open("rb") as contender:
+            assert os.fstat(contender.fileno()).st_ino == lock_inode
+            fcntl.flock(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with lock_path.open("r+b") as contender:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return received
+
+    monkeypatch.setattr("foundry.routing.os.open", spy_open)
+    assert claimed_review_diff(
+        claim.diff_hash, repository, claim_id=claim.claim_id,
+        root=tmp_path, base=BASE_SHA, state_dir=state, consume=consume,
+    ) == diff
+    assert len(observed) == 1
+    assert observed[0] & os.O_ACCMODE == os.O_RDONLY
+    assert not observed[0] & (os.O_CREAT | os.O_TRUNC)
+    assert lock_path.stat().st_ino == lock_inode
+    assert marker.read_bytes() == marker_bytes
+    with lock_path.open("r+b") as contender:
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_claimed_read_refuses_legacy_marker_without_migrating_it(monkeypatch, tmp_path):
+    repository, state = "owner/legacy-read", tmp_path / "state"
+    ledger = ReviewDeduplicator(repository, state)
+    diff_hash = "f" * 64
+    marker = ledger.directory / diff_hash
+    original = json.dumps({"diff_hash": diff_hash}).encode()
+    with ledger._locked():
+        marker.write_bytes(original)
+    before = set(ledger.directory.iterdir())
+
+    def unexpected(*_args):
+        pytest.fail("A legacy marker must not trigger writes or diff reads")
+
+    monkeypatch.setattr(ReviewDeduplicator, "_atomic_write", unexpected)
+    monkeypatch.setattr("foundry.routing.git_diff", unexpected)
+    with pytest.raises(RoutingConfigError, match="ledger de review invalide"):
+        claimed_review_diff(
+            diff_hash, repository, claim_id="a" * 64,
+            root=tmp_path, base=BASE_SHA, state_dir=state, consume=unexpected,
+        )
+    assert marker.read_bytes() == original
+    assert set(ledger.directory.iterdir()) == before
+
+
+def test_claimed_reader_waits_for_exclusive_writer(monkeypatch, tmp_path):
+    repository, state, diff = "owner/writer-first", tmp_path / "state", b"verified read"
+    ledger = ReviewDeduplicator(repository, state)
+    claim = _git_claim_fixture(monkeypatch, ledger, diff, _review_coordinates(tmp_path))
+    original_flock = fcntl.flock
+    blocked, consumed = Event(), Event()
+    result = {}
+
+    def observe_shared_attempt(fd, operation):
+        if operation == fcntl.LOCK_SH:
+            with pytest.raises(BlockingIOError):
+                original_flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            blocked.set()
+        return original_flock(fd, operation)
+
+    def consume(received):
+        consumed.set()
+        return received
+
+    def read():
+        result["diff"] = claimed_review_diff(
+            claim.diff_hash, repository, claim_id=claim.claim_id,
+            root=tmp_path, base=BASE_SHA, state_dir=state, consume=consume,
+        )
+
+    monkeypatch.setattr("foundry.routing.fcntl.flock", observe_shared_attempt)
+    reader = Thread(target=read, daemon=True)
+    with ledger._locked():
+        reader.start()
+        assert blocked.wait(timeout=2)
+        assert not consumed.is_set()
+    reader.join(timeout=2)
+    assert not reader.is_alive()
+    assert result["diff"] == diff
+
+
+@pytest.mark.parametrize("directory_exists", [False, True])
+def test_claimed_read_without_existing_lock_fails_closed_without_creating_it(
+    monkeypatch, tmp_path, directory_exists,
+):
+    repository, state = "owner/absent-lock", tmp_path / "state"
+    ledger = ReviewDeduplicator(repository, state)
+    if directory_exists:
+        ledger.directory.mkdir(parents=True)
+    before = set(state.rglob("*"))
+
+    def unexpected_read(*_args):
+        pytest.fail("A missing ledger lock must prevent diff reads and consumption")
+
+    monkeypatch.setattr("foundry.routing.git_diff", unexpected_read)
+    with pytest.raises(RoutingConfigError):
+        claimed_review_diff(
+            "f" * 64, repository, claim_id="a" * 64,
+            root=tmp_path, base=BASE_SHA, state_dir=state, consume=unexpected_read,
+        )
+    assert set(state.rglob("*")) == before
 
 
 def test_claimed_read_holds_the_ledger_lock_against_a_concurrent_recovery(
@@ -2373,3 +2498,161 @@ def test_read_review_cli_holds_claim_until_stdout_write_and_flush(monkeypatch, t
     assert flushed.is_set()
     assert result["flushed_before_recovery"] is True
     assert result["recovered"].generation == 2
+
+
+@pytest.fixture
+def pinned_reviewer(tmp_path):
+    p = tmp_path / ".foundry" / "model-routing.json"
+    p.parent.mkdir()
+    p.write_text(json.dumps({
+        "version": 1,
+        "codex_reviewer_pin": {"model": "gpt-6.2-sol", "effort": "high"},
+    }))
+    return RoutingPolicy.load(tmp_path)
+
+
+def test_pinned_codex_reviewer_is_exact(pinned_reviewer):
+    route = pinned_reviewer.resolve(
+        "reviewer", "codex", available_models={"gpt-6.2-sol", "gpt-6.1-sol"},
+    )
+    assert (route.selected_tier, route.model, route.effort) == ("frontier", "gpt-6.2-sol", "high")
+    assert route.fallback_path == ("frontier",)
+    assert route.fallback_direction == "none"
+    assert route.availability_probed
+
+
+@pytest.mark.parametrize("roster", [None, set(), {"gpt-6.1-sol"}])
+def test_pinned_codex_reviewer_refuses_unknown_or_unavailable_model(pinned_reviewer, roster):
+    with pytest.raises(RoutingUnavailableError, match="épinglé"):
+        pinned_reviewer.resolve("reviewer", "codex", available_models=roster)
+
+
+@pytest.mark.parametrize("route_request", [
+    UserRouteRequest(model="gpt-6.1-sol"),
+    UserRouteRequest(effort="max"),
+    UserRouteRequest(tier="apex"),
+])
+def test_pinned_codex_reviewer_refuses_substitution(pinned_reviewer, route_request):
+    with pytest.raises(RoutingConfigError):
+        pinned_reviewer.resolve(
+            "reviewer", "codex", user=route_request, available_models={"gpt-6.2-sol", "gpt-6.1-sol"},
+        )
+
+
+def test_pinned_codex_reviewer_refuses_host_override(pinned_reviewer):
+    with pytest.raises(RoutingConfigError, match="override"):
+        pinned_reviewer.resolve(
+            "reviewer", "codex", available_models={"gpt-6.2-sol"},
+            active_host_overrides=("profile.model",),
+        )
+
+
+@pytest.mark.parametrize("role,host,wanted", [
+    ("implementer", "codex", "gpt-6.1-sol"),
+    ("coordinator", "codex", "gpt-6.1-sol"),
+    ("reviewer", "claude", "opus-5.5"),
+])
+def test_pinned_codex_reviewer_leaves_other_frontier_routes_alone(pinned_reviewer, role, host, wanted):
+    route = pinned_reviewer.resolve(role, host, user=UserRouteRequest(tier="frontier"))
+    assert route.model == wanted
+
+
+def test_pinned_codex_reviewer_rejects_context_fallback(pinned_reviewer):
+    from foundry.routing_facades import codex_review_preflight
+
+    with pytest.raises(RoutingUnavailableError, match="indépendant"):
+        codex_review_preflight(
+            root=pinned_reviewer.root, base=BASE_SHA, diff_hash="f" * 64,
+            issue_id="PLP-418", available_models={"gpt-6.2-sol"}, subagent_available=False,
+        )
+
+
+@pytest.mark.parametrize("pin", [
+    None,
+    {"model": "gpt-6.1-sol", "effort": "high"},
+    {"model": "gpt-6.2-sol", "effort": "medium"},
+    {"model": "gpt-6.2-sol", "effort": "high", "fallback": True},
+])
+def test_codex_reviewer_pin_schema_is_narrow(tmp_path, pin):
+    p = tmp_path / ".foundry" / "model-routing.json"
+    p.parent.mkdir()
+    p.write_text(json.dumps({"codex_reviewer_pin": pin}))
+    with pytest.raises(RoutingConfigError, match="codex_reviewer_pin"):
+        RoutingPolicy.load(tmp_path)
+
+
+def test_pinned_codex_reviewer_show_keeps_other_routes(pinned_reviewer, capsys):
+    main(["show", "--host", "codex", "--root", str(pinned_reviewer.root)])
+    routes = {
+        route["role"]: route for route in json.loads(capsys.readouterr().out)["routes"]
+    }
+    assert set(routes) == set(ROLE_DEFAULTS)
+    reviewer = routes["reviewer"]
+    assert reviewer["model"] == "gpt-6.2-sol"
+    assert not reviewer["availability_probed"]
+    assert [w["code"] for w in reviewer["warnings"]] == ["REVIEWER_AVAILABILITY_UNVERIFIED"]
+    assert routes["implementer"]["model"] == "gpt-6.1-sol"
+
+
+def test_pinned_codex_reviewer_cannot_be_escalated_to_apex(pinned_reviewer):
+    with pytest.raises(RoutingConfigError, match="frontier"):
+        pinned_reviewer.resolve(
+            "reviewer", "codex", minimum_tier="apex", available_models={"gpt-6.2-sol"},
+        )
+
+
+def test_pinned_codex_reviewer_preview_does_not_authorize_resolution(pinned_reviewer):
+    route = pinned_reviewer.preview("reviewer", "codex")
+    assert (route.model, route.effort) == ("gpt-6.2-sol", "high")
+    assert not route.availability_probed
+    assert [warning.code for warning in route.warnings] == ["REVIEWER_AVAILABILITY_UNVERIFIED"]
+
+    with pytest.raises(TypeError, match="_preview_only"):
+        pinned_reviewer.resolve("reviewer", "codex", _preview_only=True)
+    with pytest.raises(RoutingUnavailableError, match="observation explicite"):
+        pinned_reviewer.resolve("reviewer", "codex")
+
+
+@pytest.mark.parametrize("roster", [[], ["--available-model", "gpt-6.1-sol"]])
+def test_pinned_codex_reviewer_cli_resolve_refuses_unavailable_model(pinned_reviewer, capsys, roster):
+    with pytest.raises(SystemExit) as exc:
+        main(["resolve", "reviewer", "--host", "codex", "--root", str(pinned_reviewer.root), *roster])
+    assert "épinglé" in str(exc.value)
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(("omitted", "message"), [
+    ("claim", "verdict commun requis"),
+    ("claim_id", "claim_id actif invalide"),
+    ("base", "base du vérificateur invalide"),
+    (None, None),
+])
+def test_codex_reviewer_spawn_plan_checks_claim_before_planning_pinned_route(
+    pinned_reviewer, omitted, message,
+):
+    from foundry.routing_facades import codex_spawn_plan
+
+    claim = {
+        "diff_hash": "f" * 64, "should_run": True, "state": "in_progress",
+        "generation": 1, "claim_id": "a" * 64,
+        **_review_coordinates(pinned_reviewer.root),
+    }
+    if omitted not in (None, "claim"):
+        del claim[omitted]
+
+    def plan():
+        return codex_spawn_plan(
+            "reviewer", "Goal:\nReview.\nInputs:\nDiff.\nConstraints:\nRead only.\nDone when:\nVerdict.",
+            root=pinned_reviewer.root, available_models={"gpt-6.2-sol"},
+            review_claim=None if omitted == "claim" else claim, _observe=False,
+        )
+
+    if message:
+        with pytest.raises(RoutingConfigError, match=message):
+            plan()
+    else:
+        rendered = plan()
+        assert rendered["mode"] == "subagent"
+        assert rendered["review_claim"]["claim_id"] == claim["claim_id"]
+        assert rendered["spawn"]["model"] == "gpt-6.2-sol"
+        assert rendered["spawn"]["reasoning_effort"] == "high"

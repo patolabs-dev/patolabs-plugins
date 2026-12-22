@@ -13,9 +13,9 @@ Their parser is in `routing.main`; `review_queries.query_review` uses
 `routing.claimed_review_diff` to retain the active-generation lock through checks
 of root/base, immutable HEAD and current diff hash, query execution and stdout flush.
 The commands neither acquire tracker credentials nor modify the repository or claim
-record. The existing ledger lock can create/open a synchronization file outside the
-repository (`ReviewDeduplicator._locked`); business read-only authority does not
-mean zero filesystem effects.
+record. They open the existing synchronization file outside the repository in
+read-only mode and take a shared lock. They do not create the file or migrate
+legacy markers.
 
 Run these commands with the active coordinates supplied to the reviewer:
 
@@ -73,12 +73,22 @@ and writes/network remain forbidden (`examples/codex-reviewer.toml`).
 
 The template deliberately inherits sandbox configuration. OpenAI's
 [custom agent configuration](https://learn.chatgpt.com/docs/agent-configuration/subagents)
-documents `sandbox_mode = "read-only"` and inheritance of omitted keys. Such a native
-sandbox may deny the existing ledger lock; compatibility of that lock path is unknown
-until observed on the host. The shipped template is prompt discipline, not proof of
-native sandbox or tool enforcement. If the host refuses the verifier or its lock, stop
-and report the limitation. Never fall back to an unverified diff. No installed custom
+documents `sandbox_mode = "read-only"` and inheritance of omitted keys. The three
+premerge readers use the same existing ledger lock in shared, read-only mode and
+hold it through output (`routing.py::claimed_review_diff`,
+`ReviewDeduplicator._locked`, PLP-429). Ledger mutations continue to take the
+exclusive lock on that file. A missing or unreadable lock is not created by a
+reader. The shipped template is prompt discipline, not proof of native sandbox or
+tool enforcement. If the host refuses the verifier or its lock, stop and report
+the limitation. Never fall back to an unverified diff. No installed custom
 role or cache is changed by generating Claude profiles.
+
+To verify the checked-out verifier on a Mac with the native Codex CLI, run
+`FOUNDRY_NATIVE_CODEX_SMOKE=1 pytest -q plugins/foundry/tests/test_review_readonly_native.py`
+from the repository root. This opt-in test uses a disposable repo, profile and
+ledger with no model call. It verifies all three readers, rejection of a wrong
+claim and a legacy marker, and unchanged ledger bytes after reads and refusals.
+
 
 The disposable procedure in `tests/test_review_queries.py` routes a real Claude
 profile, submits the accepted commands through its guard and runs the shared CLI
