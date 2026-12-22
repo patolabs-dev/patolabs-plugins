@@ -5,13 +5,109 @@ import fcntl
 import json
 import os
 import re
+import select
+import signal
 import stat
-import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
-from foundry.command_worker import CommandWorkerError, _binding_digest, _canonical
+from foundry.command_worker import CommandRevalidationError, CommandWorkerError, _binding_digest, _canonical
+
+ADAPTER_TIMEOUT_SECONDS = 2.0
+
+
+def _bounded_read(callback, *, close_fds=()):
+    """Run fork-safe, trusted read-only callbacks with a disposable watchdog.
+
+    Callbacks must not start background work. Only JSON crosses the pipe;
+    publication stays exclusively in the parent. The watchdog never calls adapters.
+    """
+    from foundry.command_runtime import MAX_AUTHORITY_BYTES
+
+    receive, send = os.pipe()
+    watch_receive, watch_send = os.pipe()
+    try:
+        pid = os.fork()
+    except BaseException:
+        for fd in (receive, send, watch_receive, watch_send):
+            os.close(fd)
+        raise
+    if pid == 0:
+        os.close(receive)
+        os.close(watch_receive)
+        for fd in close_fds:
+            os.close(fd)
+        adapter = None
+        try:
+            adapter = os.fork()
+            if adapter == 0:
+                os.close(watch_send)
+                try:
+                    payload = json.dumps(callback()).encode("utf-8")
+                    if len(payload) > MAX_AUTHORITY_BYTES:
+                        os._exit(1)
+                    while payload:
+                        payload = payload[os.write(send, payload):]
+                    os._exit(0)
+                except BaseException:
+                    os._exit(1)
+            os.close(send)
+            os.write(watch_send, str(adapter).encode("ascii"))
+            os.close(watch_send)
+            deadline = time.monotonic() + ADAPTER_TIMEOUT_SECONDS
+            # Survives worker death; no adapter can override this watchdog.
+            while time.monotonic() < deadline:
+                if os.waitpid(adapter, os.WNOHANG)[0]:
+                    os._exit(0)
+                time.sleep(0.005)
+            try:
+                os.kill(adapter, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(adapter, 0)
+        finally:
+            # Worker death may break the startup pipe before supervision starts.
+            if adapter:
+                try:
+                    if not os.waitpid(adapter, os.WNOHANG)[0]:
+                        os.kill(adapter, signal.SIGKILL)
+                        os.waitpid(adapter, 0)
+                except (ChildProcessError, ProcessLookupError):
+                    pass
+            os._exit(0)
+    os.close(send)
+    os.close(watch_send)
+    deadline = time.monotonic() + ADAPTER_TIMEOUT_SECONDS
+    data = bytearray()
+    try:
+        if not select.select([watch_receive], [], [], ADAPTER_TIMEOUT_SECONDS)[0]:
+            raise CommandWorkerError("authority adapter startup timed out")
+        identity = os.read(watch_receive, 64)
+        if not identity.isdigit():
+            raise CommandWorkerError("authority adapter startup failed")
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([receive], [], [], remaining)[0]:
+                raise CommandWorkerError("authority adapter timed out")
+            chunk = os.read(receive, MAX_AUTHORITY_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > MAX_AUTHORITY_BYTES:
+                raise CommandWorkerError("authority adapter response too large")
+        try:
+            return json.loads(data)
+        except (ValueError, UnicodeError):
+            raise CommandWorkerError("authority adapter failed or timed out") from None
+    finally:
+        os.close(receive)
+        os.close(watch_receive)
+        # Watchdog enforces its own deadline, reaps and exits without user code.
+        # Never signal a possibly reaped/reused adapter PID from this parent.
+        os.waitpid(pid, 0)
+
 
 PRODUCED_CONTRACT = "foundry-produced-authority.v1"
 SENSOR_FIELDS = {
@@ -82,21 +178,44 @@ class AuthorityProducer:
             directory = os.fstat(fd)
             if directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700:
                 raise CommandWorkerError("authority directory must be private and owner controlled")
-            lock = os.open(".producer-lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            lock = os.open(f".{name}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                            0o600, dir_fd=fd)
             try:
                 meta = os.fstat(lock)
                 if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
                     raise CommandWorkerError("authority producer lock is not private")
                 os.fchmod(lock, 0o600)
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise CommandWorkerError("authority command refresh already in progress") from None
                 # Revoke the old positive before any adapter can fail or block.
                 try:
                     os.unlink(name, dir_fd=fd)
                 except FileNotFoundError:
                     pass
                 os.fsync(fd)
-                yield fd
+                # Fixed private staging names bound crash debris to this command.
+                staging = f".{name}.staging"
+                try:
+                    staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+                else:
+                    try:
+                        try:
+                            os.unlink(name, dir_fd=staging_fd)
+                        except FileNotFoundError:
+                            pass
+                    finally:
+                        os.close(staging_fd)
+                    os.rmdir(staging, dir_fd=fd)
+                try:
+                    os.unlink(f".{name}.pending", dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+                os.fsync(fd)
+                yield fd, lock
             finally:
                 os.close(lock)
         finally:
@@ -111,12 +230,12 @@ class AuthorityProducer:
             raise CommandWorkerError("authority producer disabled")
         name = f"{command.id}.json"
         try:
-            with self._locked_snapshot(name) as directory_fd:
-                return self._publish(command, name, directory_fd)
+            with self._locked_snapshot(name) as (directory_fd, lock_fd):
+                return self._publish(command, name, directory_fd, lock_fd)
         except OSError as exc:
             raise CommandWorkerError("private authority publication unavailable") from exc
 
-    def _publish(self, command, filename, directory_fd):
+    def _publish(self, command, filename, directory_fd, lock_fd):
         from foundry.command_runtime import (
             FileAuthoritySource, MAX_AUTHORITY_BYTES, AUTHORITY_CONTRACT,
             RECIPE_AUTHORITY_CONTRACT,
@@ -124,9 +243,20 @@ class AuthorityProducer:
 
         if set(self.sensors) != set(SENSOR_FIELDS) or any(not callable(s) for s in self.sensors.values()):
             raise CommandWorkerError("independent authority source absent")
-        binding, lease, head = _binding_digest(command), _lease(command), self.current_head()
-        canonical = self.canonical(command)
-        readings = {name: sensor(command) for name, sensor in self.sensors.items()}
+        binding, lease = _binding_digest(command), _lease(command)
+
+        def read(callback):
+            return _bounded_read(callback, close_fds=(directory_fd, lock_fd))
+
+        def current_head():
+            return read(self.current_head)
+
+        def now_ms():
+            return read(self.now_ms)
+        head, canonical, readings = read(lambda: (
+            self.current_head(), self.canonical(command),
+            {name: sensor(command) for name, sensor in self.sensors.items()},
+        ))
         sources = {"canonical": canonical, **readings}
         if set(self.source_ids) != set(sources) or len(set(self.source_ids.values())) != len(sources):
             raise CommandWorkerError("independent authority source identities unavailable")
@@ -149,7 +279,7 @@ class AuthorityProducer:
         approval = document.get("approval")
         if not isinstance(approval, dict) or approval.get("state") != "approved" or local["host_available"] is not True:
             raise CommandWorkerError("authority missing, revoked or host unavailable")
-        now = self.now_ms()
+        now = now_ms()
         try:
             expiry = min(command.lease.expires_at, approval["expires_at"], document["preview"]["expires_at"],
                          *(reading["valid_until"] for reading in sources.values()))
@@ -162,21 +292,26 @@ class AuthorityProducer:
             "sources": {name: {k: v for k, v in reading.items() if k != "value"}
                         for name, reading in sources.items()}, "document": document,
         }
-        unwrap_snapshot(envelope, command, now, self.current_head)
+        unwrap_snapshot(envelope, command, now, current_head)
         encoded = _canonical(envelope)
         if len(encoded) > MAX_AUTHORITY_BYTES:
             raise CommandWorkerError("authority snapshot too large")
         # Validate with the same reader before the only externally visible rename.
-        with tempfile.TemporaryDirectory(dir=self.directory) as staging:
-            Path(staging).chmod(0o700)
+        staging = self.directory / f".{filename}.staging"
+        staging.mkdir(mode=0o700)
+        try:
+            staging.chmod(0o700)
             with Path(staging, filename).open("xb") as stream:
                 os.fchmod(stream.fileno(), 0o600)
                 stream.write(encoded)
-            FileAuthoritySource(staging, now_ms=self.now_ms, current_head=self.current_head).load(command)
+            FileAuthoritySource(staging, now_ms=now_ms, current_head=current_head).load(command)
+        finally:
+            Path(staging, filename).unlink(missing_ok=True)
+            staging.rmdir()
         if binding != _binding_digest(command) or lease != _lease(command):
             raise CommandWorkerError("authority command changed during production")
-        unwrap_snapshot(envelope, command, self.now_ms(), self.current_head)
-        temporary = ".authority-" + os.urandom(16).hex()
+        unwrap_snapshot(envelope, command, now_ms(), current_head)
+        temporary = f".{filename}.pending"
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                              0o600, dir_fd=directory_fd)
         renamed = False
@@ -186,7 +321,13 @@ class AuthorityProducer:
                 stream.write(encoded)
                 stream.flush()
                 os.fsync(stream.fileno())
-            unwrap_snapshot(envelope, command, self.now_ms(), self.current_head)
+            publication_started = time.monotonic()
+            publication_head, publication_now = read(lambda: (self.current_head(), self.now_ms()))
+            # Conservative upper bound includes read/IPC/reaping time before rename.
+            publication_now += int((time.monotonic() - publication_started) * 1000) + 1
+            if binding != _binding_digest(command) or lease != _lease(command):
+                raise CommandWorkerError("authority command changed during production")
+            unwrap_snapshot(envelope, command, publication_now, lambda: publication_head)
             os.replace(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             renamed = True
             try:
@@ -207,11 +348,22 @@ class RefreshingAuthoritySource:
         from foundry.command_runtime import FileAuthoritySource
 
         self.producer = producer
-        self.now_ms = producer.now_ms
+        self.now_ms = lambda: self._read(producer.now_ms)
         self.reader = FileAuthoritySource(
-            producer.directory, now_ms=self.now_ms, current_head=producer.current_head,
+            producer.directory, now_ms=self.now_ms, current_head=lambda: self._read(producer.current_head),
         )
 
+    @staticmethod
+    def _read(callback):
+        try:
+            return _bounded_read(callback)
+        except CommandWorkerError as exc:
+            raise CommandRevalidationError(str(exc)) from exc
+
     def load(self, command):
-        self.producer.publish(command)
-        return self.reader.load(command)
+        try:
+            self.producer.publish(command)
+            return self.reader.load(command)
+        except CommandWorkerError as exc:
+            # Worker scans report this command refused and continue independently.
+            raise CommandRevalidationError(str(exc)) from exc

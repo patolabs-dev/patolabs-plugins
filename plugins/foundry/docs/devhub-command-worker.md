@@ -402,6 +402,21 @@ HEAD reader. Source identifiers pin the configured adapter names; a string is
 not proof that an adapter is independent or operationally qualified. An unknown
 or mismatched adapter, unavailable host, or revoked approval aborts publication.
 
+`authority_producer.py::_bounded_read` runs trusted, fork-safe, read-only adapters
+in disposable child processes under a separate watchdog; callbacks must not start
+background work. `ADAPTER_TIMEOUT_SECONDS` sets a two-second deadline per read batch,
+including HEAD and clock reads; the watchdog kills and reaps a stalled adapter
+independently of adapter cooperation, including after worker death. Only JSON
+observations reach the parent, which alone publishes snapshots. A failed refresh
+returns a command-level revalidation refusal so `CommandWorker.run_once` can
+continue scanning other commands (`RefreshingAuthoritySource.load`). Per-command
+nonblocking locks reject concurrent refreshes of the same command while allowing
+other commands to progress (`AuthorityProducer._locked_snapshot`). Fixed staging
+and pending paths are cleaned on exceptions or the next refresh after a crash
+(`AuthorityProducer._locked_snapshot`, `AuthorityProducer._publish`). Lock files
+remain as stable coordination inodes; the adapter processes inherit no producer
+lock or directory descriptor (`_bounded_read`).
+
 For an already claimed command, trusted code can use
 `command_runtime.py::LiveRecipeAuthoritySource.for_claimed_producer`. Its
 `RefreshingAuthoritySource.load` first invalidates any old positive and requires
@@ -418,8 +433,9 @@ no approval or effect authorization.
 adapters. Its normal file-source and V1 path are unchanged. `CommandWorker.run_once`
 is a bounded scan, not a scheduled or permanent runner. Disposable tests exercise
 process recovery and invalidation with synthetic adapter inputs
-(`tests/test_authority_producer.py`); they do not prove an unattended operating host
-or a real quota observation. No qualified host availability or pre-effect quota
+(`tests/test_authority_producer.py`). The paired native HTTP and disposable
+PostgreSQL receipts are in [PLP-433 qualification](qualification/plp-433-native-qa.md);
+neither demonstrates an unattended operating host or a real quota observation. No qualified host availability or pre-effect quota
 source is configured here.
 
 Rollout remains separate from qualification: first DevHub compatible with named

@@ -157,11 +157,11 @@ def test_worker_process_restart_refuses_stale_positive_then_scans_once(tmp_path)
             multiprocessing.Event().wait(30)
         elif phase == "missing":
             producer.sensors.pop("quota")
-            try:
-                controller.run_once(command.project)
-            except CommandWorkerError:
-                assert not client.launch_events
-                output.send("refused")
+            outcomes = controller.run_once(command.project)
+            assert len(outcomes) == 1 and outcomes[0].status == "refused"
+            assert outcomes[0].detail == "revalidation_failed"
+            assert not client.launch_events
+            output.send("refused")
         else:
             assert controller.run_once(command.project)[0].status == "running"
             # Replay the wake at the already-running projection; it must not
@@ -193,37 +193,154 @@ def test_worker_process_restart_refuses_stale_positive_then_scans_once(tmp_path)
                 reader.load(command)
 
 
-def test_unknown_refresh_is_not_readable_while_adapter_is_waiting(tmp_path):
-    import threading
+@pytest.mark.timing_sensitive
+def test_hung_adapter_is_bounded_and_other_command_progresses(tmp_path, monkeypatch):
+    import multiprocessing
+    import time
 
+    from foundry import authority_producer
+
+    monkeypatch.setattr(authority_producer, "ADAPTER_TIMEOUT_SECONDS", 0.4)
     command, producer, reader, _, _ = setup_producer(tmp_path)
-    producer.publish(command)
-    entered, finish = threading.Event(), threading.Event()
+    target = producer.publish(command)
+    original = producer.canonical
+    ctx = multiprocessing.get_context("fork")
+    entered = ctx.Event()
+    receive, send = ctx.Pipe(duplex=False)
 
-    def revoked(_):
+    def hung(_):
         entered.set()
-        assert finish.wait(5)
-        return None
-
-    producer.canonical = revoked
-    failures = []
+        # Even a read ignoring SIGALRM cannot survive the parent deadline.
+        import signal
+        signal.signal(signal.SIGALRM, signal.SIG_IGN)
+        time.sleep(2)
+        (tmp_path / "late-write").write_text("unsafe")
+        return original(command)
 
     def refresh():
+        producer.canonical = hung
         try:
             producer.publish(command)
         except CommandWorkerError as exc:
-            failures.append(exc)
+            send.send(str(exc))
 
-    thread = threading.Thread(target=refresh)
-    thread.start()
+    process = ctx.Process(target=refresh)
+    process.start()
+    send.close()
     try:
-        assert entered.wait(5)
-        with pytest.raises(CommandWorkerError, match="absente"):
+        assert entered.wait(3)
+        assert not target.exists()
+        with pytest.raises(CommandWorkerError, match="in progress"):
+            producer.publish(command)
+        independent = replace(command, id="independent-command")
+        def independent_canonical(item):
+            result = original(item)
+            result["value"]["command"]["id"] = item.id
+            return result
+        producer.canonical = independent_canonical
+        producer.publish(independent)
+        producer.canonical = original
+        assert reader.load(independent)
+        assert receive.poll(3)
+        assert "timed out" in receive.recv()
+        process.join(3)
+        assert process.exitcode == 0
+        with pytest.raises(CommandWorkerError):
             reader.load(command)
+        time.sleep(2)
+        assert not (tmp_path / "late-write").exists()
+        assert not target.exists()
+        assert producer.publish(command) == target
+        assert reader.load(command)
     finally:
-        finish.set()
-        thread.join(5)
-    assert len(failures) == 1 and not thread.is_alive()
+        if process.is_alive():
+            process.kill()
+        process.join(3)
+        receive.close()
+
+
+@pytest.mark.timing_sensitive
+@pytest.mark.parametrize("callback", ["canonical", "quota", "current_head", "now_ms"])
+def test_hung_callbacks_reap_children_and_reprobe(tmp_path, monkeypatch, callback):
+    import time
+    from foundry import authority_producer
+
+    monkeypatch.setattr(authority_producer, "ADAPTER_TIMEOUT_SECONDS", 0.1)
+    command, producer, reader, _, _ = setup_producer(tmp_path)
+    target = producer.publish(command)
+    def hang(*_):
+        time.sleep(30)
+    owner = producer.sensors if callback == "quota" else producer.__dict__
+    previous = owner[callback]
+    owner[callback] = hang
+    for _ in range(3):
+        start = time.monotonic()
+        with pytest.raises(CommandWorkerError, match="timed out"):
+            producer.publish(command)
+        assert time.monotonic() - start < 2
+        assert not target.exists()
+        with pytest.raises(ChildProcessError):
+            os.waitpid(-1, os.WNOHANG)
+    owner[callback] = previous
+    producer.publish(command)
+    assert reader.load(command)
+
+
+@pytest.mark.timing_sensitive
+def test_killed_refresh_releases_lock_and_recovers_crash_debris(tmp_path, monkeypatch):
+    import multiprocessing
+    import signal
+    import time
+    from foundry import authority_producer
+
+    monkeypatch.setattr(authority_producer, "ADAPTER_TIMEOUT_SECONDS", 0.3)
+    command, producer, reader, _, _ = setup_producer(tmp_path)
+    target = producer.publish(command)
+    ctx = multiprocessing.get_context("fork")
+    receive, send = ctx.Pipe(duplex=False)
+
+    def hang(_):
+        signal.signal(signal.SIGALRM, signal.SIG_IGN)
+        send.send(os.getpid())
+        time.sleep(30)
+
+    def refresh():
+        producer.canonical = hang
+        producer.publish(command)
+
+    process = ctx.Process(target=refresh)
+    process.start()
+    send.close()
+    try:
+        assert receive.poll(3)
+        child = receive.recv()
+        process.kill()
+        process.join(3)
+        assert process.exitcode == -signal.SIGKILL
+        assert not target.exists()
+        # Child closes inherited lock descriptors; recovery need not await it.
+        staging = tmp_path / f".{command.id}.json.staging"
+        staging.mkdir(mode=0o700)
+        (staging / f"{command.id}.json").write_bytes(b"crash debris")
+        pending = tmp_path / f".{command.id}.json.pending"
+        pending.write_bytes(b"crash debris")
+        producer.publish(command)
+        assert reader.load(command)
+        assert not staging.exists() and not pending.exists()
+        time.sleep(0.5)
+        # macOS reaps orphaned children; Linux containers may retain zombies.
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            status = __import__("pathlib").Path(f"/proc/{child}/stat")
+            assert status.exists() and status.read_text().split()[2] == "Z"
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(3)
+        receive.close()
 
 
 def test_reader_rejects_open_generation_revoked_while_parsing(tmp_path, monkeypatch):
@@ -276,3 +393,97 @@ def test_claimed_composition_preserves_v1_and_requires_live_named_assignment(tmp
         source.load(command)
     with pytest.raises(CommandWorkerError, match="leased command"):
         source.load(replace(command, lease=None))
+
+
+@pytest.mark.parametrize("drift", ["head", "lease"])
+def test_final_publication_revalidates_and_cleans_pending(tmp_path, drift):
+    command, producer, reader, _, _ = setup_producer(tmp_path)
+    target = producer.publish(command)
+    pending = tmp_path / f".{command.id}.json.pending"
+    if drift == "head":
+        producer.current_head = lambda: ("b" if pending.exists() else "a") * 40
+    else:
+        producer.now_ms = lambda: 30_000 if pending.exists() else 10_000
+    with pytest.raises(CommandWorkerError):
+        producer.publish(command)
+    assert not pending.exists() and not target.exists()
+    with pytest.raises(CommandWorkerError):
+        reader.load(command)
+
+
+def test_failed_watchdog_handshake_reaps_started_adapter(tmp_path, monkeypatch):
+    import time
+    from foundry.authority_producer import _bounded_read
+
+    identity = tmp_path / "adapter-pid"
+    write = os.write
+
+    def broken_handshake(fd, payload):
+        if payload.isdigit():
+            deadline = time.monotonic() + 1
+            while not identity.exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            raise BrokenPipeError("worker disappeared")
+        return write(fd, payload)
+
+    def hang():
+        identity.write_text(str(os.getpid()))
+        time.sleep(30)
+
+    monkeypatch.setattr(os, "write", broken_handshake)
+    with pytest.raises(CommandWorkerError, match="startup failed"):
+        _bounded_read(hang)
+    assert identity.exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(identity.read_text()), 0)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(-1, os.WNOHANG)
+
+
+@pytest.mark.timing_sensitive
+def test_publication_expiry_includes_final_read_and_reaping_time(tmp_path):
+    import time
+
+    command, producer, _, _, _ = setup_producer(tmp_path)
+    pending = tmp_path / f".{command.id}.json.pending"
+
+    def clock():
+        if pending.exists():
+            time.sleep(0.05)
+            return 14_999
+        return 10_000
+
+    producer.now_ms = clock
+    with pytest.raises(CommandWorkerError, match="expired"):
+        producer.publish(command)
+    assert not pending.exists()
+    assert not (tmp_path / f"{command.id}.json").exists()
+
+
+def test_failed_producer_does_not_abort_scan(tmp_path):
+    from foundry.devhub_commands import CommandPage
+    from test_devhub_command_worker import FakeClient, WakeProvider, worker
+
+    command, producer, _, _, _ = setup_producer(tmp_path)
+    second = replace(command, id="independent-command")
+    producer.sensors.pop("quota")
+    source = RefreshingAuthoritySource(producer)
+
+    class TwoCommands(FakeClient):
+        def list_commands(self, _project, *, cursor, limit):
+            return CommandPage((command, second), None, False)
+
+    class RefusedProvider(WakeProvider):
+        def observe(self, item):
+            return source.load(item).observation
+
+        def launch(self, *args, **kwargs):
+            raise AssertionError("no provider effect is authorized")
+
+    client = TwoCommands(command)
+    outcomes = worker(tmp_path, client, RefusedProvider()).run_once(command.project)
+    assert [(item.command_id, item.status, item.detail) for item in outcomes] == [
+        (command.id, "refused", "revalidation_failed"),
+        (second.id, "refused", "revalidation_failed"),
+    ]
+    assert not client.launch_events
