@@ -4504,3 +4504,23 @@ def test_named_human_gate_revalidates_after_receipt_read(tmp_path, monkeypatch, 
         assert connection.execute(
             "SELECT status FROM primitive_receipts WHERE effect_id = ?", (envelope.effect_id,),
         ).fetchone() == (receipt.status,)
+
+
+def test_named_pause_uses_only_exact_durable_checkpoint(monkeypatch):
+    provider = object.__new__(CampaignCommandEffectProvider)
+    command = SimpleNamespace(id="command-1")
+    effect = SimpleNamespace(status="paused", effect_id=command.id, attempt_id="durable-attempt")
+    monkeypatch.setattr(provider, "requires_named_resume", lambda _: True)
+    monkeypatch.setattr(provider, "_persisted_attempt_id", lambda _: "durable-attempt")
+    monkeypatch.setattr(provider, "_named_waiting_checkpoint", lambda _: (None, "DEVHUB-21", 2, "gate", "binding"))
+    evidence = provider.verified_named_pause_evidence(command, effect)
+    assert evidence["issue_id"] == "DEVHUB-21"
+    assert evidence["attempt_id"] == "durable-attempt"
+    assert all(value is None for value in evidence["receipts"].values())
+    with pytest.raises(CommandWorkerError, match="provenance"):
+        provider.verified_named_pause_evidence(command, SimpleNamespace(
+            status="paused", effect_id=command.id, attempt_id="another-attempt",
+        ))
+    monkeypatch.setattr(provider, "_named_waiting_checkpoint", lambda _: None)
+    with pytest.raises(CommandWorkerError, match="provenance"):
+        provider.verified_named_pause_evidence(command, effect)

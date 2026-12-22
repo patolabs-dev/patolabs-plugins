@@ -1959,6 +1959,10 @@ class CommandWorker:
                     command, event_type=event_type, effect=receipt,
                 )
             )
+            if event_type == "paused" and receipt is not None:
+                pause_reader = getattr(self.provider, "verified_named_pause_evidence", None)
+                if callable(pause_reader):
+                    evidence = pause_reader(command, receipt)
             occurred_at = self.now_ms()
             if before_append is not None:
                 before_append(command)

@@ -702,7 +702,8 @@ class DevHubCommandClient:
                 raise ValueError("provenance événement DevHub invalide") from None
             normalized_receipts = _event_receipts_wire(receipts)
             if normalized_issue != command.epic_id and not (
-                command.state == "paused" and event_type == "running"
+                ((command.state == "paused" and event_type == "running")
+                 or (command.state == "running" and event_type == "paused"))
                 and self._recipe_capability(command) is not None
                 and all(value is None for value in normalized_receipts.values())
             ):

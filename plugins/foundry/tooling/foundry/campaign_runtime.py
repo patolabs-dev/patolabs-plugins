@@ -2657,15 +2657,7 @@ class CampaignCommandEffectProvider:
             read_command=client.get_command, read_binding=pending, read_receipt=transport.get,
         )
 
-    def read_recipe_resume_provenance(self, command: DevHubCommand, effect: EffectReceipt):
-        if (effect.effect_id != command.id or effect.attempt_id is None
-                or effect.attempt_id != self._persisted_attempt_id(command)):
-            return None
-        if self.consent_resume_reader is not None:
-            return self.consent_resume_reader(command, effect)
-        if self.recipe_client is None or command.lease is None:
-            return None
-
+    def _named_waiting_checkpoint(self, command: DevHubCommand):
         # Inspect the existing, exact campaign only; a wake cannot create a worktree
         # or invent a pending issue. Ambiguous multiple waits remain paused.
         campaign_dir = self.state / "campaigns" / command.id
@@ -2695,6 +2687,33 @@ class CampaignCommandEffectProvider:
                 or waiting[2] != "waiting" or primitive[0].status != "waiting"
                 or waiting[3] != primitive[0].proof_digest):
             return None
+        return store, issue, attempt, effect_id, binding
+
+    def verified_named_pause_evidence(self, command: DevHubCommand, effect: EffectReceipt):
+        """Project the unique provider-journalled human gate, not a candidate request."""
+        if not self.requires_named_resume(command):
+            return {}
+        checkpoint = self._named_waiting_checkpoint(command)
+        if (checkpoint is None or effect.status != "paused" or effect.effect_id != command.id
+                or effect.attempt_id is None or effect.attempt_id != self._persisted_attempt_id(command)):
+            raise CommandWorkerError("provenance de pause nominative indisponible")
+        _store, issue, _attempt, _effect_id, _binding = checkpoint
+        return {"issue_id": issue, "attempt_id": effect.attempt_id,
+                "receipts": dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure"))}
+
+    def read_recipe_resume_provenance(self, command: DevHubCommand, effect: EffectReceipt):
+        if (effect.effect_id != command.id or effect.attempt_id is None
+                or effect.attempt_id != self._persisted_attempt_id(command)):
+            return None
+        if self.consent_resume_reader is not None:
+            return self.consent_resume_reader(command, effect)
+        if self.recipe_client is None or command.lease is None:
+            return None
+
+        checkpoint = self._named_waiting_checkpoint(command)
+        if checkpoint is None:
+            return None
+        store, issue, attempt, effect_id, binding = checkpoint
         runtime = self.source.load(command)
         transport = RecipeConsentHttpReader.from_scoped_client(self.recipe_client)
         approved = self._verified_recipe_plan(command, runtime, transport)

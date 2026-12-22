@@ -369,6 +369,13 @@ uncertain codehost response retains the dispatch marker for observation only.
 This bounds the local decision to send the request; it cannot make revocation,
 GitHub base changes, or GitHub processing atomic across services.
 
+A named human-gate pause emits native event provenance for the child issue
+and the already persisted command attempt, with empty receipt slots. It reads
+the exact waiting proof in both local journals
+(`campaign_runtime.py::_named_waiting_checkpoint`); a missing or ambiguous
+checkpoint cannot supply that provenance, and a candidate request is not its
+source. Generic and V1 pauses do not add named provenance.
+
 The scoped service publication and reads of named requests/receipts send
 `X-DevHub-Recipe-Lease` with the exact current opaque lease identifier. It is not
 a bearer credential and does not replace the independently authenticated scoped

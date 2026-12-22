@@ -2477,3 +2477,26 @@ def test_wake_rechecks_exact_proofs_after_native_receipt_before_running(tmp_path
         assert outcome.status == "paused"
         assert client.event_evidence == [] and client.launch_events == []
         assert provider.resumes == provider.launches == 0
+
+
+def test_native_named_pause_serializes_child_attempt_and_empty_receipts(monkeypatch):
+    client = DevHubCommandClient(url="https://devhub.example", token="x" * 24)
+    outbound = []
+    def request(method, path, body=None, **_kwargs):
+        outbound.append(body)
+        return raw_command(state="paused", version=4, next_event_sequence=4)
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(client, "_recipe_capability", lambda _: "devhub-foundry-recipe-mode.v2")
+    empty = dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure"))
+    result = client.append_event(
+        command(state="running"), event_id="event-paused", sequence=3,
+        event_type="paused", occurred_at=100, lease_id="lease-1",
+        attempt_id="attempt-0123456789abcdef01234567", issue_id="DEVHUB-21",
+        receipts=empty, idempotency_key="event-paused-key",
+    )
+    assert result.state == "paused"
+    assert outbound[0]["provenance"] == {
+        "command_id": "command-1", "issue_id": "DEVHUB-21",
+        "attempt_id": "attempt-0123456789abcdef01234567", "source": "foundry",
+    }
+    assert outbound[0]["receipts"] == empty
