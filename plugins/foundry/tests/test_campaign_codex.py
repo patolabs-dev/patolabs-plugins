@@ -131,6 +131,29 @@ class CampaignCodexTests(unittest.TestCase):
                 self.assert_no_effect(result)
                 self.assertEqual(result["reason"], reason)
 
+    def test_duplicate_and_denied_fixtures_do_not_create_effects(self):
+        raw = fixture()
+        frozen = copy.deepcopy(raw)
+        baseline = qualify_fixture(raw)
+        self.assertEqual(qualify_fixture(raw), baseline)
+        self.assertEqual(raw, frozen)
+
+        for observation in ("authentication", "permission_mode", "quota_limit"):
+            denied = copy.deepcopy(raw)
+            denied["observations"][observation] = "unavailable"
+            first, repeated = qualify_fixture(denied), qualify_fixture(denied)
+            self.assertEqual(first, repeated)
+            self.assert_no_effect(repeated)
+            self.assertNotIn("receipt", repeated)
+            self.assertNotIn("proposal_sha256", repeated)
+
+    def test_default_command_provider_does_not_dispatch_codex_fixture(self):
+        from foundry.command_runtime import CampaignCommandEffectProvider
+        from foundry.campaign_runtime import IsolatedClaudeIssueExecutor
+
+        defaults = CampaignCommandEffectProvider.__init__.__kwdefaults__
+        self.assertIs(defaults["executor_factory"], IsolatedClaudeIssueExecutor)
+
     def test_entrypoint_reports_exit_status_without_external_effects(self):
         for available in (True, False):
             with self.subTest(available=available), TemporaryDirectory() as root:

@@ -18,3 +18,25 @@ and `::_trace`; the executable cases are in `tests/test_campaign_codex.py`.
 No paid invocation, provider fallback, tracker write, PR operation, deployment
 or global setting is exposed by this qualifier (`::main` and
 `::qualify_fixture`). A fixture pass is not approval to turn on an adapter.
+
+## Scope of the fixture and native follow-up
+
+The command is an offline classifier, not an executor or gate:
+
+```sh
+PYTHONPATH=plugins/foundry/tooling python3 -m foundry.campaign_codex --fixture /path/to/synthetic-fixture.json
+```
+
+It returns exit 0 only for an accepted synthetic bounded turn, 2 for a
+blocked fixture, and never enables a model, starts a subprocess, opens a PR or
+produces a tracker/deployment write. Repeat submissions and denied fixtures
+produce deterministic results without a new launch or fallback. A proposal is
+represented by a digest, not written to a worktree or promoted to an effect.
+The existing command worker remains on its original execution factory.
+
+A real host qualification must establish the actual Codex authentication,
+effective worktree and credential isolation, scoped tool/permission boundary,
+pre-effect quota and deadline enforcement, and same-thread resume with a
+durable idempotency record. A child fixture cannot provide the authoritative
+host snapshot or attest the orchestrator, receipt wake, or runtime on a
+disposable qualified host (PLP-433).
