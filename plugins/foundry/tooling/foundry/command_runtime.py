@@ -396,6 +396,10 @@ class FileAuthoritySource:
         if produced:
             # An open descriptor can outlive unlink. Reject a snapshot revoked
             # or replaced while its metadata and document were being checked.
+            # A clock adapter can block; perform its last call before taking
+            # the generation witness, not after it.
+            if self.now_ms() >= valid_until:
+                raise CommandWorkerError("produced authority generation changed")
             try:
                 current_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
@@ -407,8 +411,7 @@ class FileAuthoritySource:
                 raise CommandWorkerError("produced authority generation disappeared") from None
             if ((current_dir.st_dev, current_dir.st_ino) != (directory.st_dev, directory.st_ino)
                     or (current.st_dev, current.st_ino, current.st_ctime_ns, current.st_mode)
-                    != (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mode)
-                    or self.now_ms() >= valid_until):
+                    != (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mode)):
                 raise CommandWorkerError("produced authority generation changed")
         return RuntimeAuthority(
             observation, tuple(waves), tuple(plan["blockers"]), tuple(acceptance_mapping),

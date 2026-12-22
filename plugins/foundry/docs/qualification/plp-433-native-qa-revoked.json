@@ -8,8 +8,8 @@
       "foundry_worker.py": "76d00412bb2fd3c007df0d226959696b4ba475edb4c6dc3b8400a452b8bc3747"
     },
     "foundry": {
-      "authority_producer.py": "8073dbe220b74f67cfd85fc004ce760efd7c0b23c651af58976b2844763f7a80",
-      "command_runtime.py": "5b912543c9e0ebdd2c4b7905a8fa367c8e0d1320f952bf4cdf718ccae4a1df6d",
+      "authority_producer.py": "959f55bf4bfc7c6e87ce40b6d4eb6297d62b67e23f0e093dfc8f8fc98684bb01",
+      "command_runtime.py": "59af829ad8baa260465bb3b4715616e5bfddb4bfbc6004e20b8556316544531a",
       "command_worker.py": "592365bf4f795bf316d17601a66ce4b883e1a67280fef1495b20cb9f90e195a1"
     }
   },
@@ -22,78 +22,78 @@
   },
   "observations": {
     "pause": {
-      "command_id": "command_ae53547d-3d99-4719-9c26-af1129f2e03b",
-      "event_id": "event-f8b0198f960c67044100ae1c43ef2054",
+      "command_id": "command_4053f5df-7d31-4596-ad86-e9629e70c7b9",
+      "event_id": "event-b18c8a8ed34aaef743373b200cbf002e",
       "issue_id": "BCI-2",
-      "attempt_id": "attempt-00905b44d6fc72e8cfad2e1040ec7a61",
+      "attempt_id": "attempt-f8c96f8a61642f512a44c963b989414c",
       "sequence": 3,
-      "lease_id": "lease_a4623646-beee-42f5-a7bd-bd19226ef8e7",
-      "occurred_at_ms": 1797954306247,
-      "received_at_ms": 1797954306258
+      "lease_id": "lease_3e08cdb6-44d9-45a1-b55d-eec33ab79398",
+      "occurred_at_ms": 1797956156050,
+      "received_at_ms": 1797956156062
     },
     "process_exit": {
       "code": null,
       "signal": "SIGKILL"
     },
     "original_lease": {
-      "id": "lease_a4623646-beee-42f5-a7bd-bd19226ef8e7",
-      "heartbeat_at_ms": 1797954307196,
-      "expires_at_ms": 1797954337196
+      "id": "lease_3e08cdb6-44d9-45a1-b55d-eec33ab79398",
+      "heartbeat_at_ms": 1797956157006,
+      "expires_at_ms": 1797956187006
     },
     "consent": {
-      "command_id": "command_ae53547d-3d99-4719-9c26-af1129f2e03b",
-      "receipt_id": "ea8c6939-2e95-458f-a7dd-52c155d3d833",
+      "command_id": "command_4053f5df-7d31-4596-ad86-e9629e70c7b9",
+      "receipt_id": "8c7e02c5-b70b-4d0b-b515-57117b0dadf4",
       "request_id": "qa_effect",
-      "accepted_at_ms": 1797954307533,
+      "accepted_at_ms": 1797956157335,
       "pause_sequence": 4,
       "issue_id": "BCI-2",
-      "attempt_id": "attempt-00905b44d6fc72e8cfad2e1040ec7a61",
+      "attempt_id": "attempt-f8c96f8a61642f512a44c963b989414c",
       "binding_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-      "evidence_digest": "21d61ee7f4f672ff1b9cd0420226089114033a825cf5ba454f3b226fb38c8733",
+      "evidence_digest": "70a122540154b2198e3c55436ace2e0356e6c8f66756a879a7e45994c1d67271",
       "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "review_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "ci_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "snapshot_digest": "071810a5d98be2567661c4ae7be6d22b1d0b0873bf2cc1d9695e4103d4344da8",
-      "preview_digest": "44ec765bd7ef607fd63acdeda326290682165628399f26e6ae817ffb7bfbb81f",
+      "preview_digest": "7caf822058c4bbf4c1a00a5cec2696ed48a46e268690a1dc3b92bdf6df9b6ae4",
       "policy_digest": "02bf1853376b20ae2c8cb29dd9a9c56c2cf8f4bbe897e9ea0e7baca91756613f"
     },
     "refusal": {
       "kind": "authority-revoked",
-      "at_ms": 1797954308107,
+      "at_ms": 1797956157930,
       "append_count": 0,
       "event_ids_before": [
-        "event-aabaad07183b88f9b2517c92c3fc0e1d",
-        "event-06b43e8af3eded1ab01832e916ea0aa2",
-        "event-f8b0198f960c67044100ae1c43ef2054"
+        "event-cfedf8fdace52ea27b3fbcede0a16e0e",
+        "event-3e880ec2467df1ab11dc3f22107d40af",
+        "event-b18c8a8ed34aaef743373b200cbf002e"
       ],
       "event_ids_after": [
-        "event-aabaad07183b88f9b2517c92c3fc0e1d",
-        "event-06b43e8af3eded1ab01832e916ea0aa2",
-        "event-f8b0198f960c67044100ae1c43ef2054"
+        "event-cfedf8fdace52ea27b3fbcede0a16e0e",
+        "event-3e880ec2467df1ab11dc3f22107d40af",
+        "event-b18c8a8ed34aaef743373b200cbf002e"
       ],
       "worker_report": {
         "snapshot_removed": true,
-        "snapshot_prior_valid_until_ms": 1797954317205,
-        "snapshot_prior_checked_at_ms": 1797954308015
+        "snapshot_prior_valid_until_ms": 1797956167012,
+        "snapshot_prior_checked_at_ms": 1797956157823
       }
     },
     "expiry": {
-      "lease_id": "lease_a4623646-beee-42f5-a7bd-bd19226ef8e7",
-      "expired_at_ms": 1797954338060,
-      "observed_unknown_at_ms": 1797954338104
+      "lease_id": "lease_3e08cdb6-44d9-45a1-b55d-eec33ab79398",
+      "expired_at_ms": 1797956187879,
+      "observed_unknown_at_ms": 1797956188125
     },
     "running": {
-      "command_id": "command_ae53547d-3d99-4719-9c26-af1129f2e03b",
-      "event_id": "event-a31469bf54a0873eec9d04f5a20bff70",
+      "command_id": "command_4053f5df-7d31-4596-ad86-e9629e70c7b9",
+      "event_id": "event-60a08150320e49cdfd0bf93a8d0fbb04",
       "sequence": 4,
-      "lease_id": "lease_eede5ec0-a702-422b-83e8-71d522fdc93f",
-      "occurred_at_ms": 1797954338857,
-      "received_at_ms": 1797954338880,
+      "lease_id": "lease_4826646d-1152-4913-9d7d-1b7d44384fd5",
+      "occurred_at_ms": 1797956188898,
+      "received_at_ms": 1797956188922,
       "issue_id": "BCI-2",
-      "attempt_id": "attempt-00905b44d6fc72e8cfad2e1040ec7a61",
+      "attempt_id": "attempt-f8c96f8a61642f512a44c963b989414c",
       "event_count": 1,
       "receipt_slots_empty": true,
-      "worker_started_at_ms": 1797954338104
+      "worker_started_at_ms": 1797956188127
     }
   }
 }

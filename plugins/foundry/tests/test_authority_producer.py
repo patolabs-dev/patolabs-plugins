@@ -360,6 +360,87 @@ def test_reader_rejects_open_generation_revoked_while_parsing(tmp_path, monkeypa
         reader.load(command)
 
 
+
+@pytest.mark.parametrize("change", ["unlink", "replace"])
+def test_reader_rejects_generation_revoked_during_final_clock(tmp_path, change):
+    command, producer, reader, _, _ = setup_producer(tmp_path)
+    target = producer.publish(command)
+    calls = 0
+
+    def clock():
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            if change == "unlink":
+                target.unlink()
+            else:
+                producer.publish(command)
+        return 10_000
+
+    reader.now_ms = clock
+    with pytest.raises(CommandWorkerError, match="generation (disappeared|changed)"):
+        reader.load(command)
+    assert calls == 3
+
+
+def test_supervision_accepts_high_numbered_pipe_fds(monkeypatch):
+    import fcntl
+
+    from foundry import authority_producer
+
+    original = os.pipe
+
+    def high_pipe():
+        low_read, low_write = original()
+        high_read = high_write = None
+        try:
+            high_read = fcntl.fcntl(low_read, fcntl.F_DUPFD, 2048)
+            high_write = fcntl.fcntl(low_write, fcntl.F_DUPFD, 2048)
+            return high_read, high_write
+        except BaseException:
+            for fd in (high_read, high_write):
+                if fd is not None:
+                    os.close(fd)
+            raise
+        finally:
+            os.close(low_read)
+            os.close(low_write)
+
+    monkeypatch.setattr(authority_producer.os, "pipe", high_pipe)
+    assert authority_producer._bounded_read(lambda: {"ok": True}) == {"ok": True}
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError])
+def test_supervision_failure_is_typed_refusal_and_other_command_can_continue(tmp_path, monkeypatch, error):
+    from foundry import authority_producer
+    from foundry.command_worker import CommandRevalidationError
+
+    command, producer, reader, _, _ = setup_producer(tmp_path)
+    target = producer.publish(command)
+    source = RefreshingAuthoritySource(producer)
+    original = authority_producer.select.poll
+
+    def failing_poll():
+        raise error("simulated supervisor failure")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(authority_producer.select, "poll", failing_poll)
+        with pytest.raises(CommandRevalidationError, match="supervision failed"):
+            source.load(command)
+    assert not target.exists()
+    assert authority_producer.select.poll is original
+    independent = replace(command, id="independent-command")
+    canonical = producer.canonical
+
+    def read_independent(item):
+        result = canonical(item)
+        result["value"]["command"]["id"] = item.id
+        return result
+
+    producer.canonical = read_independent
+    producer.publish(independent)
+    assert reader.load(independent)
+
 def test_claimed_composition_preserves_v1_and_requires_live_named_assignment(tmp_path):
     from unittest.mock import Mock
 

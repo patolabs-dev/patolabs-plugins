@@ -13,10 +13,14 @@ from this public repository.
 
 ## Observed results
 
+Re-executed after the final-clock generation check and high-descriptor
+supervision corrections. The earlier receipts and timings remain in the
+preceding commit (698067a); they are not reused as evidence for these bytes.
+
 | Source rejected | Receipt → running (ms, including outage) | Expiry → running (ms) | Returned worker → running (ms) | Events appended during refusal | Running events after restoration |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Missing quota | 31,624 | 1,088 | 831 | 0 | 1 |
-| Revoked approval | 31,347 | 820 | 776 | 0 | 1 |
+| Missing quota | 31,372 | 820 | 709 | 0 | 1 |
+| Revoked approval | 31,587 | 1,043 | 795 | 0 | 1 |
 
 Sources: `plp-433-native-qa-missing.json` and `plp-433-native-qa-revoked.json`.
 The durations use `observations.running.received_at_ms` minus the corresponding

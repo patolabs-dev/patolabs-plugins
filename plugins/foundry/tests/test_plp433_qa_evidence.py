@@ -8,8 +8,8 @@ ROOT = Path(__file__).resolve().parents[1] / "docs" / "qualification"
 
 
 @pytest.mark.parametrize("case,durations", [
-    ("missing", (31624, 1088, 831)),
-    ("revoked", (31347, 820, 776)),
+    ("missing", (31372, 820, 709)),
+    ("revoked", (31587, 1043, 795)),
 ])
 def test_native_qa_receipts(case, durations):
     result = json.loads((ROOT / f"plp-433-native-qa-{case}.json").read_text())

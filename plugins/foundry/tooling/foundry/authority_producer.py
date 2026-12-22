@@ -18,6 +18,19 @@ from foundry.command_worker import CommandRevalidationError, CommandWorkerError,
 ADAPTER_TIMEOUT_SECONDS = 2.0
 
 
+def _await_pipe(fd: int, deadline: float) -> bool:
+    """Wait for data/EOF without select's descriptor-number limit."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLHUP)
+    ready = poller.poll(max(1, int(remaining * 1000)))
+    if any(flags & (select.POLLERR | select.POLLNVAL) for _, flags in ready):
+        raise CommandWorkerError("authority adapter supervision failed")
+    return any(flags & (select.POLLIN | select.POLLHUP) for _, flags in ready)
+
+
 def _bounded_read(callback, *, close_fds=()):
     """Run fork-safe, trusted read-only callbacks with a disposable watchdog.
 
@@ -82,14 +95,13 @@ def _bounded_read(callback, *, close_fds=()):
     deadline = time.monotonic() + ADAPTER_TIMEOUT_SECONDS
     data = bytearray()
     try:
-        if not select.select([watch_receive], [], [], ADAPTER_TIMEOUT_SECONDS)[0]:
+        if not _await_pipe(watch_receive, deadline):
             raise CommandWorkerError("authority adapter startup timed out")
         identity = os.read(watch_receive, 64)
         if not identity.isdigit():
             raise CommandWorkerError("authority adapter startup failed")
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([receive], [], [], remaining)[0]:
+            if not _await_pipe(receive, deadline):
                 raise CommandWorkerError("authority adapter timed out")
             chunk = os.read(receive, MAX_AUTHORITY_BYTES + 1 - len(data))
             if not chunk:
@@ -101,6 +113,8 @@ def _bounded_read(callback, *, close_fds=()):
             return json.loads(data)
         except (ValueError, UnicodeError):
             raise CommandWorkerError("authority adapter failed or timed out") from None
+    except (OSError, ValueError) as exc:
+        raise CommandWorkerError("authority adapter supervision failed") from exc
     finally:
         os.close(receive)
         os.close(watch_receive)
