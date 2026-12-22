@@ -298,16 +298,16 @@ Aucun runner réel ni déploiement n’est invoqué par ces essais.
 
 ### Recette DevHub nominative (opt-in)
 
-La reprise DevHub nominative n'est disponible que pour un plan d'autorité
-`foundry-command-authority.v4`. Le document porte un sidecar `recipe_plan`
-(digest et affectation `recipe_testers` explicite `human:<uuid>` pour chaque
-ticket), distinct des octets de l'aperçu natif. Le worker recoupe les deux
-digests et vérifie que le sidecar DevHub courant conserve son caractère
-nominatif et sa carte approuvée. Le workflow local et les plans antérieurs
+La reprise DevHub nominative exige soit `foundry-command-authority.v4`, soit un
+snapshot hôte v3 déjà valide enrichi en mémoire via le sidecar DevHub canonique
+actif ; aucun fichier v4 n'est fabriqué ni réécrit. Les deux digests (aperçu
+natif et sidecar) sont recoupés et le sidecar doit porter la carte approuvée
+`recipe_testers` explicite `human:<uuid>` pour chaque ticket. Sans cette
+autorité, aucune reprise nominative ni recours au gate local. Le workflow local et les plans antérieurs
 ne changent pas. Le mode natif immuable est relu avant le bail, indépendamment
 de la validité courante du sidecar. Un worker ancien ne peut pas acquérir ou
-étendre un bail nommé ; un document v3 face au mode nommé, ou un mode inconnu,
-bloque avant le bail. Une ancienne identité collective ne permet aucune conversion. Le choix ou la confirmation du destinataire doit
+étendre un bail nommé. Un mode inconnu, ou un v3 que le sidecar actif ne
+permet pas d'enrichir, bloque avant le bail. Une ancienne identité collective ne permet aucune conversion. Le choix ou la confirmation du destinataire doit
 être visible avant approbation ; le worker ne choisit jamais le testeur.
 
 Sous bail courant, le worker peut publier une demande pour l'unique gate

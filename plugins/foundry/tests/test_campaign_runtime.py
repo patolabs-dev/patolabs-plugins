@@ -4192,3 +4192,60 @@ def test_campaign_runtime_rejects_untranslated_claude_model_before_state(tmp_pat
             object(), root=tmp_path, state_directory=state, owner_id="owner-1",
         )
     assert not state.exists()
+
+
+@pytest.mark.parametrize("failure_point", ["slow_ci", "dispatch"])
+def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, failure_point):
+    from foundry.devhub_recipe_consent import DevHubConsentPort
+
+    events = []
+    clock = [10_000]
+
+    class MergeReceipts:
+        def coordinates(self, _campaign_id, _issue_id, _attempt, step):
+            return StepReceipt(f"effect-{step}-12345678", "completed", DIGEST_A), 7, HEAD, BASE
+
+        def record(self, *_args, **_kwargs):
+            pytest.fail("No merge receipt may be recorded after revocation or expiry")
+
+    def live(_local):
+        events.append("live")
+        return ({}, {}) if clock[0] < 11_000 else None
+
+    # This injectable test seam returns the verdict of validated transport at its read point.
+    class TimedPort(DevHubConsentPort):
+        def read_authority(self, *, now_ms, **_local):
+            return "valid-before-deadline" if live(_local) is not None and now_ms < 11_000 else None
+
+    runner = FoundryPrimitiveRunner(
+        tmp_path, worktree_directory=tmp_path / "worktrees", receipts=MergeReceipts(),
+        now_ms=lambda: clock[0], attempt_id="attempt-42", devhub_consent=TimedPort(live),
+    )
+    pr = SimpleNamespace(number=7, sha=HEAD, base_sha=BASE, url="https://example.invalid/pr/7")
+    runner._codehost_coordinates = lambda _: (tmp_path, object(), "owner/repo", pr)
+    runner._review_observation = lambda _: (
+        StepReceipt("effect-review-12345678", "completed", DIGEST_A), pr, True,
+    )
+
+    def read_ci(_):
+        if failure_point == "slow_ci":
+            clock[0] = 11_000
+        return StepReceipt("effect-ci-12345678", "completed", DIGEST_A), pr
+
+    runner._ci_observation = read_ci
+
+    def worktree(*_args):
+        assert failure_point == "dispatch"
+        clock[0] = 11_000
+        return tmp_path
+
+    runner.worktree = worktree
+    runner._run = lambda *_a, **_k: pytest.fail("No merge subprocess after receipt expiry")
+    envelope = EffectEnvelope(
+        "campaign-1", "command-1", "DEVHUB", "DEVHUB-20", "DEVHUB-21", 1,
+        "merge", "effect-merge-12345678", "work-merge-12345678", "lease-1",
+        20_000, DIGEST_A, DIGEST_B, DIGEST_C, None, 0,
+    )
+    with pytest.raises(CampaignRevalidationError, match="human_gate_expired"):
+        runner.merge_issue(envelope, engage=lambda: pytest.fail("Do not mark an effect after expiry"))
+    assert events == (["live"] if failure_point == "slow_ci" else ["live", "live"])

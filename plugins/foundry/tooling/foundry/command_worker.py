@@ -2231,11 +2231,16 @@ class CommandWorker:
 
     def _execute(self, command: DevHubCommand) -> WorkerOutcome:
         preflight_recipe = getattr(self.provider, "preflight_recipe_lease", None)
-        if callable(preflight_recipe) and not preflight_recipe(command):
-            return WorkerOutcome(command.id, "deferred", "recipe_mode_unverified")
+        terminal_mode = getattr(self.provider, "late_terminal_local_mode", None)
+        checked_authority = False
         late_hook = getattr(self.provider, "late_terminal_evidence", None)
         if (command.lease is not None and command.lease.expires_at <= self.now_ms()
                 and callable(late_hook)):
+            local_terminal_only = callable(terminal_mode) and terminal_mode(command)
+            if not local_terminal_only and callable(preflight_recipe):
+                if not preflight_recipe(command):
+                    return WorkerOutcome(command.id, "deferred", "recipe_mode_unverified")
+                checked_authority = True
             required, evidence = late_hook(command)
             if required:
                 if evidence is None:
@@ -2253,6 +2258,8 @@ class CommandWorker:
                     lease_id=command.lease.id, **evidence,
                 )
                 return WorkerOutcome(command.id, "completed", "late_terminal_fact_published")
+        if not checked_authority and callable(preflight_recipe) and not preflight_recipe(command):
+            return WorkerOutcome(command.id, "deferred", "recipe_mode_unverified")
         stale_recovery = command.state == "unknown" and command.projection_stale
         claimed = self._claim(command)
         binding = _binding_digest(claimed)

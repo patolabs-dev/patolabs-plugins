@@ -1171,15 +1171,6 @@ class FoundryPrimitiveRunner:
         if (self.attempt_id is None or review[1:] != (pr.number, pr.sha, pr.base_sha)
                 or ci[1:] != (pr.number, pr.sha, pr.base_sha)):
             return None
-        authority = self.devhub_consent.read_authority(
-            campaign_id=envelope.campaign_id, issue=envelope.issue_id,
-            attempt=envelope.attempt, attempt_id=self.attempt_id, effect_id=envelope.effect_id,
-            binding_digest=envelope.binding_digest, request_id=envelope.effect_id,
-            head_sha=pr.sha, pr_url=pr.url, review_digest=review[0].proof_digest,
-            ci_digest=ci[0].proof_digest, now_ms=self.now_ms(),
-        )
-        if authority is None:
-            return None
         current_review, review_pr, recordable = self._review_observation(
             replace(envelope, step="review", effect_id=review[0].effect_id),
         )
@@ -1190,7 +1181,17 @@ class FoundryPrimitiveRunner:
                 or (review_pr.number, review_pr.sha, review_pr.base_sha) != review[1:]
                 or (ci_pr.number, ci_pr.sha, ci_pr.base_sha) != ci[1:]):
             return None
-        return authority
+        return self._read_named_authority(envelope, pr=pr, review=review, ci=ci)
+
+    def _read_named_authority(self, envelope, *, pr, review, ci):
+        assert self.devhub_consent is not None
+        return self.devhub_consent.read_authority(
+            campaign_id=envelope.campaign_id, issue=envelope.issue_id,
+            attempt=envelope.attempt, attempt_id=self.attempt_id, effect_id=envelope.effect_id,
+            binding_digest=envelope.binding_digest, request_id=envelope.effect_id,
+            head_sha=pr.sha, pr_url=pr.url, review_digest=review[0].proof_digest,
+            ci_digest=ci[0].proof_digest, now_ms=self.now_ms(),
+        )
 
     def human_gate(self, envelope: EffectEnvelope) -> StepReceipt:
         _worktree, _codehost, _repo, pr = self._codehost_coordinates(envelope)
@@ -1259,8 +1260,22 @@ class FoundryPrimitiveRunner:
         )
         if self._human_authority(human_envelope, pr=pr, review=review, ci=ci) is None:
             raise CampaignRevalidationError("human_gate_expired")
+        def before_dispatch() -> None:
+            if self.devhub_consent is not None:
+                # The issue primitive independently rechecks its gates. Re-read named
+                # consent and scoped lease last, after slower review/CI checks and
+                # command preparation, before marking or launching any new effect.
+                _wt, _host, _repo, current = self._codehost_coordinates(envelope)
+                if (current.number, current.sha, current.base_sha, current.url) != (
+                    pr.number, pr.sha, pr.base_sha, pr.url,
+                ):
+                    raise CampaignRevalidationError("merge_recipe_coordinates_changed")
+                if self._read_named_authority(human_envelope, pr=current, review=review, ci=ci) is None:
+                    raise CampaignRevalidationError("human_gate_expired")
+            engage()
+
         self._issue_command(
-            envelope, "merge", str(pr.number), before_dispatch=engage,
+            envelope, "merge", str(pr.number), before_dispatch=before_dispatch,
         )
         receipt = self._receipt(
             envelope, "completed", [envelope.effect_id, pr.number, pr.sha],
@@ -2411,6 +2426,14 @@ class CampaignCommandEffectProvider:
         if (mode == "named-v2") != local_named:
             raise CampaignRevalidationError("devhub_recipe_mode_mismatch")
         return local_named
+
+    def late_terminal_local_mode(self, command: DevHubCommand) -> bool:
+        """Local V1 mode is sufficient only for reconciliation of an existing fact."""
+        if self.recipe_client is None:
+            return False
+        return RecipeConsentHttpReader.from_scoped_client(self.recipe_client).mode(
+            command=command,
+        ) == "local-v1"
 
     def preflight_recipe_lease(self, command: DevHubCommand) -> bool:
         """Fail closed before claim (or after restart before renewing the lease)."""

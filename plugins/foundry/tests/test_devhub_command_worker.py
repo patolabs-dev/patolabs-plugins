@@ -2261,3 +2261,39 @@ def test_named_recipe_running_uses_exact_existing_attempt(tmp_path, consent, del
         assert client.event_evidence == []
         assert provider.resumes == 0
     assert provider.launches == 0
+
+
+@pytest.mark.parametrize("mode,has_proof,expected", [
+    ("local-v1", True, "late_terminal_fact_published"),
+    ("local-v1", False, "terminal_evidence_unavailable"),
+    ("named-v2", True, "recipe_mode_unverified"),
+    (None, True, "recipe_mode_unverified"),
+])
+def test_expired_lease_late_terminal_scopes_authority_exception(tmp_path, mode, has_proof, expected):
+    item = command(state="unknown", projection_stale=True,
+                   lease=CommandLease("old-lease", "worker-1", 9000, 8000))
+
+    class Client(FakeClient):
+        def publish_late_terminal(self, command, **payload):
+            assert command == item and payload["lease_id"] == item.lease.id
+            assert payload["attempt_id"] == "attempt-original"
+            self.launch_events.append("historical-fact")
+
+    class Provider(FakeProvider):
+        def preflight_recipe_lease(self, _):
+            return False  # The host authority file no longer exists.
+
+        def late_terminal_local_mode(self, _):
+            return mode == "local-v1"
+
+        def late_terminal_evidence(self, _):
+            assert mode == "local-v1"
+            return True, ({"attempt_id": "attempt-original", "original_closure": {
+                "outcome": {"receipt": {"issued_at": 8500}},
+            }} if has_proof else None)
+
+    c, p = Client(item), Provider()
+    outcomes = worker(tmp_path, c, p).run_once(item.project)
+    assert [outcome.detail for outcome in outcomes] == [expected]
+    assert c.launch_events == (["historical-fact"] if expected == "late_terminal_fact_published" else [])
+    assert c.claim_calls == c.heartbeat_calls == p.launches == p.resumes == 0
