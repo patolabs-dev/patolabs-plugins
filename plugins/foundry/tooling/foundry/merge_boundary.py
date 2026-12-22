@@ -103,11 +103,15 @@ def bridge(check):
         parent.close()
 
 
-def require_live_deadline(approved):
+def require_live_deadline(approved, *, checked=None):
+    current = sample_authority_clock()
     if (not isinstance(approved, dict) or set(approved) != {"deadline_ms", "monotonic_ns"}
             or any(type(value) is not int for value in approved.values())
-            or time.time_ns() // 1_000_000 >= approved["deadline_ms"]
-            or time.monotonic_ns() >= approved["monotonic_ns"]):
+            or current[1] >= approved["deadline_ms"] * 1_000_000
+            or current[0] >= approved["monotonic_ns"]
+            or (checked is not None and not authority_clock_live(
+                approved["deadline_ms"], approved["monotonic_ns"], checked, current,
+            ))):
         raise BoundaryRefused("named merge boundary deadline unavailable or elapsed")
 
 
@@ -147,4 +151,13 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # Executed by absolute path with -I -S from the installed tooling. Never
+    # resolve Python code from the candidate cwd, environment, or site hooks.
+    if not sys.flags.isolated or not sys.flags.no_site or __package__:
+        raise SystemExit("isolated named merge boundary required")
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    # Match the canonical exception type imported by foundry.issue.
+    sys.modules["foundry.merge_boundary"] = sys.modules[__name__]
     main()

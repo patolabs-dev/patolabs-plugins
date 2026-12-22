@@ -4268,7 +4268,7 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
         pytest.fail("GitHub write must be unreachable after revoked consent or HEAD drift")
 
     def child(argv, **kwargs):
-        assert argv[2] == "foundry.merge_boundary"
+        assert argv[1:4] == ["-I", "-S", str(runner.tooling_root / "foundry" / "merge_boundary.py")]
         assert kwargs["pass_fds"] == (int(argv[-2]),)
         with pytest.raises(SystemExit, match="named merge boundary refused"):
             merge_boundary.main([argv[-4], argv[-3], str(os.dup(int(argv[-2]))), argv[-1]])
@@ -4316,3 +4316,90 @@ def test_named_ci_material_binds_both_native_sources(source):
     rows[source] = [replace(before, native_id=None)]
     with pytest.raises(ValueError, match="identity evidence unavailable"):
         observed()
+
+
+def test_named_merge_boundary_launches_installed_code_in_real_isolated_python(tmp_path, monkeypatch):
+    import shutil
+    import sys
+    from pathlib import Path
+
+    from foundry import merge_boundary
+
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    injected = tmp_path / "ambient-pythonpath"
+    injected.mkdir()
+    marker = tmp_path / "untrusted-import"
+    shadow = f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+    for location in (candidate, injected):
+        package = location / "foundry"
+        package.mkdir()
+        (package / "__init__.py").write_text(shadow)
+        (package / "merge_boundary.py").write_text(shadow)
+        (location / "sitecustomize.py").write_text(shadow)
+        (location / "json.py").write_text(shadow)
+    monkeypatch.setenv("PYTHONPATH", str(injected))
+    monkeypatch.setenv("PYTHONSTARTUP", str(injected / "sitecustomize.py"))
+    monkeypatch.setenv("PATH", f".:{candidate}:/usr/bin:/bin")
+
+    runtime = FoundryPrimitiveRunner(
+        tmp_path, worktree_directory=tmp_path / "worktrees", receipts=None,
+    )
+    monkeypatch.setattr(runtime, "worktree", lambda *_args: candidate)
+
+    # Real installed imports under the entrypoint flags; invalid descriptor
+    # stops the CLI without any tracker/CI/code-host operation.
+    actual = runtime.tooling_root / "foundry" / "merge_boundary.py"
+    smoke = subprocess.run(
+        [sys.executable, "-I", "-S", str(actual), "APP-2", "1", "0", "effect-ci-boundary"],
+        cwd=candidate, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert smoke.returncode == 1
+    assert smoke.stderr.strip() == "named merge boundary unavailable"
+    assert not marker.exists()
+
+    # Real bridge subprocess + inherited socket, replacing the downstream
+    # issue only in the trusted disposable installed tree (no code-host call).
+    installed = tmp_path / "installed"
+    package = installed / "foundry"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    shutil.copyfile(merge_boundary.__file__, package / "merge_boundary.py")
+    (package / "issue.py").write_text(
+        "import os, sys\n"
+        "from foundry.merge_boundary import BoundaryRefused\n"
+        "def merge(issue, number, *, before_codehost_write, ci_effect_id):\n"
+        f"    assert os.getcwd() == {str(candidate.resolve())!r}\n"
+        "    assert sys.flags.isolated and sys.flags.no_site\n"
+        "    assert not any(key.startswith('PYTHON') for key in os.environ)\n"
+        "    assert os.environ['PATH'] == '/usr/bin:/bin'\n"
+        "    before_codehost_write(issue=issue, number=int(number), ci=ci_effect_id)\n"
+        "    raise BoundaryRefused('safe disposable pre-dispatch stop')\n"
+    )
+    runtime.tooling_root = Path(installed.resolve())
+    envelope = EffectEnvelope(
+        "campaign-1", "command-1", "DEVHUB", "DEVHUB-20", "DEVHUB-21", 1,
+        "merge", "effect-merge-12345678", "work-merge-12345678", "lease-1",
+        20_000, DIGEST_A, DIGEST_B, DIGEST_C, None, 0,
+    )
+    observed = []
+
+    def authorize(coordinates):
+        observed.append(coordinates)
+        return time.time_ns() // 1_000_000 + 5_000
+
+    with pytest.raises(merge_boundary.KnownMergeNotDispatched):
+        runtime._issue_command(
+            envelope, "merge", "7", merge_boundary_check=authorize,
+            ci_effect_id="effect-ci-boundary",
+        )
+    assert observed == [{"issue": "DEVHUB-21", "number": 7, "ci": "effect-ci-boundary"}]
+    assert not marker.exists()
+
+    # PATH="" would search cwd, so the intersection cannot be empty.
+    monkeypatch.setenv("PATH", f".:{candidate}")
+    with pytest.raises(CampaignRevalidationError, match="merge_recipe_boundary_unavailable"):
+        runtime._issue_command(
+            envelope, "merge", "7", merge_boundary_check=lambda *_: pytest.fail("child started"),
+            ci_effect_id="effect-ci-boundary",
+        )

@@ -2107,7 +2107,8 @@ def test_named_merge_refuses_drift_or_elapsed_deadline_during_final_read(monkeyp
                 wall[0] += 100_000_000
             if change == "clock_rollback":
                 wall[0] -= 50_000_000
-                mono[0] += 100_000_000
+                mono[0] += 10_000_000
+                assert wall[0] < 1_100_000_000 and mono[0] < 10_100_000_000
         return original
 
     def merge_pr(*_args, **kwargs):

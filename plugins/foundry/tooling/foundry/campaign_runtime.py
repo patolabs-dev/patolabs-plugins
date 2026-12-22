@@ -871,22 +871,36 @@ class FoundryPrimitiveRunner:
             environment[RECEIPT_DIRECTORY_ENV] = str(
                 self.execution_receipts.directory
             )
-        current = environment.get("PYTHONPATH")
-        environment["PYTHONPATH"] = (
-            str(self.tooling_root) if not current else f"{self.tooling_root}{os.pathsep}{current}"
-        )
         if merge_boundary_check is not None:
             if (action != "merge" or before_dispatch is not None or len(extra) != 1
                     or ci_effect_id is None or _IDENTIFIER.fullmatch(ci_effect_id) is None):
                 raise CampaignError("frontière nominative de merge invalide")
             from foundry.merge_boundary import KnownMergeNotDispatched, bridge
 
-            # Receipt/lease credentials stay in the authenticated parent.
-            environment.pop("DEVHUB_COMMAND_TOKEN", None)
+            # Only installed tooling receives the private descriptor. Isolated
+            # Python ignores cwd/PYTHONPATH, and -S prevents site hooks/.pth.
+            entry = self.tooling_root / "foundry" / "merge_boundary.py"
+            if entry.resolve() != entry or not entry.is_file():
+                raise CampaignRevalidationError("merge_recipe_boundary_unavailable")
+            # Receipt/lease credentials stay in the authenticated parent; avoid
+            # interpreter and loader overrides before the isolated flags apply.
+            environment = {
+                name: value for name, value in environment.items()
+                if name != "DEVHUB_COMMAND_TOKEN"
+                and not name.startswith(("PYTHON", "LD_", "DYLD_"))
+            }
+            candidate = cwd.resolve()
+            trusted_path = [
+                part for part in os.get_exec_path(environment)
+                if Path(part).is_absolute() and not Path(part).resolve().is_relative_to(candidate)
+            ]
+            if not trusted_path:
+                raise CampaignRevalidationError("merge_recipe_boundary_unavailable")
+            environment["PATH"] = os.pathsep.join(trusted_path)
             try:
                 with bridge(merge_boundary_check) as (descriptor, invoked, failure, not_dispatched):
                     result = self._run(
-                        [sys.executable, "-m", "foundry.merge_boundary", envelope.issue_id,
+                        [sys.executable, "-I", "-S", str(entry), envelope.issue_id,
                          extra[0], str(descriptor), ci_effect_id], cwd=cwd, operation=action, env=environment,
                         pass_fds=(descriptor,),
                     )
@@ -899,6 +913,10 @@ class FoundryPrimitiveRunner:
             if not invoked or not_dispatched:
                 raise CampaignRevalidationError("merge_recipe_boundary_unreached")
             return result
+        current = environment.get("PYTHONPATH")
+        environment["PYTHONPATH"] = (
+            str(self.tooling_root) if not current else f"{self.tooling_root}{os.pathsep}{current}"
+        )
         if before_dispatch is not None:
             before_dispatch()
         return self._run(

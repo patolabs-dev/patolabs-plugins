@@ -936,13 +936,16 @@ def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None, ci_effec
                     ci_effect_id, pr.sha, named_gate, named=True,
                 )),
             )
-            from foundry.merge_boundary import BoundaryRefused, require_live_deadline
+            from foundry.merge_boundary import (
+                BoundaryRefused, require_live_deadline, sample_authority_clock,
+            )
 
             # This block ends before the merge method can be called. Never
             # report failure from merge_pr (including transport errors) as unsent.
             try:
+                authorized_clock = sample_authority_clock()
                 _require_unchanged_pr_coordinates(ch, repo, pr_number, pr, named_base)
-                require_live_deadline(approved)
+                require_live_deadline(approved, checked=authorized_clock)
             except BoundaryRefused:
                 raise
             except (Exception, SystemExit) as exc:
