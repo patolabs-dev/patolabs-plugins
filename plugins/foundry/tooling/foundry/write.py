@@ -2069,16 +2069,43 @@ def link_adr_issue(tracker, adr, issue_ref: str):
     )
 
 
-def ci_proof_material(effect_id: str, sha: str, verdict: dict) -> dict:
+def ci_proof_material(effect_id: str, sha: str, verdict: dict, *, named: bool = False) -> dict:
     """Canonical evidence shared by campaign receipts and the native merge gate."""
-    return {
+    material = {
         "effect_id": effect_id, "head": sha, "passed": verdict["passed"],
         "pending": sorted(verdict["pending"]), "failing": sorted(verdict["failing"]),
         "total": verdict["total"], "waived": verdict["waived"],
     }
 
+    if named:
+        evidence = verdict.get("native_evidence")
+        if not evidence or verdict["waived"]:
+            raise ValueError("named CI identity evidence unavailable")
+        material.update(schema_version="foundry-named-ci.v1", sources=evidence)
+    return material
 
-def ci_gate(codehost, repo: str, sha: str, allow_no_ci: bool = False) -> dict:
+
+def _ci_native_evidence(sources) -> dict | None:
+    result = {}
+    for source, checks in sources.items():
+        by_id = {}
+        for check in checks:
+            ident = getattr(check, "native_id", None)
+            state = getattr(check, "native_state", None)
+            if (type(ident) is not int or ident <= 0 or not isinstance(state, str) or not state
+                    or not isinstance(check.name, str) or not check.name
+                    or not isinstance(check.status, str) or not check.status
+                    or (check.conclusion is not None and not isinstance(check.conclusion, str))):
+                return None
+            row = (ident, check.name, state, check.status, check.conclusion)
+            if ident in by_id and by_id[ident] != row:
+                return None
+            by_id[ident] = row
+        result[source] = [by_id[ident] for ident in sorted(by_id)]
+    return result
+
+
+def ci_gate(codehost, repo: str, sha: str, allow_no_ci: bool = False, *, named: bool = False) -> dict:
     """The merge invariant, in code. Returns a verdict; callers MUST honor `passed`.
 
     Reads BOTH CI sources — check-runs AND the legacy commit-status API (Jenkins,
@@ -2102,7 +2129,9 @@ def ci_gate(codehost, repo: str, sha: str, allow_no_ci: bool = False) -> dict:
     limites assumées). The verdict carries waived=True for the audit trail. Failing,
     pending, or all-skipped checks are never waivable.
     """
-    checks = codehost.check_runs(repo, sha) + codehost.commit_statuses(repo, sha)
+    sources = {"check_runs": codehost.check_runs(repo, sha),
+               "commit_statuses": codehost.commit_statuses(repo, sha)}
+    checks = sources["check_runs"] + sources["commit_statuses"]
     pending = [c.name for c in checks if c.status != "completed"]
     failing = [
         c.name
@@ -2116,6 +2145,7 @@ def ci_gate(codehost, repo: str, sha: str, allow_no_ci: bool = False) -> dict:
         ci_seen = codehost.ci_expected(repo, sha)
         waived = not ci_seen
     return {
+        **({"native_evidence": _ci_native_evidence(sources)} if named else {}),
         "passed": (proven or waived) and not pending and not failing,
         "waived": waived,
         "pending": pending,

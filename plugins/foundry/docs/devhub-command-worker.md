@@ -332,3 +332,14 @@ historique est toujours `local-v1` et qu'un mode inconnu ou un ancien DevHub
 qui répond 404 bloque les nouveaux workers (sans fallback). Publier ensuite
 Foundry. N'activer le mode V2 qu'après validation explicite du parcours,
 y compris rejet de claim, heartbeat et écriture par un runtime ancien.
+
+For named V2 merges, the CI approval digest uses `foundry-named-ci.v1`.
+It binds the native Check Run and legacy Commit Status identities and states
+observed by the merge gate, grouped by source and sorted by provider ID.
+Missing native identity evidence cannot authorize a named merge. Before dispatch
+the native gate observes those same sources again; different identities are a
+different proof even when both verdicts are green. After the authorization callback
+the worker re-reads the exact PR URL, HEAD, base and state before the write.
+GitHub's expected-SHA merge request is atomic for HEAD only: GitHub does not expose
+an expected-base CAS parameter, so a change after the final read is inherently not
+covered by that separate check. Local V1 digests and approval paths are unchanged.

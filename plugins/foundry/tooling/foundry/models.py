@@ -302,3 +302,5 @@ class Check:
     name: str
     status: str                         # queued | in_progress | waiting | requested | pending | completed
     conclusion: Optional[str] = None    # success | failure | neutral | cancelled | ...
+    native_id: int | None = field(default=None, compare=False)
+    native_state: str | None = field(default=None, compare=False)

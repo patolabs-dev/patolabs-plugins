@@ -1157,16 +1157,22 @@ class FoundryPrimitiveRunner:
 
     def _ci_observation(self, envelope: EffectEnvelope):
         _worktree, codehost, repo, pr = self._codehost_coordinates(envelope)
-        verdict = write.ci_gate(codehost, repo, pr.sha, allow_no_ci=False)
+        named = self.devhub_consent is not None
+        verdict = write.ci_gate(codehost, repo, pr.sha, allow_no_ci=False,
+                                **({"named": True} if named else {}))
         if verdict["passed"]:
             status = "completed"
         elif verdict["pending"] or verdict["total"] == 0:
             status = "waiting"
         else:
             status = "blocked"
+        if named and status == "completed" and not verdict.get("native_evidence"):
+            raise CampaignRevalidationError("named_ci_identity_unavailable")
         material = (
             {"effect_id": envelope.effect_id, "head": pr.sha, "status": "waiting"}
-            if status == "waiting" else write.ci_proof_material(envelope.effect_id, pr.sha, verdict)
+            if status == "waiting" else write.ci_proof_material(
+                envelope.effect_id, pr.sha, verdict, named=named and status == "completed",
+            )
         )
         return self._receipt(envelope, status, material), pr
 

@@ -2051,20 +2051,24 @@ def test_named_boundary_refusal_after_native_ci_never_calls_github(monkeypatch):
     monkeypatch.setattr(write, "preflight_merge_effect", lambda *_args: sequence.append("preflight"))
     monkeypatch.setattr(write, "ci_gate", lambda *_args, **_kwargs: sequence.append("ci") or {
         "passed": True, "waived": False, "total": 1, "pending": [], "failing": [],
+        "native_evidence": {"check_runs": [[1, "build", "completed", "completed", "success"]],
+                            "commit_statuses": []},
     })
     monkeypatch.setattr(issue, "git_head", lambda: pr.sha)
     monkeypatch.setattr(issue, "git_diff", lambda **_kwargs: b"exact-diff")
     _valid_review_proof(monkeypatch)
 
     def boundary(**coordinates):
-        assert sequence[-2:] == ["preflight", "read"]
+        assert sequence[-3:] == ["preflight", "read", "ci"]
         assert "ci" in sequence
         from foundry.command_worker import _digest
 
-        expected = {"passed": True, "waived": False, "total": 1, "pending": [], "failing": []}
+        expected = {"passed": True, "waived": False, "total": 1, "pending": [], "failing": [],
+                    "native_evidence": {"check_runs": [[1, "build", "completed", "completed", "success"]],
+                                        "commit_statuses": []}}
         assert coordinates == dict(
             issue="DEMO-7", number=12, head=pr.sha, base=pr.base_sha, url=pr_url,
-            ci_digest=_digest(write.ci_proof_material("effect-ci-1", pr.sha, expected)),
+            ci_digest=_digest(write.ci_proof_material("effect-ci-1", pr.sha, expected, named=True)),
         )
         sequence.append("refused")
         raise SystemExit("named recipe revoked during native CI")
@@ -2072,3 +2076,57 @@ def test_named_boundary_refusal_after_native_ci_never_calls_github(monkeypatch):
     with pytest.raises(SystemExit, match="revoked during native CI"):
         issue.merge("DEMO-7", "12", before_codehost_write=boundary, ci_effect_id="effect-ci-1")
     assert sequence[-1] == "refused" and native["state"] == "review" and posts == []
+
+
+def test_named_merge_refuses_base_drift_during_authority_callback(monkeypatch):
+    native = {"state": "review"}
+    events = []
+    pr_url = "https://github.com/acme/demo/pull/12"
+    tracker, posts = _youtrack_transport(monkeypatch, native, pr_url=pr_url)
+    original = SimpleNamespace(
+        number=12, url=pr_url, sha="a" * 40, base_sha="c" * 40,
+        head="feat/demo-7", base="main", state="open", merged=False, merge_sha=None,
+    )
+    reads = 0
+
+    def get_pr(*_args):
+        nonlocal reads
+        reads += 1
+        events.append("read")
+        if "authority" in events:
+            return SimpleNamespace(**{**vars(original), "base_sha": "d" * 40})
+        return original
+
+    def merge_pr(*_args, **kwargs):
+        assert events[-1] == "read"
+        assert kwargs["sha"] == original.sha
+        events.append("merge")
+        return SimpleNamespace(merged=True, sha="b" * 40, head=original.head)
+
+    codehost = SimpleNamespace(
+        name="github", resolve_repo=lambda: "acme/demo", get_pr=get_pr,
+        merge_pr=merge_pr, delete_branch=lambda *_args: events.append("delete"),
+    )
+    monkeypatch.setattr(issue.foundry, "tracker", lambda: tracker)
+    monkeypatch.setattr(issue.foundry, "codehost", lambda: codehost)
+    monkeypatch.setattr(write, "issue_binding", lambda *_args: None)
+    monkeypatch.setattr(issue, "_observe_receipt", lambda *_args: None)
+    monkeypatch.setattr(write, "preflight_merge_effect", lambda *_args: events.append("guard"))
+    monkeypatch.setattr(write, "ci_gate", lambda *_args, **_kwargs: {
+        "passed": True, "waived": False, "total": 1, "pending": [], "failing": [],
+        "native_evidence": {"check_runs": [[1, "build", "completed", "completed", "success"]],
+                            "commit_statuses": []},
+    })
+    monkeypatch.setattr(issue, "_cleanup_branch", lambda _branch: "linked-worktree")
+    monkeypatch.setattr(issue, "git_head", lambda: original.sha)
+    monkeypatch.setattr(issue, "git_diff", lambda **_kwargs: b"exact-diff")
+    _valid_review_proof(monkeypatch)
+    def callback(**coordinates):
+        assert coordinates["base"] == original.base_sha
+        events.append("authority")
+
+    with pytest.raises(SystemExit, match="coordonnées GitHub.*changé"):
+        issue.merge("DEMO-7", "12", before_codehost_write=callback, ci_effect_id="effect-ci-1")
+    assert events[-2:] == ["authority", "read"]
+    assert "merge" not in events and "delete" not in events
+    assert posts == [] and native["state"] == "review"

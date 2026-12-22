@@ -4202,7 +4202,13 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
     events = []
     clock = [10_000]
     initial_ci = {"passed": True, "pending": [], "failing": [], "total": 1, "waived": False}
-    approved_ci_digest = _digest(write.ci_proof_material("effect-ci-12345678", HEAD, initial_ci))
+    initial_ci["native_evidence"] = {
+        "check_runs": [(1, "build", "completed", "completed", "success")],
+        "commit_statuses": [(3, "legacy", "success", "completed", "success")],
+    }
+    approved_ci_digest = _digest(
+        write.ci_proof_material("effect-ci-12345678", HEAD, initial_ci, named=True)
+    )
 
     class MergeReceipts:
         def coordinates(self, _campaign_id, _issue_id, _attempt, step):
@@ -4246,13 +4252,18 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
     def child_merge(issue_id, number, *, before_codehost_write, ci_effect_id):
         if failure_point in {"dispatch", "revoked"}:
             clock[0] = 11_000
-        native_ci = dict(initial_ci, total=2 if failure_point == "ci_drift" else 1)
+        native_ci = dict(initial_ci)
+        if failure_point == "ci_drift":
+            native_ci["native_evidence"] = {
+                **initial_ci["native_evidence"],
+                "check_runs": [(2, "build", "completed", "completed", "success")],
+            }
         assert initial_ci["passed"] and native_ci["passed"]
         before_codehost_write(
             issue=issue_id, number=int(number),
             head="9" * 40 if failure_point == "head_drift" else pr.sha,
             base=pr.base_sha, url=pr.url,
-            ci_digest=_digest(write.ci_proof_material(ci_effect_id, pr.sha, native_ci)),
+            ci_digest=_digest(write.ci_proof_material(ci_effect_id, pr.sha, native_ci, named=True)),
         )
         pytest.fail("GitHub write must be unreachable after revoked consent or HEAD drift")
 
@@ -4279,3 +4290,29 @@ def test_named_merge_refuses_consent_lost_after_prior_checks(tmp_path, monkeypat
     with pytest.raises(CampaignRevalidationError, match=expected):
         runner.merge_issue(envelope, engage=engage)
     assert events == (["live"] if failure_point in {"slow_ci", "head_drift", "ci_drift"} else ["live", "live"])
+
+
+@pytest.mark.parametrize("source", ["check_runs", "commit_statuses"])
+def test_named_ci_material_binds_both_native_sources(source):
+    from foundry import write
+    from foundry.models import Check
+
+    rows = {
+        "check_runs": [Check("check", "completed", "success", 1, "completed")],
+        "commit_statuses": [Check("legacy", "completed", "success", 1, "success")],
+    }
+    host = SimpleNamespace(**{key: lambda *_, key=key: rows[key] for key in rows})
+
+    def observed(*, named=True):
+        verdict = write.ci_gate(host, "acme/demo", HEAD, named=named)
+        return write.ci_proof_material("effect-ci-1", HEAD, verdict, named=named)
+
+    original = observed()
+    legacy = observed(named=False)
+    before = rows[source][0]
+    rows[source] = [replace(before, native_id=2)]
+    assert observed()["passed"] and observed() != original
+    assert observed(named=False) == legacy
+    rows[source] = [replace(before, native_id=None)]
+    with pytest.raises(ValueError, match="identity evidence unavailable"):
+        observed()

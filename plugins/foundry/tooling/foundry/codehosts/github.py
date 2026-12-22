@@ -203,7 +203,8 @@ class GitHubCodeHost(CodeHost):
         workflows = (self._workflow_by_suite(repo, sha)
                      if len(set(pairs)) < len(pairs) else {})
         return [Check(name=run["name"], status=run["status"],
-                      conclusion=run.get("conclusion"))
+                      conclusion=run.get("conclusion"), native_id=run.get("id"),
+                      native_state=run["status"])
                 for run in self._newest_per_workflow(records, workflows)]
 
     @classmethod
@@ -254,16 +255,18 @@ class GitHubCodeHost(CodeHost):
                            f"repos/{repo}/commits/{sha}/status"
                            f"?per_page={self._PER_PAGE}&page={page}",
                            "--jq", "{total: .total_count, "
-                                   "batch: [.statuses[] | {context, state}]}")
+                                   "batch: [.statuses[] | {id, context, state}]}")
             d = json.loads(out or '{"total": 0, "batch": []}')
             for st in d["batch"]:
                 if st.get("state") == "pending":
                     checks.append(Check(name=st["context"], status="in_progress",
-                                        conclusion=None))
+                                        conclusion=None, native_id=st.get("id"),
+                                        native_state=st.get("state")))
                 else:
                     ok = st.get("state") == "success"
                     checks.append(Check(name=st["context"], status="completed",
-                                        conclusion="success" if ok else "failure"))
+                                        conclusion="success" if ok else "failure",
+                                        native_id=st.get("id"), native_state=st.get("state")))
             if len(checks) >= d["total"] or not d["batch"]:
                 return checks
             page += 1
