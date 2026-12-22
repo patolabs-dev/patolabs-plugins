@@ -8,17 +8,22 @@ campaign path.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import time
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Protocol, Sequence
+
+if TYPE_CHECKING:
+    from foundry.authority_producer import AuthorityProducer
 
 from foundry import config, registry
 from foundry.devhub_recipe_consent import ACTOR, RecipeConsentHttpReader, verified_recipe_plan
@@ -120,36 +125,46 @@ class FileAuthoritySource:
 
     def __init__(
         self, directory: str | os.PathLike, *, now_ms: Callable[[], int] | None = None,
+        current_head: Callable[[], str] | None = None,
     ):
+        self.current_head = current_head
         self.directory = Path(directory).expanduser().resolve()
         if not self.directory.is_dir():
             raise ValueError("répertoire d'autorité Foundry absent")
         self.now_ms = now_ms or (lambda: int(time.time() * 1000))
 
-    def _path(self, command_id: str) -> Path:
-        if _IDENTIFIER.fullmatch(command_id) is None:
-            raise CommandWorkerError("identité d'autorité Foundry invalide")
-        candidate = self.directory / f"{command_id}.json"
-        if candidate.is_symlink():
-            raise CommandWorkerError("observation d'autorité Foundry absente")
-        path = candidate.resolve()
-        try:
-            path.relative_to(self.directory)
-        except ValueError:
-            raise CommandWorkerError("chemin d'autorité Foundry invalide") from None
-        if path.is_symlink() or not path.is_file():
-            raise CommandWorkerError("observation d'autorité Foundry absente")
-        return path
-
     def load(self, command: DevHubCommand) -> RuntimeAuthority:
-        path = self._path(command.id)
+        if _IDENTIFIER.fullmatch(command.id) is None:
+            raise CommandWorkerError("identité d'autorité Foundry invalide")
+        name = f"{command.id}.json"
         try:
-            raw_bytes = path.read_bytes()
+            directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                directory = os.fstat(directory_fd)
+                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+                with os.fdopen(descriptor, "rb") as stream:
+                    metadata = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(metadata.st_mode):
+                        raise ValueError
+                    raw_bytes = stream.read(MAX_AUTHORITY_BYTES + 1)
+            finally:
+                os.close(directory_fd)
             if len(raw_bytes) > MAX_AUTHORITY_BYTES:
                 raise ValueError
             raw = json.loads(raw_bytes.decode("utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        except OSError as exc:
+            detail = "absente" if exc.errno in {errno.ENOENT, errno.ELOOP} else "invalide"
+            raise CommandWorkerError(f"observation d'autorité Foundry {detail}") from None
+        except (UnicodeError, json.JSONDecodeError, ValueError):
             raise CommandWorkerError("observation d'autorité Foundry invalide") from None
+        from foundry.authority_producer import PRODUCED_CONTRACT, unwrap_snapshot
+        produced = isinstance(raw, dict) and raw.get("contract") == PRODUCED_CONTRACT
+        if produced:
+            if (directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700
+                    or metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o600
+                    or metadata.st_nlink != 1):
+                raise CommandWorkerError("produced authority file must be private")
+            raw = unwrap_snapshot(raw, command, self.now_ms(), self.current_head)
         recipe_authority = isinstance(raw, dict) and raw.get("contract") == RECIPE_AUTHORITY_CONTRACT
         fields = {"contract", "command", "preview", "approval", "policy", "local"}
         if recipe_authority:
@@ -378,19 +393,51 @@ class FileAuthoritySource:
         )
         if type(observation.host_available) is not bool:
             raise CommandWorkerError("disponibilité hôte Foundry invalide")
+        if produced:
+            # An open descriptor can outlive unlink. Reject a snapshot revoked
+            # or replaced while its metadata and document were being checked.
+            try:
+                current_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    current_dir = os.fstat(current_fd)
+                    current = os.stat(name, dir_fd=current_fd, follow_symlinks=False)
+                finally:
+                    os.close(current_fd)
+            except OSError:
+                raise CommandWorkerError("produced authority generation disappeared") from None
+            if ((current_dir.st_dev, current_dir.st_ino) != (directory.st_dev, directory.st_ino)
+                    or (current.st_dev, current.st_ino, current.st_ctime_ns, current.st_mode)
+                    != (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mode)
+                    or self.now_ms() >= valid_until):
+                raise CommandWorkerError("produced authority generation changed")
         return RuntimeAuthority(
             observation, tuple(waves), tuple(plan["blockers"]), tuple(acceptance_mapping),
             recipe_testers, recipe_plan_digest, _digest(plan) if not legacy_authority else None,
         )
 
 
+class _AuthoritySource(Protocol):
+    now_ms: Callable[[], int]
+
+    def load(self, command: DevHubCommand) -> RuntimeAuthority: ...
+
+
 class LiveRecipeAuthoritySource:
     """Enrich an existing validated host snapshot with independently live DevHub authority."""
 
-    def __init__(self, base: FileAuthoritySource, transport: Callable[[], RecipeConsentHttpReader]):
+    def __init__(self, base: _AuthoritySource, transport: Callable[[], RecipeConsentHttpReader]):
         self.base = base
         self.transport = transport
         self.now_ms = base.now_ms
+
+    @classmethod
+    def for_claimed_producer(
+        cls, producer: AuthorityProducer, transport: Callable[[], RecipeConsentHttpReader],
+    ) -> LiveRecipeAuthoritySource:
+        """Post-claim composition only; never supply implicit preclaim authority."""
+        from foundry.authority_producer import RefreshingAuthoritySource
+
+        return cls(RefreshingAuthoritySource(producer), transport)
 
     def load(self, command: DevHubCommand) -> RuntimeAuthority:
         authority = self.base.load(command)

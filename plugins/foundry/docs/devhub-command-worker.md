@@ -392,3 +392,39 @@ project authority, Foundry checks the same proof under the lease lock and
 again at transport dispatch for the `running` event. In case of expiry or
 drift, it emits no event and preserves the exact waiting journal; DevHub
 independently checks the current receipt when accepting an event.
+
+## Host authority producer (PLP-433)
+
+`authority_producer.py::AuthorityProducer` is an opt-in library, not a running
+host service. A trusted caller supplies independent canonical, availability,
+capacity, quota, budget and policy adapters (`SENSOR_FIELDS`) plus the current
+HEAD reader. Source identifiers pin the configured adapter names; a string is
+not proof that an adapter is independent or operationally qualified. An unknown
+or mismatched adapter, unavailable host, or revoked approval aborts publication.
+
+For an already claimed command, trusted code can use
+`command_runtime.py::LiveRecipeAuthoritySource.for_claimed_producer`. Its
+`RefreshingAuthoritySource.load` first invalidates any old positive and requires
+a new publication; there is no fallback to cached authority. The snapshot binds
+the command, active lease and independently supplied HEAD, and expires no later
+than the lease, preview, approval or any input observation. The reader ties
+validation to the file descriptor and checks the named generation before
+returning (`FileAuthoritySource.load`). A simultaneous external revocation
+after that final read is not atomic with a remote write. Named V2 still uses
+the existing live DevHub sidecar and exact receipt checks; this source creates
+no approval or effect authorization.
+
+`command_runtime.py::main` does not instantiate the producer or select host
+adapters. Its normal file-source and V1 path are unchanged. `CommandWorker.run_once`
+is a bounded scan, not a scheduled or permanent runner. Disposable tests exercise
+process recovery and invalidation with synthetic adapter inputs
+(`tests/test_authority_producer.py`); they do not prove an unattended operating host
+or a real quota observation. No qualified host availability or pre-effect quota
+source is configured here.
+
+Rollout remains separate from qualification: first DevHub compatible with named
+mode and V2 OFF, then Foundry without producer activation. Commissioning remains
+blocked until independently obtained host availability, capacity, quota, budget
+and canonical authority are demonstrated on the actual operating host, and
+activation is explicitly approved. Do not rely on a process listing or fixture
+values as a substitute.
