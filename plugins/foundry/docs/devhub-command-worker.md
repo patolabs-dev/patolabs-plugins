@@ -454,6 +454,13 @@ witness also enforces owner-private directory and file metadata. Produced
 snapshots require a current quota-bearing authority contract and distinct
 source provenance; standalone legacy V1 handling is unaffected. The watchdog
 closes unrelated inherited descriptors before the adapter fork, preserving only
-its own control pipes, intended diagnostic stdio and command lock. Adapters
-open their trusted read-only sources themselves; inherited open handles are
-not supported. Descriptor isolation failure refuses the refresh.
+its own control pipes and command lock. Owned handles occupying descriptor
+numbers 0–2 are relocated; the child gets private null streams instead of
+retaining parent descriptor numbers that may belong to another command.
+Adapters open their trusted read-only sources themselves; inherited open handles
+are not supported. Descriptor isolation failure refuses the refresh. Admission is
+serialized in the parent and counts pending/live watchdog slots plus quarantined
+unreaped watchdogs, with capacity reserved before fork; a timed-out watchdog
+remains counted until reaped. The default total cap is 16. The admission lock
+is never held across a fork or a wait. This is a conservative process-local
+bound, not a production concurrency or quota authority.

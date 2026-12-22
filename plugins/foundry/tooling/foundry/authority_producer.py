@@ -9,6 +9,7 @@ import re
 import select
 import signal
 import stat
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,13 +23,21 @@ MAX_QUARANTINED_WATCHDOGS = 16
 # Only this process's own unreaped watchdogs; never signal a remembered PID.
 _quarantined_watchdogs: dict[int, object] = {}
 _watchdog_owner = os.getpid()
+_watchdog_admission_lock = threading.Lock()
+_active_watchdog_slots = 0
 
 
-def _reap_quarantined_watchdogs():
-    global _watchdog_owner
+def _reset_watchdog_owner():
+    global _watchdog_owner, _watchdog_admission_lock, _active_watchdog_slots
     if _watchdog_owner != os.getpid():
+        # A fork child never owns its parent's watchdog PIDs or mutex.
+        _watchdog_admission_lock = threading.Lock()
         _quarantined_watchdogs.clear()
+        _active_watchdog_slots = 0
         _watchdog_owner = os.getpid()
+
+
+def _reap_quarantined_watchdogs_locked():
     for pid in tuple(_quarantined_watchdogs):
         try:
             reaped, _ = os.waitpid(pid, os.WNOHANG)
@@ -36,6 +45,32 @@ def _reap_quarantined_watchdogs():
             reaped = pid
         if reaped:
             _quarantined_watchdogs.pop(pid, None)
+
+
+def _reap_quarantined_watchdogs():
+    _reset_watchdog_owner()
+    with _watchdog_admission_lock:
+        _reap_quarantined_watchdogs_locked()
+
+
+@contextmanager
+def _watchdog_slot(scope):
+    # Count pending/live watchdogs as well as unreaped ones. A timeout moves
+    # the PID to quarantine before releasing its active slot; the overlap is
+    # deliberately conservative. Never hold the mutex while forking/waiting.
+    global _active_watchdog_slots
+    _reset_watchdog_owner()
+    with _watchdog_admission_lock:
+        _reap_quarantined_watchdogs_locked()
+        if (_active_watchdog_slots + len(_quarantined_watchdogs) >= MAX_QUARANTINED_WATCHDOGS
+                or scope is not None and scope in tuple(_quarantined_watchdogs.values())):
+            raise CommandWorkerError("authority adapter supervision unavailable: quarantined watchdog or capacity")
+        _active_watchdog_slots += 1
+    try:
+        yield
+    finally:
+        with _watchdog_admission_lock:
+            _active_watchdog_slots -= 1
 
 
 def _finish_watchdog(pid: int, deadline: float, scope: object) -> None:
@@ -52,7 +87,8 @@ def _finish_watchdog(pid: int, deadline: float, scope: object) -> None:
             return
         remaining = finish_by - time.monotonic()
         if remaining <= 0:
-            _quarantined_watchdogs[pid] = scope
+            with _watchdog_admission_lock:
+                _quarantined_watchdogs[pid] = scope
             raise CommandWorkerError("authority adapter supervision timed out; watchdog quarantined")
         time.sleep(min(0.005, remaining))
 
@@ -108,12 +144,13 @@ def _bounded_read(callback, *, close_fds=(), retain_fds=(), scope=None):
     """
     from foundry.command_runtime import MAX_AUTHORITY_BYTES
 
-    _reap_quarantined_watchdogs()
-    if (len(_quarantined_watchdogs) >= MAX_QUARANTINED_WATCHDOGS
-            or scope is not None and scope in tuple(_quarantined_watchdogs.values())):
-        raise CommandWorkerError("authority adapter supervision unavailable: quarantined watchdog")
     if not set(retain_fds).issubset(close_fds):
         raise CommandWorkerError("invalid watchdog descriptor ownership")
+    with _watchdog_slot(scope):
+        return _bounded_read_admitted(callback, retain_fds, scope, MAX_AUTHORITY_BYTES)
+
+
+def _bounded_read_admitted(callback, retain_fds, scope, MAX_AUTHORITY_BYTES):
     owned = []
     try:
         receive, send = os.pipe()
@@ -130,11 +167,23 @@ def _bounded_read(callback, *, close_fds=(), retain_fds=(), scope=None):
     if pid == 0:
         adapter = None
         try:
-            # Keep only intentional diagnostic stdio, our result/handshake
-            # writers and our watchdog-owned command lock. The adapter will
-            # close its inherited copy of the lock before running any code.
-            keep = {send, watch_send, *retain_fds} | ({0, 1, 2} - {receive, watch_receive, *close_fds})
-            _close_inherited_child_fds(keep)
+            # Standard descriptor numbers may belong to another command's
+            # lock if the parent closed a stream. Preserve only owned handles;
+            # relocate a legitimately owned low fd, then install private null
+            # streams so Python/native diagnostics cannot write into our pipes.
+            mapping = {fd: fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3) if fd < 3 else fd
+                       for fd in {send, watch_send, *retain_fds}}
+            send, watch_send = mapping[send], mapping[watch_send]
+            retain_fds = tuple(mapping[fd] for fd in retain_fds)
+            _close_inherited_child_fds({send, watch_send, *retain_fds})
+            null = os.open(os.devnull, os.O_RDWR)
+            try:
+                for fd in (0, 1, 2):
+                    if fd != null:
+                        os.dup2(null, fd)
+            finally:
+                if null > 2:
+                    os.close(null)
             adapter = os.fork()
             if adapter == 0:
                 os.close(watch_send)

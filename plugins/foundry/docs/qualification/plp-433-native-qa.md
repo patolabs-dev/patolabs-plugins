@@ -207,3 +207,36 @@ one running event on the replacement lease and no campaign/provider effect.
 
 No real production host, quota source, launcher, activation or deployment is
 qualified by these fixtures.
+
+## G7: exclusive diagnostic descriptors and atomic watchdog admission
+
+G6's independent review accepted named consent/recovery and the two VM cases,
+but identified two concurrency defects: a closed standard stream can be reused
+for a different command lock, and the previous quarantine bound was checked
+before concurrently admitted watchdogs became visible. G7 retains only the
+watchdog's own control writers and command lock, relocates any owned low-numbered
+handle and installs private null streams. The owner process reserves a slot
+under a mutex before any fork; active/pending slots plus unreaped quarantined
+watchdogs cannot exceed the cap, and quarantine is recorded before releasing
+an active slot. The lock is not held across fork or wait. Three regressions
+exercise descriptors 0, 1 and 2 as another command's lock; a fourth runs
+concurrent live watchdogs at capacity, observes their quarantine, verifies no
+third dispatch and verifies admission after nonblocking reap. The existing
+Python multithreaded fork warning remains visible.
+
+The exact G7 producer SHA-256 `4dd0a473a862bc1c177bb9b2177385c3b90b3ee3834472a348253237b23357ad`
+and unchanged runtime were requalified against DevHub merged revision
+`50a82a3b1d7787ddb5e3705ec0d4e059554ada28`. The two G7 JSON receipts bind
+these hashes, retaining older generations as historical. Both prove actual
+QEMU shutdown, absence of SSH and QMP, acceptance persisted while the VM was
+stopped, natural old lease expiry, distinct boot IDs and the same disk,
+automatic systemd recovery, zero append on refusal and exactly one running
+native event under the replacement lease, without real effect or provider call.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,655 | 12,556 | 12,409 | 0 | 1 |
+| Revoked approval | 41,611 | 12,535 | 12,337 | 0 | 1 |
+
+These synthetic sources do not qualify production host, provider quota,
+installation, activation or deployment.

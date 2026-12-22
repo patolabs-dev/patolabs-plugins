@@ -1006,3 +1006,135 @@ def test_child_descriptor_enumeration_unavailable_refuses_adapter(monkeypatch, t
     with pytest.raises(CommandWorkerError, match="startup failed"):
         module._bounded_read(lambda: marker.touch())
     assert not marker.exists()
+
+
+@pytest.mark.timing_sensitive
+@pytest.mark.parametrize("low_fd", [0, 1, 2])
+def test_concurrent_watchdog_does_not_inherit_reused_standard_descriptor(tmp_path, low_fd):
+    import subprocess
+    import sys
+    import textwrap
+
+    # Do not close pytest's own standard streams: isolated child reproduces
+    # the exact descriptor reuse, including an independently locked command.
+    script = textwrap.dedent('''
+        import fcntl, os, sys, threading, time
+        from pathlib import Path
+        from foundry import authority_producer as module
+        from foundry.command_worker import CommandWorkerError
+        root, low = Path(sys.argv[1]), int(sys.argv[2])
+        module.ADAPTER_TIMEOUT_SECONDS = 0.6
+        os.close(low)
+        other = os.open(root / 'other.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        assert other == low
+        own = os.open(root / 'own.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        for fd in (other, own):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started = root / 'started'
+        errors = []
+        def callback():
+            started.touch()
+            time.sleep(20)
+        def refresh():
+            try:
+                module._bounded_read(callback, close_fds=(own,), retain_fds=(own,))
+            except CommandWorkerError as exc:
+                errors.append(str(exc))
+        thread = threading.Thread(target=refresh)
+        thread.start()
+        deadline = time.monotonic() + 3
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert started.exists() and thread.is_alive()
+        os.close(other)
+        probe = os.open(root / 'other.lock', os.O_RDWR)
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(probe)
+        os.close(own)
+        probe = os.open(root / 'own.lock', os.O_RDWR)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError('own lock released before adapter exit')
+        thread.join(5)
+        assert not thread.is_alive() and errors
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(probe)
+        (root / 'passed').touch()
+    ''')
+    result = subprocess.run([sys.executable, '-c', script, str(tmp_path), str(low_fd)],
+                            capture_output=True, timeout=10)
+    assert result.returncode == 0 and (tmp_path / 'passed').exists(), result.stderr
+
+
+@pytest.mark.timing_sensitive
+def test_watchdog_capacity_includes_concurrent_live_and_quarantined(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from foundry import authority_producer as module
+
+    parent = os.getpid()
+    real_fork, real_waitpid = os.fork, os.waitpid
+    watched = set()
+    lock = threading.Lock()
+    allow_reap = threading.Event()
+    outcomes = []
+    monkeypatch.setattr(module, 'MAX_QUARANTINED_WATCHDOGS', 2)
+    monkeypatch.setattr(module, 'ADAPTER_TIMEOUT_SECONDS', 0.5)
+    monkeypatch.setattr(module, 'WATCHDOG_REAP_GRACE_SECONDS', 0.02)
+
+    def track():
+        pid = real_fork()
+        if os.getpid() == parent and pid > 0:
+            with lock:
+                watched.add(pid)
+        return pid
+
+    def nonreap(pid, flags):
+        if os.getpid() == parent and pid in watched and not allow_reap.is_set():
+            assert flags == os.WNOHANG
+            return 0, 0
+        return real_waitpid(pid, flags)
+
+    monkeypatch.setattr(os, 'fork', track)
+    monkeypatch.setattr(os, 'waitpid', nonreap)
+
+    def run(index):
+        def callback():
+            (tmp_path / str(index)).touch()
+            time.sleep(20)
+        try:
+            module._bounded_read(callback, scope=index)
+        except CommandWorkerError as exc:
+            outcomes.append(str(exc))
+
+    threads = [threading.Thread(target=run, args=(index,)) for index in range(2)]
+    try:
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 3
+        while not all((tmp_path / str(i)).exists() for i in range(2)) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert all((tmp_path / str(i)).exists() for i in range(2))
+        with pytest.raises(CommandWorkerError, match='capacity'):
+            module._bounded_read(lambda: True, scope='third-live')
+        for thread in threads:
+            thread.join(5)
+        assert not any(thread.is_alive() for thread in threads)
+        assert len(outcomes) == 2 and all('quarantined' in error for error in outcomes)
+        assert len(watched) == len(module._quarantined_watchdogs) == 2
+        with pytest.raises(CommandWorkerError, match='capacity'):
+            module._bounded_read(lambda: True, scope='third-quarantined')
+    finally:
+        allow_reap.set()
+        for thread in threads:
+            thread.join(5)
+        deadline = time.monotonic() + 3
+        while module._quarantined_watchdogs and time.monotonic() < deadline:
+            module._reap_quarantined_watchdogs()
+            time.sleep(0.005)
+    assert not module._quarantined_watchdogs
+    assert module._bounded_read(lambda: True, scope='third-after-reap') is True
