@@ -2230,6 +2230,9 @@ class CommandWorker:
         ), phase
 
     def _execute(self, command: DevHubCommand) -> WorkerOutcome:
+        preflight_recipe = getattr(self.provider, "preflight_recipe_lease", None)
+        if callable(preflight_recipe) and not preflight_recipe(command):
+            return WorkerOutcome(command.id, "deferred", "recipe_mode_unverified")
         late_hook = getattr(self.provider, "late_terminal_evidence", None)
         if (command.lease is not None and command.lease.expires_at <= self.now_ms()
                 and callable(late_hook)):
@@ -2360,6 +2363,48 @@ class CommandWorker:
                     if initial_limits is None and initial_capacity_error is None:
                         raise CommandWorkerError("limites pré-effet absentes")
                     session.heartbeat()
+                    gate_reader = getattr(self.provider, "read_recipe_resume_provenance", None)
+                    recipe_scope = getattr(self.provider, "requires_named_resume", None)
+                    if (callable(gate_reader) and session.command.state == "paused"
+                            and durable.effect.status == "paused"
+                            and getattr(self.provider, "recipe_resume_enabled", False)
+                            and (not callable(recipe_scope) or recipe_scope(session.command))):
+                        try:
+                            provenance = gate_reader(session.command, durable.effect)
+                        except (DevHubCommandError, OSError, TimeoutError):
+                            return WorkerOutcome(claimed.id, "deferred", "named_recipe_unavailable")
+                        if (not isinstance(provenance, dict)
+                                or set(provenance) != {"command_id", "attempt_id", "issue_id", "source"}
+                                or provenance["command_id"] != session.command.id
+                                or durable.effect.attempt_id is None
+                                or provenance["attempt_id"] != durable.effect.attempt_id
+                                or provenance["source"] != "foundry"
+                                or not isinstance(provenance["issue_id"], str)
+                                or re.fullmatch(r"[A-Z][A-Z0-9]{1,15}-[1-9][0-9]*",
+                                                provenance["issue_id"]) is None):
+                            return WorkerOutcome(claimed.id, "paused", "named_recipe_not_verified")
+                        latest = revalidate_command(
+                            session.command, self.provider.observe(session.command),
+                            now_ms=self.now_ms(), allow_zero_budget_reconciliation=can_reconcile_without_budget,
+                        )
+                        if initial_limits is None or initial_capacity_error is not None:
+                            return WorkerOutcome(claimed.id, "deferred", "recipe_resume_capacity_unverified")
+                        _tighten_limits(initial_limits, latest)
+                        restored = self._event(
+                            session, "running", terminal=False,
+                            terminal_evidence={"attempt_id": provenance["attempt_id"],
+                                               "issue_id": provenance["issue_id"],
+                                               "receipts": dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure"))},
+                        )
+                        if (restored.state != "running" or restored.projection_stale
+                                or restored.lease is None or restored.lease.id != session.lease_id
+                                or restored.lease.worker_id != self.worker_id):
+                            raise AmbiguousEffectError("projection DevHub de reprise recette non résolue")
+                        self.store.record(
+                            restored, binding, "effect-proven", lease_id=restored.lease.id,
+                            effect=durable.effect, now_ms=self.now_ms(),
+                        )
+                        return WorkerOutcome(claimed.id, "running", "named_recipe_resume_observed")
                     if stale_recovery:
                         if (durable.effect.status not in _RESUMABLE_EFFECT_STATUSES
                                 or session.command.state != "unknown"

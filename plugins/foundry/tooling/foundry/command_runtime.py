@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from foundry import config, registry
+from foundry.devhub_recipe_consent import ACTOR
 from foundry.campaign_coordinator import LEGACY_F89_CAMPAIGN_ID
 from foundry.campaign_runtime import CampaignCommandEffectProvider
 from foundry.command_worker import (
@@ -58,6 +59,7 @@ from foundry.routing_facades import (
 
 
 AUTHORITY_CONTRACT = "foundry-command-authority.v3"
+RECIPE_AUTHORITY_CONTRACT = "foundry-command-authority.v4"
 LEGACY_AUTHORITY_CONTRACT = "foundry-command-authority.v2"
 MAX_AUTHORITY_BYTES = 64 * 1024
 MAX_RUNTIME_OUTPUT_BYTES = 2 * 1024 * 1024
@@ -88,6 +90,9 @@ class RuntimeAuthority:
     waves: tuple[tuple[str, ...], ...]
     blockers: tuple[str, ...]
     acceptance_mapping: tuple[tuple[str, str, str], ...] = ()
+    recipe_testers: tuple[tuple[str, str], ...] | None = None
+    recipe_plan_digest: str | None = None
+    native_plan_digest: str | None = None
 
 
 def _exact(value: object, keys: set[str], where: str) -> dict:
@@ -145,12 +150,13 @@ class FileAuthoritySource:
             raw = json.loads(raw_bytes.decode("utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
             raise CommandWorkerError("observation d'autorité Foundry invalide") from None
-        document = _exact(
-            raw, {"contract", "command", "preview", "approval", "policy", "local"},
-            "racine",
-        )
+        recipe_authority = isinstance(raw, dict) and raw.get("contract") == RECIPE_AUTHORITY_CONTRACT
+        fields = {"contract", "command", "preview", "approval", "policy", "local"}
+        if recipe_authority:
+            fields.add("recipe_plan")
+        document = _exact(raw, fields, "racine")
         if document["contract"] not in {
-            AUTHORITY_CONTRACT, LEGACY_AUTHORITY_CONTRACT,
+            AUTHORITY_CONTRACT, LEGACY_AUTHORITY_CONTRACT, RECIPE_AUTHORITY_CONTRACT,
         }:
             raise CommandWorkerError("contrat d'autorité Foundry inconnu")
         legacy_authority = document["contract"] == LEGACY_AUTHORITY_CONTRACT
@@ -192,9 +198,7 @@ class FileAuthoritySource:
         legacy_plan_keys = {"waves", "blockers", "required_gates"}
         mapped_plan_keys = legacy_plan_keys | {"acceptance_mapping"}
         if (not isinstance(raw_plan, dict)
-                or frozenset(raw_plan) not in {
-                    frozenset(legacy_plan_keys), frozenset(mapped_plan_keys),
-                }
+                or frozenset(raw_plan) not in {frozenset(legacy_plan_keys), frozenset(mapped_plan_keys)}
                 or (frozenset(raw_plan) == frozenset(legacy_plan_keys)
                     and command.id != LEGACY_F89_CAMPAIGN_ID)):
             raise CommandWorkerError("autorité locale plan invalide")
@@ -249,6 +253,20 @@ class FileAuthoritySource:
             acceptance_mapping.append((criterion_id, criterion_digest, issue_id))
         if acceptance_mapping and mapped_children != seen:
             raise CommandWorkerError("mapping AC approuvé hors graphe")
+        recipe_testers = None
+        recipe_plan_digest = None
+        if recipe_authority:
+            recipe = _exact(document["recipe_plan"], {"digest", "recipe_testers"}, "recipe_plan")
+            recipe_plan_digest = recipe["digest"]
+            if not isinstance(recipe_plan_digest, str) or re.fullmatch(r"[a-f0-9]{64}", recipe_plan_digest) is None:
+                raise CommandWorkerError("digest du plan nominatif invalide")
+            assignments = recipe["recipe_testers"]
+            if (not isinstance(assignments, dict) or set(assignments) != seen
+                    or any(not isinstance(actor, str) or ACTOR.fullmatch(actor) is None
+                           for actor in assignments.values())):
+                raise CommandWorkerError("affectation nominative de recette invalide")
+            recipe_testers = tuple(sorted(assignments.items()))
+
 
         preview_expires = _integer(
             preview["expires_at"], "preview.expires_at", maximum=4_102_444_800_000,
@@ -362,6 +380,7 @@ class FileAuthoritySource:
             raise CommandWorkerError("disponibilité hôte Foundry invalide")
         return RuntimeAuthority(
             observation, tuple(waves), tuple(plan["blockers"]), tuple(acceptance_mapping),
+            recipe_testers, recipe_plan_digest, _digest(plan) if recipe_authority else None,
         )
 
 
@@ -649,12 +668,12 @@ def main(argv: list[str] | None = None) -> None:
     state.chmod(0o700)
     source = FileAuthoritySource(args.authority_dir)
     execution_receipts = ExecutionReceiptStore(state / "execution-receipts")
+    command_client = DevHubCommandClient()
     provider = CampaignCommandEffectProvider(
         source, root=args.root, state_directory=state / "campaign-runtime",
         owner_id=args.worker_id,
-        execution_receipts=execution_receipts,
+        execution_receipts=execution_receipts, recipe_client=command_client,
     )
-    command_client = DevHubCommandClient()
     worker = CommandWorker(
         command_client, ReceiptStore(state / "receipts.sqlite3"), provider,
         worker_id=args.worker_id, lease_seconds=args.lease_seconds,

@@ -27,6 +27,10 @@ from typing import Callable, Protocol
 
 import foundry
 from foundry import config, registry, write
+from foundry.devhub_recipe_consent import (
+    DevHubConsentPort, RecipeConsentHttpReader, build_publication_binding, leased_consent_port,
+    verified_recipe_plan,
+)
 from foundry.campaign_coordinator import (
     AttemptProfile,
     BlockerObservation,
@@ -67,7 +71,7 @@ from foundry.command_worker import (
     _canonical,
     revalidate_command,
 )
-from foundry.devhub_commands import DevHubCommand
+from foundry.devhub_commands import DevHubCommand, DevHubCommandClient
 from foundry.escalation import EscalationStore
 from foundry.execution_receipts import (
     ATTEMPT_ID_ENV,
@@ -772,7 +776,9 @@ class FoundryPrimitiveRunner:
         now_ms: Callable[[], int] | None = None,
         execution_receipts: ExecutionReceiptStore | None = None,
         attempt_id: str | None = None,
+        devhub_consent: DevHubConsentPort | None = None,
     ):
+        self.devhub_consent = devhub_consent
         self.root = Path(root).expanduser().resolve()
         if not self.root.is_dir():
             raise ValueError("racine de campagne Foundry absente")
@@ -1124,7 +1130,7 @@ class FoundryPrimitiveRunner:
             ) from None
         return target
 
-    def ci_gate(self, envelope: EffectEnvelope) -> StepReceipt:
+    def _ci_observation(self, envelope: EffectEnvelope):
         _worktree, codehost, repo, pr = self._codehost_coordinates(envelope)
         verdict = write.ci_gate(codehost, repo, pr.sha, allow_no_ci=False)
         if verdict["passed"]:
@@ -1145,11 +1151,46 @@ class FoundryPrimitiveRunner:
                 "waived": verdict["waived"],
             }
         )
-        receipt = self._receipt(envelope, status, material)
+        return self._receipt(envelope, status, material), pr
+
+    def ci_gate(self, envelope: EffectEnvelope) -> StepReceipt:
+        receipt, pr = self._ci_observation(envelope)
         return self.receipts.record(
             envelope, receipt, pr_number=pr.number, head_sha=pr.sha,
             base_sha=pr.base_sha, now_ms=self.now_ms(),
         )
+
+    def _human_authority(self, envelope: EffectEnvelope, *, pr, review, ci) -> str | None:
+        if self.devhub_consent is None:
+            return self.receipts.human_approval(
+                envelope, head_sha=pr.sha, review_digest=review[0].proof_digest,
+                ci_digest=ci[0].proof_digest, now_ms=self.now_ms(),
+            )
+        # DevHub-backed campaigns never consult locally materialised human approvals.
+        # Check the proof coordinates too, not only the presence of their digests.
+        if (self.attempt_id is None or review[1:] != (pr.number, pr.sha, pr.base_sha)
+                or ci[1:] != (pr.number, pr.sha, pr.base_sha)):
+            return None
+        authority = self.devhub_consent.read_authority(
+            campaign_id=envelope.campaign_id, issue=envelope.issue_id,
+            attempt=envelope.attempt, attempt_id=self.attempt_id, effect_id=envelope.effect_id,
+            binding_digest=envelope.binding_digest, request_id=envelope.effect_id,
+            head_sha=pr.sha, pr_url=pr.url, review_digest=review[0].proof_digest,
+            ci_digest=ci[0].proof_digest, now_ms=self.now_ms(),
+        )
+        if authority is None:
+            return None
+        current_review, review_pr, recordable = self._review_observation(
+            replace(envelope, step="review", effect_id=review[0].effect_id),
+        )
+        current_ci, ci_pr = self._ci_observation(
+            replace(envelope, step="ci", effect_id=ci[0].effect_id),
+        )
+        if (not recordable or current_review != review[0] or current_ci != ci[0]
+                or (review_pr.number, review_pr.sha, review_pr.base_sha) != review[1:]
+                or (ci_pr.number, ci_pr.sha, ci_pr.base_sha) != ci[1:]):
+            return None
+        return authority
 
     def human_gate(self, envelope: EffectEnvelope) -> StepReceipt:
         _worktree, _codehost, _repo, pr = self._codehost_coordinates(envelope)
@@ -1162,10 +1203,7 @@ class FoundryPrimitiveRunner:
         if (review is None or ci is None
                 or review[0].status != "completed" or ci[0].status != "completed"):
             raise CampaignError("gate humain sans preuves review et CI")
-        approval = self.receipts.human_approval(
-            envelope, head_sha=pr.sha, review_digest=review[0].proof_digest,
-            ci_digest=ci[0].proof_digest, now_ms=self.now_ms(),
-        )
+        approval = self._human_authority(envelope, pr=pr, review=review, ci=ci)
         status = "completed" if approval is not None else "waiting"
         receipt = self._receipt(
             envelope, status,
@@ -1219,11 +1257,7 @@ class FoundryPrimitiveRunner:
         human_envelope = replace(
             envelope, step="human-gate", effect_id=human[0].effect_id,
         )
-        if self.receipts.human_approval(
-            human_envelope, head_sha=pr.sha,
-            review_digest=review[0].proof_digest, ci_digest=ci[0].proof_digest,
-            now_ms=self.now_ms(),
-        ) is None:
+        if self._human_authority(human_envelope, pr=pr, review=review, ci=ci) is None:
             raise CampaignRevalidationError("human_gate_expired")
         self._issue_command(
             envelope, "merge", str(pr.number), before_dispatch=engage,
@@ -2330,7 +2364,16 @@ class CampaignCommandEffectProvider:
         escalation_store_factory: Callable[[Path], object] = EscalationStore.for_root,
         implementation_runner: Callable[..., object] = subprocess.run,
         execution_receipts: ExecutionReceiptStore | None = None,
+        consent_port_factory: Callable[[DevHubCommand], DevHubConsentPort] | None = None,
+        consent_resume_reader: Callable[[DevHubCommand, EffectReceipt], dict | None] | None = None,
+        recipe_client: DevHubCommandClient | None = None,
     ):
+        self.recipe_client = recipe_client
+        if consent_resume_reader is not None and consent_port_factory is None:
+            raise ValueError("lecteur de reprise sans port de recette")
+        self.consent_resume_reader = consent_resume_reader
+        self.recipe_resume_enabled = consent_port_factory is not None or recipe_client is not None
+        self.consent_port_factory = consent_port_factory
         self.source = source
         self.root = Path(root).expanduser().resolve()
         if not self.root.is_dir():
@@ -2352,6 +2395,185 @@ class CampaignCommandEffectProvider:
             else ExecutionReceiptStore(self.state.parent / "execution-receipts")
         )
         self._profile_lock = threading.RLock()
+
+    def requires_named_recipe(self, command: DevHubCommand) -> bool:
+        if self.consent_port_factory is not None:
+            return True
+        authority = self.source.load(command)
+        local_named = getattr(authority, "recipe_testers", None) is not None
+        if self.recipe_client is None:
+            if local_named:
+                raise CampaignRevalidationError("devhub_recipe_authority_unavailable")
+            return False
+        mode = RecipeConsentHttpReader.from_scoped_client(self.recipe_client).mode(command=command)
+        if mode is None:
+            raise CampaignRevalidationError("devhub_recipe_mode_unknown")
+        if (mode == "named-v2") != local_named:
+            raise CampaignRevalidationError("devhub_recipe_mode_mismatch")
+        return local_named
+
+    def preflight_recipe_lease(self, command: DevHubCommand) -> bool:
+        """Fail closed before claim (or after restart before renewing the lease)."""
+        try:
+            if self.requires_named_recipe(command):
+                if self.recipe_client is None:
+                    return False
+                self.recipe_client.authorize_named_recipe_protocol(command)
+        except (CampaignRevalidationError, CommandWorkerError, OSError):
+            return False
+        return True
+
+    def requires_named_resume(self, command: DevHubCommand) -> bool:
+        if not self.requires_named_recipe(command):
+            return False
+        database = self.state / "campaigns" / command.id / "campaign.sqlite3"
+        if not database.is_file() or database.is_symlink():
+            return True  # unknown pause reason cannot open the normal provider path
+        try:
+            row = CampaignStore(database).campaign(command.id)
+        except (CampaignError, sqlite3.Error):
+            return True
+        return row.reason == "human_gate"
+
+    def _verified_recipe_plan(self, command, authority, transport):
+        digest = getattr(authority, "recipe_plan_digest", None)
+        v1 = getattr(authority, "native_plan_digest", None)
+        testers = dict(getattr(authority, "recipe_testers", None) or ())
+        if digest is None or v1 is None or not testers:
+            return None
+        return verified_recipe_plan(
+            transport.plan(project=command.project, command_id=command.id, preview_id=command.preview_id),
+            command=command, approved_digest=digest, native_plan_digest=v1,
+            testers=testers, now_ms=self.source.now_ms(),
+        )
+
+    def _recipe_port(self, command: DevHubCommand) -> DevHubConsentPort:
+        client = self.recipe_client
+        if client is None or command.lease is None:
+            return DevHubConsentPort(lambda _local: None)
+        transport = RecipeConsentHttpReader.from_scoped_client(client)
+
+        def pending(local):
+            candidate = transport.pending(
+                project=command.project, command_id=command.id, effect_id=local["effect_id"],
+            )
+            latest = client.get_command(command.id)
+            authority = self.source.load(latest)
+            approved = self._verified_recipe_plan(latest, authority, transport)
+            if (candidate is None or approved is None
+                    or approved["recipe_testers"].get(local.get("issue")) != candidate["requested_actor"]
+                    or approved["access_epoch"] != candidate["access_epoch"]
+                    or approved["governance_version"] != candidate["governance_version"]):
+                return None
+            return candidate
+
+        return leased_consent_port(
+            project=command.project, command_id=command.id, lease_id=command.lease.id,
+            worker_id=self.owner_id, now_ms=self.source.now_ms,
+            read_command=client.get_command, read_binding=pending, read_receipt=transport.get,
+        )
+
+    def read_recipe_resume_provenance(self, command: DevHubCommand, effect: EffectReceipt):
+        if (effect.effect_id != command.id or effect.attempt_id is None
+                or effect.attempt_id != self._persisted_attempt_id(command)):
+            return None
+        if self.consent_resume_reader is not None:
+            return self.consent_resume_reader(command, effect)
+        if self.recipe_client is None or command.lease is None:
+            return None
+
+        # Inspect the existing, exact campaign only; a wake cannot create a worktree
+        # or invent a pending issue. Ambiguous multiple waits remain paused.
+        campaign_dir = self.state / "campaigns" / command.id
+        db = campaign_dir / "primitive-receipts.sqlite3"
+        if not db.is_file() or db.is_symlink():
+            return None
+        store = CampaignEffectStore(db)
+        with store._lock, store._connect() as con:
+            pending = con.execute(
+                "SELECT issue_id, attempt, effect_id, binding_digest FROM primitive_receipts "
+                "WHERE campaign_id = ? AND step = 'human-gate' AND status = 'waiting'",
+                (command.id,),
+            ).fetchall()
+        if len(pending) != 1:
+            return None
+        issue, attempt, effect_id, binding = pending[0]
+        coordinator_db = campaign_dir / "campaign.sqlite3"
+        if (not coordinator_db.is_file() or coordinator_db.is_symlink()
+                or _IDENTIFIER.fullmatch(effect_id) is None
+                or re.fullmatch(r"[A-Z][A-Z0-9]{1,15}-[1-9][0-9]*", issue) is None
+                or not (self.state / "worktrees" / command.id / issue).is_dir()):
+            return None
+        coordinator = CampaignStore(coordinator_db)
+        waiting = coordinator.effect(command.id, issue, attempt, "human-gate")
+        primitive = store.coordinates(command.id, issue, attempt, "human-gate")
+        if (waiting is None or primitive is None or waiting[0] != effect_id
+                or waiting[2] != "waiting" or primitive[0].status != "waiting"
+                or waiting[3] != primitive[0].proof_digest):
+            return None
+        runtime = self.source.load(command)
+        transport = RecipeConsentHttpReader.from_scoped_client(self.recipe_client)
+        approved = self._verified_recipe_plan(command, runtime, transport)
+        tester = approved["recipe_testers"].get(issue) if approved else None
+        if tester is None:
+            return None
+        runner = self.primitive_runner_factory(
+            self.root, worktree_directory=self.state / "worktrees", receipts=store,
+            now_ms=self.source.now_ms, execution_receipts=self.execution_receipts,
+            attempt_id=effect.attempt_id, devhub_consent=self._recipe_port(command),
+        )
+        envelope = EffectEnvelope(
+            campaign_id=command.id, command_id=command.id, project=command.project,
+            epic_id=command.epic_id, issue_id=issue, attempt=attempt, step="human-gate",
+            effect_id=effect_id, work_id=effect_id, lease_id=command.lease.id,
+            lease_expires_at=command.lease.expires_at, binding_digest=binding,
+            snapshot_digest=command.snapshot_digest, policy_digest=command.policy_digest,
+            selected_tier=None, cost_ceiling_cents=0,
+        )
+        review = store.coordinates(command.id, issue, attempt, "review")
+        ci = store.coordinates(command.id, issue, attempt, "ci")
+        if review is None or ci is None:
+            return None
+        observed_review, pr, recordable = runner._review_observation(
+            replace(envelope, step="review", effect_id=review[0].effect_id),
+        )
+        observed_ci, ci_pr = runner._ci_observation(
+            replace(envelope, step="ci", effect_id=ci[0].effect_id),
+        )
+        if (not recordable or observed_review.status != "completed"
+                or observed_ci.status != "completed" or observed_review != review[0] or observed_ci != ci[0]
+                or review[1:] != (pr.number, pr.sha, pr.base_sha)
+                or ci[1:] != (ci_pr.number, ci_pr.sha, ci_pr.base_sha)
+                or (pr.number, pr.sha, pr.base_sha) != (ci_pr.number, ci_pr.sha, ci_pr.base_sha)):
+            return None
+        local = dict(
+            campaign_id=command.id, attempt_id=effect.attempt_id, attempt=attempt, issue=issue,
+            pr_url=pr.url, head_sha=pr.sha, review_digest=review[0].proof_digest,
+            ci_digest=ci[0].proof_digest, effect_id=effect_id, binding_digest=binding,
+        )
+        if transport.pending(project=command.project, command_id=command.id, effect_id=effect_id) is None:
+            current = self.recipe_client.get_command(command.id)
+            if current.lease is None or current.lease.id != command.lease.id:
+                return None
+            binding_to_publish = build_publication_binding(
+                command=current, local=local, tester=tester, worker_id=self.owner_id,
+                metadata=transport.assignment(project=command.project, command_id=command.id, issue=issue),
+                now_ms=self.source.now_ms(),
+            )
+            if (binding_to_publish is None
+                    or binding_to_publish["access_epoch"] != approved["access_epoch"]
+                    or binding_to_publish["governance_version"] != approved["governance_version"]
+                    or binding_to_publish["expires_at"] > approved["expires_at"]):
+                return None
+            if not transport.publish(
+                project=command.project, command_id=command.id, effect_id=effect_id,
+                binding=binding_to_publish,
+            ):
+                return None
+        if runner._human_authority(envelope, pr=pr, review=review, ci=ci) is None:
+            return None
+        return dict(command_id=command.id, attempt_id=effect.attempt_id,
+                    issue_id=issue, source="foundry")
 
     @staticmethod
     def _attempt_id(command: DevHubCommand, binding_digest: str) -> str:
@@ -2960,11 +3182,18 @@ class CampaignCommandEffectProvider:
         )
         campaign_dir = self.state / "campaigns" / command.id
         effects = CampaignEffectStore(campaign_dir / "primitive-receipts.sqlite3")
+        consent_options = {}
+        if self.requires_named_recipe(command):
+            port = (self.consent_port_factory(command) if self.consent_port_factory is not None
+                    else self._recipe_port(command))
+            if not isinstance(port, DevHubConsentPort):
+                raise CampaignRevalidationError("devhub_recipe_authority_unavailable")
+            consent_options["devhub_consent"] = port
         primitives = self.primitive_runner_factory(
             self.root, worktree_directory=self.state / "worktrees",
             receipts=effects, now_ms=self.source.now_ms,
             execution_receipts=self.execution_receipts,
-            attempt_id=attempt_id,
+            attempt_id=attempt_id, **consent_options,
         )
         store = CampaignStore(campaign_dir / "campaign.sqlite3")
         pipeline = TrustedCampaignPipeline(

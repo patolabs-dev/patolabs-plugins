@@ -520,3 +520,26 @@ def test_command_runtime_rejects_untranslated_claude_model_before_effect_state(t
             object(), root=tmp_path, effect_directory=effect_directory,
         )
     assert not effect_directory.exists()
+
+
+def test_recipe_plan_sidecar_does_not_change_native_preview(tmp_path):
+    from foundry.command_runtime import RECIPE_AUTHORITY_CONTRACT
+
+    command, doc = authority_material()
+    native_plan = doc["preview"]["plan"]
+    assignments = {
+        "DEVHUB-21": "human:00000000-0000-0000-0000-000000000001",
+        "DEVHUB-22": "human:00000000-0000-0000-0000-000000000002",
+    }
+    doc["contract"] = RECIPE_AUTHORITY_CONTRACT
+    doc["recipe_plan"] = {"digest": "6" * 64, "recipe_testers": assignments}
+    directory = write_authority(tmp_path, doc)
+    source = FileAuthoritySource(directory, now_ms=lambda: 10_000)
+    authority = source.load(command)
+    assert dict(authority.recipe_testers) == assignments
+    assert authority.recipe_plan_digest == "6" * 64
+    assert authority.native_plan_digest == _digest(native_plan)
+    doc["recipe_plan"]["recipe_testers"]["DEVHUB-21"] = "human"
+    (directory / f"{command.id}.json").write_text(json.dumps(doc))
+    with pytest.raises(CommandWorkerError, match="affectation nominative"):
+        source.load(command)

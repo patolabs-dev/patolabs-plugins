@@ -539,11 +539,22 @@ class DevHubCommandClient:
         self.token = credential
         self.timeout = float(timeout)
         self._now_ms = now_ms or (lambda: int(time.time() * 1000))
+        self._recipe_commands: set[tuple[str, str, str]] = set()
+
+    def authorize_named_recipe_protocol(self, command: DevHubCommand) -> None:
+        """Advertise protocol only for a command after verified product preflight."""
+        self._recipe_commands.add((command.project, command.id, command.preview_id))
+
+    def _recipe_capability(self, command: DevHubCommand) -> str | None:
+        if (command.project, command.id, command.preview_id) in self._recipe_commands:
+            return "devhub-foundry-recipe-mode.v2"
+        return None
 
     def _request(
         self, method: str, path: str, body: object | None = None, *,
         version: int | None = None, idempotency_key: str | None = None,
         expected_contract: str = COMMAND_CONTRACT,
+        recipe_capability: str | None = None,
     ) -> object:
         validate_base_url(self.url)
         if idempotency_key is not None and _IDEMPOTENCY.fullmatch(idempotency_key) is None:
@@ -556,6 +567,8 @@ class DevHubCommandClient:
         )
         request.add_header("Authorization", f"Bearer {self.token}")
         request.add_header("Accept", "application/json")
+        if recipe_capability is not None:
+            request.add_header("X-DevHub-Recipe-Capability", recipe_capability)
         if data is not None:
             request.add_header("Content-Type", "application/json")
         if version is not None:
@@ -638,6 +651,7 @@ class DevHubCommandClient:
             "POST", f"/projects/{command.project}/commands/pull",
             {"command_id": command.id, "worker_id": worker_id, "lease_seconds": lease_seconds},
             version=command.version, idempotency_key=idempotency_key,
+            **({"recipe_capability": capability} if (capability := self._recipe_capability(command)) else {}),
         ))
 
     def heartbeat(
@@ -651,6 +665,7 @@ class DevHubCommandClient:
             "POST", f"/commands/{command.id}/heartbeats",
             {"lease_id": lease_id, "extend_seconds": extend_seconds},
             version=command.version, idempotency_key=idempotency_key,
+            **({"recipe_capability": capability} if (capability := self._recipe_capability(command)) else {}),
         ))
 
     def append_event(
@@ -683,9 +698,13 @@ class DevHubCommandClient:
                 normalized_issue = _matches(issue_id, _ISSUE_ID)
             except ValueError:
                 raise ValueError("provenance événement DevHub invalide") from None
-            if normalized_issue != command.epic_id:
-                raise ValueError("provenance événement DevHub hors commande")
             normalized_receipts = _event_receipts_wire(receipts)
+            if normalized_issue != command.epic_id and not (
+                command.state == "paused" and event_type == "running"
+                and self._recipe_capability(command) is not None
+                and all(value is None for value in normalized_receipts.values())
+            ):
+                raise ValueError("provenance événement DevHub hors commande")
             closure = normalized_receipts["epic_closure"]
             if (closure is not None
                     and closure.get("epic_id") != normalized_issue):
@@ -727,6 +746,7 @@ class DevHubCommandClient:
             "POST", f"/commands/{command.id}/events",
             event_body,
             version=command.version, idempotency_key=idempotency_key,
+            **({"recipe_capability": capability} if (capability := self._recipe_capability(command)) else {}),
         ))
 
     def list_events(

@@ -295,3 +295,40 @@ Essai synthétique de l’entrée de commande et du redémarrage du worker :
 `tests/test_devhub_command_worker.py::test_command_worker_cli_wake_uses_unchanged_ledger_and_timestamps`
 et `::test_targeted_wake_after_restart_confirms_running_before_next_effect`.
 Aucun runner réel ni déploiement n’est invoqué par ces essais.
+
+### Recette DevHub nominative (opt-in)
+
+La reprise DevHub nominative n'est disponible que pour un plan d'autorité
+`foundry-command-authority.v4`. Le document porte un sidecar `recipe_plan`
+(digest et affectation `recipe_testers` explicite `human:<uuid>` pour chaque
+ticket), distinct des octets de l'aperçu natif. Le worker recoupe les deux
+digests et vérifie que le sidecar DevHub courant conserve son caractère
+nominatif et sa carte approuvée. Le workflow local et les plans antérieurs
+ne changent pas. Le mode natif immuable est relu avant le bail, indépendamment
+de la validité courante du sidecar. Un worker ancien ne peut pas acquérir ou
+étendre un bail nommé ; un document v3 face au mode nommé, ou un mode inconnu,
+bloque avant le bail. Une ancienne identité collective ne permet aucune conversion. Le choix ou la confirmation du destinataire doit
+être visible avant approbation ; le worker ne choisit jamais le testeur.
+
+Sous bail courant, le worker peut publier une demande pour l'unique gate
+humain en attente, après vérification indépendante des preuves de revue et CI
+de la PR exacte, du HEAD et de l'ancien effet suspendu. L'affectation
+authentifiée scoped DevHub doit confirmer les coordonnées déjà approuvées,
+notamment la version de commande et la séquence de pause. La publication ne
+constitue pas une approbation. Un signal ne transporte ni verdict ni acteur
+et peut être perdu : le scan borné reste valable. Une lecture séparée de la
+demande et du reçu canonique, sous le même bail et avec revalidation des
+preuves, est exigée pour reconnaître running, consommer le gate ou fusionner.
+Le reçu n'est jamais importé dans le registre d'approbations locales V1.
+
+Le fonctionnement nécessite le contrat et l'activation DevHub correspondants,
+un aperçu v4 nominatif réellement approuvé et des preuves de test du parcours.
+Les tests QA jetables utilisent une composition aval inerte ; ne pas assimiler
+ces résultats à l'activation ou à une recette de production.
+
+Ordre de déploiement : publier d'abord un DevHub compatible avec la lecture
+du mode et conserver le flag nominatif à OFF. Vérifier qu'une commande
+historique est toujours `local-v1` et qu'un mode inconnu ou un ancien DevHub
+qui répond 404 bloque les nouveaux workers (sans fallback). Publier ensuite
+Foundry. N'activer le mode V2 qu'après validation explicite du parcours,
+y compris rejet de claim, heartbeat et écriture par un runtime ancien.

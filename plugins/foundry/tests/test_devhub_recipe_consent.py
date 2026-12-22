@@ -1,0 +1,317 @@
+from copy import deepcopy
+
+import pytest
+
+from foundry.devhub_recipe_consent import SCHEMA, verified_receipt_id
+
+
+@pytest.fixture
+def receipt():
+    actor = "human:00000000-0000-0000-0000-000000000001"
+    binding = {
+        "project": "FAKE", "command_id": "cmd", "command_version": 2,
+        "campaign_id": "campaign", "attempt_id": "attempt-1", "attempt": 1, "issue": "FAKE-1",
+        "issue_version": 3, "pause_sequence": 8, "pr_url": "https://example.invalid/fixture/1",
+        "head_sha": "a" * 40, "review_digest": "b" * 64, "ci_digest": "c" * 64,
+        "effect_id": "effect", "binding_digest": "d" * 64, "request_id": "req",
+        "requested_actor": actor, "expires_at": 6000, "access_epoch": 3,
+        "governance_version": 4,
+    }
+    return {"schema_version": SCHEMA, "receipt_id": "fixture-receipt",
+            "actor": actor, "accepted_at": 4000, "binding": binding}
+
+
+def test_exact_current_receipt(receipt):
+    assert verified_receipt_id(
+        receipt, authoritative=deepcopy(receipt["binding"]), now_ms=5000,
+    ) == "fixture-receipt"
+
+
+@pytest.mark.parametrize("key", [
+    "project", "command_id", "command_version", "campaign_id", "attempt_id",
+    "issue", "issue_version", "pause_sequence", "pr_url", "head_sha", "review_digest", "ci_digest",
+    "effect_id", "binding_digest", "request_id", "requested_actor", "expires_at",
+    "access_epoch", "governance_version",
+])
+def test_any_binding_mismatch_fails_closed(receipt, key):
+    expected = deepcopy(receipt["binding"])
+    receipt["binding"][key] = not receipt["binding"][key]
+    assert verified_receipt_id(receipt, authoritative=expected, now_ms=5000) is None
+
+
+@pytest.mark.parametrize("update,now_ms", [
+    ({"actor": "human"}, 5000), ({"accepted_at": 5001}, 5000),
+    ({}, 6000), ({"schema_version": "v1"}, 5000),
+    ({"receipt_id": ""}, 5000), ({"shadow": True}, 5000),
+])
+def test_wrong_actor_shape_schema_or_time_fails_closed(receipt, update, now_ms):
+    expected = deepcopy(receipt["binding"])
+    receipt.update(update)
+    assert verified_receipt_id(receipt, authoritative=expected, now_ms=now_ms) is None
+
+
+def test_withdrawn_receipt_has_no_verdict(receipt):
+    assert verified_receipt_id(
+        None, authoritative=receipt["binding"], now_ms=5000,
+    ) is None
+
+
+def test_devhub_authority_is_rechecked_without_persisting_or_fallback(tmp_path, receipt):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from foundry.campaign_runtime import FoundryPrimitiveRunner
+    from foundry.devhub_recipe_consent import DevHubConsentPort
+
+    b = receipt["binding"]
+    reads = Mock(side_effect=[(receipt, deepcopy(b)), None])
+    store = Mock()
+    runner = FoundryPrimitiveRunner(
+        tmp_path, worktree_directory=tmp_path / "work", receipts=store,
+        attempt_id=b["attempt_id"], devhub_consent=DevHubConsentPort(reads),
+        now_ms=lambda: 5000,
+    )
+    pr = SimpleNamespace(sha=b["head_sha"], url=b["pr_url"], number=1, base_sha="e" * 40)
+    from foundry.campaign_coordinator import EffectEnvelope
+
+    envelope = EffectEnvelope(
+        campaign_id=b["campaign_id"], issue_id=b["issue"], attempt=b["attempt"],
+        effect_id=b["effect_id"], binding_digest=b["binding_digest"], step="human-gate",
+        command_id="cmd", project="FAKE", epic_id="FAKE-2", work_id="work",
+        lease_id="lease", lease_expires_at=6000, snapshot_digest="8" * 64,
+        policy_digest="9" * 64, selected_tier=None, cost_ceiling_cents=0,
+    )
+    b["request_id"] = b["effect_id"]
+    review = (SimpleNamespace(proof_digest=b["review_digest"], effect_id="review"), pr.number, pr.sha, pr.base_sha)
+    ci = (SimpleNamespace(proof_digest=b["ci_digest"], effect_id="ci"), pr.number, pr.sha, pr.base_sha)
+    runner._review_observation = Mock(return_value=(review[0], pr, True))
+    runner._ci_observation = Mock(return_value=(ci[0], pr))
+    reads.side_effect = [(receipt, deepcopy(b)), None]
+    assert runner._human_authority(envelope, pr=pr, review=review, ci=ci) == "fixture-receipt"
+    assert runner._human_authority(envelope, pr=pr, review=review, ci=ci) is None
+    assert reads.call_count == 2
+    assert not store.mock_calls
+
+
+def test_http_reader_fresh_auth_bound_request_never_reuses_conflict(receipt, monkeypatch):
+    from email.message import Message
+    import io
+    import json
+    from urllib.error import HTTPError
+
+    from foundry.devhub_recipe_consent import RecipeConsentHttpReader
+
+    token = "ephemeral-synthetic-token-for-tests"
+    observed = []
+
+    class Response(io.BytesIO):
+        status = 200
+        headers = Message()
+        headers["Content-Type"] = "application/json"
+        headers["X-DevHub-Contract"] = SCHEMA
+
+    class Opener:
+        def open(self, request, *, timeout):
+            assert request.get_header("Authorization") == "Bearer " + token
+            assert request.get_header("Cache-control") == "no-store"
+            assert timeout == 2
+            observed.append((request.get_method(), request.full_url, request.data))
+            if len(observed) == 1:
+                return Response(json.dumps(receipt).encode())
+            if len(observed) == 2:
+                raise HTTPError(request.full_url, 409, "consent no longer valid", None, None)
+            assert request.get_method() == "POST"
+            response = Response(json.dumps(
+                {"schema_version": SCHEMA, "request_id": "effect", "checked_at": 5000}
+            ).encode())
+            response.status = 201
+            return response
+
+    def make_opener(proxy, redirect):
+        assert proxy.proxies == {}
+        assert redirect.redirect_request(None, None, 302, "", None, "") is None
+        return Opener()
+
+    monkeypatch.setattr("urllib.request.build_opener", make_opener)
+    reader = RecipeConsentHttpReader("http://127.0.0.1:32199", token)
+    args = {"project": "FAKE", "command_id": "cmd", "request_id": "req"}
+    assert reader.get(**args) == receipt
+    assert reader.get(**args) is None
+    b = dict(receipt["binding"], request_id="effect")
+    assert reader.publish(project="FAKE", command_id="cmd", effect_id="effect", binding=b)
+    assert observed[0][1].endswith("/commands/cmd/recipe-consents/req")
+    assert observed[2][1].endswith("/commands/cmd/recipe-requests/effect")
+    assert json.loads(observed[2][2]) == {"schema_version": SCHEMA, "binding": b}
+
+
+@pytest.mark.parametrize("shift", ["keep", "lease", "expiry", "version", "sequence", "epoch", "revoked", "receipt_expires_during_read"])
+def test_scoped_port_rechecks_cas_before_yielding_receipt(receipt, shift):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from foundry.devhub_recipe_consent import leased_consent_port
+
+    b = dict(receipt["binding"], request_id="effect")
+    receipt["binding"] = deepcopy(b)
+
+    def state(*, lease="own", expiry=6001, version=4, sequence=8):
+        return SimpleNamespace(
+            id="cmd", project="FAKE", state="paused", projection_stale=False,
+            version=version, next_event_sequence=sequence,
+            lease=SimpleNamespace(id=lease, worker_id="worker", expires_at=expiry),
+        )
+
+    pre = state()
+    post = {"lease": state(lease="other"), "expiry": state(expiry=5000),
+            "version": state(version=5), "sequence": state(sequence=9)}.get(shift, pre)
+    get_command = Mock(side_effect=[pre, post])
+    get_binding = Mock(side_effect=[b, dict(b, access_epoch=4) if shift == "epoch" else b])
+    get_receipt = Mock(return_value=None if shift == "revoked" else receipt)
+    clock = Mock(side_effect=[5000, 5000, 6000 if shift == "receipt_expires_during_read" else 5000])
+    port = leased_consent_port(
+        project="FAKE", command_id="cmd", lease_id="own", worker_id="worker",
+        now_ms=clock, read_command=get_command, read_binding=get_binding,
+        read_receipt=get_receipt,
+    )
+    assert port.read_authority(now_ms=5000, effect_id="effect") == (
+        "fixture-receipt" if shift == "keep" else None
+    )
+    assert get_command.call_count == 2
+    get_receipt.assert_called_once_with(project="FAKE", command_id="cmd", request_id="effect")
+
+
+def test_pending_is_separate_read_and_rejects_receipt_shape(receipt, monkeypatch):
+    from unittest.mock import Mock
+
+    from foundry.devhub_recipe_consent import RecipeConsentHttpReader
+
+    client = RecipeConsentHttpReader(
+        "http://127.0.0.1:32199", "ephemeral-synthetic-token-for-tests",
+    )
+    pending = {"schema_version": SCHEMA, "binding": receipt["binding"]}
+    request = Mock(side_effect=[pending, receipt])
+    monkeypatch.setattr(client, "_request", request)
+    args = {"project": "FAKE", "command_id": "cmd", "effect_id": "effect"}
+    assert client.pending(**args) == receipt["binding"]
+    assert client.pending(**args) is None
+    request.assert_called_with(
+        "GET", "/api/tracker/v1/projects/FAKE/commands/cmd/recipe-requests/effect",
+        status=200,
+    )
+
+
+def test_publication_requires_exact_named_assignment_and_pause(receipt):
+    from types import SimpleNamespace
+
+    from foundry.devhub_recipe_consent import build_publication_binding
+
+    b = dict(receipt["binding"], request_id="effect")
+    local = {k: b[k] for k in ("campaign_id", "attempt_id", "attempt", "issue", "pr_url",
+                              "head_sha", "review_digest", "ci_digest", "effect_id", "binding_digest")}
+    meta = {k: b[k] for k in ("access_epoch", "governance_version", "issue_version",
+                             "expires_at", "project", "command_id", "issue",
+                             "command_version", "pause_sequence")}
+    meta["eligible_actor"] = b["requested_actor"]
+    command = SimpleNamespace(
+        state="paused", projection_stale=False, project=b["project"], id=b["command_id"],
+        version=b["command_version"], next_event_sequence=b["pause_sequence"],
+        lease=SimpleNamespace(worker_id="worker", expires_at=6001),
+    )
+    kwargs = dict(command=command, local=local, worker_id="worker", now_ms=5000)
+    assert build_publication_binding(**kwargs, tester=b["requested_actor"], metadata=meta) == b
+    assert build_publication_binding(**kwargs, tester="human", metadata=meta) is None
+    assert build_publication_binding(**kwargs, tester=None, metadata=meta) is None
+    assert build_publication_binding(
+        **kwargs, tester=b["requested_actor"], metadata=dict(meta, pause_sequence=99),
+    ) is None
+    assert build_publication_binding(
+        **kwargs, tester=b["requested_actor"], metadata=dict(meta, expires_at=4999),
+    ) is None
+
+
+def test_recipe_plan_verifies_both_digests_and_exact_map():
+    from types import SimpleNamespace
+    from foundry.command_worker import _digest
+    from foundry.devhub_recipe_consent import PLAN_SCHEMA, verified_recipe_plan
+
+    testers = {"FAKE-1": "human:00000000-0000-0000-0000-000000000001"}
+    command = SimpleNamespace(
+        project="FAKE", preview_id="preview", preview_digest="a"*64,
+        snapshot_digest="b"*64, policy_digest="c"*64,
+    )
+    binding = {
+        "schema_version": PLAN_SCHEMA, **vars(command), "preview_version": 1,
+        "plan_digest": "d"*64, "access_epoch": 1, "governance_version": 2,
+        "approver": next(iter(testers.values())), "expires_at": 6000, "recipe_testers": testers,
+    }
+    value = {"schema_version": PLAN_SCHEMA, "approved": {
+        "digest": _digest(binding), "approval_id": "00000000-0000-0000-0000-000000000002",
+        "approved_at": 4000, "binding": binding,
+    }}
+    inputs = dict(command=command, approved_digest=_digest(binding),
+                  native_plan_digest="d"*64, testers=testers, now_ms=5000)
+    assert verified_recipe_plan(value, **inputs) == binding
+    assert verified_recipe_plan(value, **dict(inputs, native_plan_digest="e"*64)) is None
+    assert verified_recipe_plan(value, **dict(inputs, now_ms=6000)) is None
+    assert verified_recipe_plan(None, **inputs) is None
+    corrupted = deepcopy(value)
+    corrupted["approved"]["binding"]["recipe_testers"]["FAKE-1"] = "human:00000000-0000-0000-0000-000000000004"
+    corrupted["approved"]["digest"] = _digest(corrupted["approved"]["binding"])
+    assert verified_recipe_plan(corrupted, **inputs) is None
+
+
+@pytest.mark.parametrize("mode,local,expected", [
+    ("named-v2", False, False), ("local-v1", True, False), (None, False, False),
+    ("named-v2", True, True), ("local-v1", False, True),
+])
+def test_preflight_refuses_unverified_mode_or_stale_local_authority(tmp_path, monkeypatch, mode, local, expected):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from foundry.campaign_runtime import CampaignCommandEffectProvider
+    from foundry.devhub_recipe_consent import RecipeConsentHttpReader
+
+    source = Mock()
+    source.load.return_value = SimpleNamespace(recipe_testers=(("FAKE-1", "fixture"),) if local else None)
+    client = Mock()
+    reader_factory = Mock(return_value=SimpleNamespace(mode=lambda **_: mode))
+    monkeypatch.setattr(RecipeConsentHttpReader, "from_scoped_client", reader_factory)
+    provider = CampaignCommandEffectProvider(
+        source, root=tmp_path, state_directory=tmp_path / "state", owner_id="worker",
+        recipe_client=client,
+    )
+    command = SimpleNamespace(id="cmd", project="FAKE", preview_id="preview")
+    assert provider.preflight_recipe_lease(command) is expected
+    assert client.authorize_named_recipe_protocol.call_count == int(mode == "named-v2" and local)
+
+
+def test_native_claim_preserves_old_header_and_marks_only_prequalified_named(monkeypatch):
+    from foundry.devhub_commands import DevHubCommandClient
+    from test_devhub_command_worker import command, raw_command
+    from unittest.mock import Mock
+    from dataclasses import replace
+
+    c = DevHubCommandClient(url="http://127.0.0.1:39199", token="disposable-token-only-for-qa")
+    req = Mock(return_value=raw_command())
+    monkeypatch.setattr(c, "_request", req)
+    cmd = command()
+    params = dict(worker_id="worker", lease_seconds=60, idempotency_key="a"*64)
+    c.claim(cmd, **params)
+    assert "recipe_capability" not in req.call_args.kwargs
+    c.authorize_named_recipe_protocol(cmd)
+    c.claim(cmd, **params)
+    assert req.call_args.kwargs["recipe_capability"] == "devhub-foundry-recipe-mode.v2"
+    c.claim(replace(cmd, preview_id="wrong"), **params)
+    assert "recipe_capability" not in req.call_args.kwargs
+
+    paused = replace(cmd, state="paused", preview_id="other-preview")
+    event = dict(
+        event_id="event-1", sequence=paused.next_event_sequence, event_type="running",
+        occurred_at=5000, lease_id="lease-1", idempotency_key="b"*64,
+        attempt_id="attempt-1", issue_id="DEVHUB-21",
+        receipts=dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure")),
+    )
+    with pytest.raises(ValueError, match="hors commande"):
+        c.append_event(paused, **event)
+    c.authorize_named_recipe_protocol(paused)
+    c.append_event(paused, **event)
+    assert req.call_args.kwargs["recipe_capability"] == "devhub-foundry-recipe-mode.v2"

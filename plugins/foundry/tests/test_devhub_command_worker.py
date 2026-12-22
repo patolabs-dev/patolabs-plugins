@@ -2217,3 +2217,47 @@ def test_command_worker_cli_wake_defers_stale_terminal_projection(tmp_path, monk
     ]
     assert client.claim_calls == client.heartbeat_calls == provider.resumes == provider.launches == 0
     assert client.launch_events == []
+
+
+@pytest.mark.parametrize("consent", ["verified", "absent", "wrong_attempt"])
+@pytest.mark.parametrize("delivery", ["wake", "poll"])
+def test_named_recipe_running_uses_exact_existing_attempt(tmp_path, consent, delivery):
+    item = command(state="paused")
+    state = ReceiptStore(tmp_path / "receipts.sqlite3")
+    state.record(
+        item, _binding_digest(item), "effect-proven", lease_id="old-lease",
+        effect=EffectReceipt(item.id, "paused", DIGEST_A, 0, 0, "attempt-existing", 9000),
+        now_ms=9000,
+    )
+    client = FakeClient(item)
+
+    class Provider(WakeProvider):
+        recipe_resume_enabled = True
+
+        def read_recipe_resume_provenance(self, claimed, effect):
+            assert claimed.lease.worker_id == "worker-1"
+            assert effect.attempt_id == "attempt-existing"
+            if consent == "absent":
+                return None
+            return {"command_id": item.id, "source": "foundry", "issue_id": "DEVHUB-21",
+                    "attempt_id": effect.attempt_id if consent == "verified" else "foreign"}
+
+    provider = Provider()
+    controller = worker(tmp_path, client, provider)
+    outcomes = (
+        controller.resume_command(item.project, item.id)
+        if delivery == "wake" else controller.run_once(item.project)
+    )
+    if consent == "verified":
+        assert outcomes[0].status == "running"
+        assert client.event_evidence[0] == (
+            "attempt-existing", "DEVHUB-21",
+            dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure")),
+        )
+        assert [e[2] for e in client.launch_events].count("running") == 1
+        assert provider.resumes == (1 if delivery == "wake" else 0)
+    else:
+        assert outcomes[0].status == "paused"
+        assert client.event_evidence == []
+        assert provider.resumes == 0
+    assert provider.launches == 0
