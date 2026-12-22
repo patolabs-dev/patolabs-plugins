@@ -104,9 +104,12 @@ def qualify_fixture(fixture: object) -> dict:
     result = {"source": "fixture", "adapter_enabled": False,
               "fallback": None, "launch": False}
     if type(fixture) is not dict or set(fixture) != {
-        "observations", "binding", "prior_receipt", "trace", "bounds",
+        "observations", "binding", "intent", "prior_receipt", "trace", "bounds",
     }:
         return {**result, "status": "blocked", "reason": "invalid_fixture"}
+    intent = fixture["intent"]
+    if type(intent) is not str or intent not in ("new", "resume"):
+        return {**result, "status": "blocked", "reason": "invalid_intent"}
     evidence = fixture["observations"]
     if type(evidence) is not dict or evidence.keys() - set(REQUIRED_OBSERVATIONS):
         return {**result, "status": "blocked", "reason": "invalid_observation"}
@@ -131,11 +134,13 @@ def qualify_fixture(fixture: object) -> dict:
         return {**result, "status": "blocked", "reason": "invalid_work_binding"}
     receipt = fixture["prior_receipt"]
     expected_id = None
-    if receipt is not None:
+    if intent == "resume":
         if (type(receipt) is not dict or set(receipt) != {"binding", "session_id"}
                 or receipt["binding"] != binding or not _uuid(receipt["session_id"])):
             return {**result, "status": "blocked", "reason": "resume_identity_unproven"}
         expected_id = receipt["session_id"]
+    elif receipt is not None:
+        return {**result, "status": "blocked", "reason": "unexpected_prior_receipt"}
     try:
         if type(fixture["trace"]) is not str:
             raise ValueError("missing trace")

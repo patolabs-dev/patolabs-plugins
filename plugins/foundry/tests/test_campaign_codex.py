@@ -44,6 +44,7 @@ def fixture():
         "observations": {**dict.fromkeys(REQUIRED_OBSERVATIONS, "verified"),
                          "permission_mode": PERMISSIONS},
         "binding": binding,
+        "intent": "resume",
         "prior_receipt": {"binding": copy.deepcopy(binding), "session_id": SESSION_ID},
         "trace": trace(),
         "bounds": {"deadline_ms": 1000, "elapsed_ms": 200, "token_ceiling": 12, "exit_code": 0},
@@ -68,10 +69,33 @@ class CampaignCodexTests(unittest.TestCase):
 
     def test_initial_session_is_only_a_fixture(self):
         raw = fixture()
+        raw["intent"] = "new"
         raw["prior_receipt"] = None
         result = qualify_fixture(raw)
         self.assert_no_effect(result)
         self.assertEqual(result["session_match"], "new_fixture")
+
+    def test_intent_is_explicit_and_receipt_cannot_change_it(self):
+        for intent, remove_receipt, expected in (
+            ("resume", True, "resume_identity_unproven"),
+            ("new", False, "unexpected_prior_receipt"),
+            ("missing", True, "invalid_fixture"),
+            ("retry", True, "invalid_intent"),
+            (None, True, "invalid_intent"),
+            (True, True, "invalid_intent"),
+        ):
+            with self.subTest(intent=intent, remove_receipt=remove_receipt):
+                raw = fixture()
+                if remove_receipt:
+                    raw["prior_receipt"] = None
+                if intent == "missing":
+                    del raw["intent"]
+                else:
+                    raw["intent"] = intent
+                result = qualify_fixture(raw)
+                self.assert_no_effect(result)
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["reason"], expected)
 
     def test_each_unknown_or_unavailable_observation_blocks(self):
         for check in REQUIRED_OBSERVATIONS:
