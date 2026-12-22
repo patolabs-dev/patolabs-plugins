@@ -240,3 +240,35 @@ native event under the replacement lease, without real effect or provider call.
 
 These synthetic sources do not qualify production host, provider quota,
 installation, activation or deployment.
+
+## G8: bind the refresh read to its exact publication
+
+G7 independent review accepted named consent/recovery and the two VM cases,
+but identified a path identity gap: a changed parent alias could make the
+producer publish in a different directory while the cached resolved reader
+still read a previous valid file. The refresh now uses the directory and
+published file generation, including the SHA-256 of the bytes actually
+encoded for publication, captured under the producer lock after rename and
+fsync. The new file must match the pending descriptor's inode and private
+metadata. The reader matches its own open descriptors and bytes to this
+witness before validating authority; the existing final generation witness
+still runs after the last live DevHub read. Standalone historical readers
+keep their original contract. Tests reproduce a moved parent alias with a
+still-valid old snapshot, replacement by identical bytes, and fail-closed
+refusal before any live named transport read. No provider authority changes.
+
+The exact G8 producer and runtime (hashes in the two new `g8` JSON receipts)
+were requalified on DevHub merged revision
+`50a82a3b1d7787ddb5e3705ec0d4e059554ada28`. Both cases prove actual QEMU
+shutdown and absence of SSH/QMP, persisted consent while offline, natural old
+lease expiry, distinct boot identities with the same disk, automatic systemd
+recovery, zero refusal appends and one running native event under a new lease.
+All sources are synthetic and no actual campaign or provider effect ran.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,561 | 12,466 | 12,334 | 0 | 1 |
+| Revoked approval | 41,755 | 12,681 | 12,592 | 0 | 1 |
+
+No production authority, host source, installation, activation or deployment
+is qualified by these fixtures.

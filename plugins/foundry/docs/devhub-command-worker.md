@@ -445,6 +445,14 @@ and canonical authority are demonstrated on the actual operating host, and
 activation is explicitly approved. Do not rely on a process listing or fixture
 values as a substitute.
 
+The injected refreshing reader consumes only the exact published generation:
+the producer captures directory identity/private metadata and the fresh file
+inode, metadata and byte digest under the publication lock after rename and
+fsync. The reader matches those coordinates to its own open descriptors and
+actual bytes, not a separately resolved pathname, before accepting the
+observation. A parent path change or same-content file replacement refuses the
+refresh; standalone historical readers retain their original contract.
+
 For a produced snapshot composed with live DevHub recipe mode/plan, the final
 HEAD, inode/generation and expiry witness belongs to the original local read.
 It executes after the last DevHub response, also bounding the shorter approved

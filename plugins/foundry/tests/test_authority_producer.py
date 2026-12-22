@@ -1142,3 +1142,71 @@ def test_watchdog_capacity_includes_concurrent_live_and_quarantined(tmp_path, mo
             time.sleep(0.005)
     assert not module._quarantined_watchdogs
     assert module._bounded_read(lambda: True, scope='third-after-reap') is True
+
+
+def test_refresh_rejects_old_readable_snapshot_when_parent_alias_moves(tmp_path):
+    from foundry.command_worker import CommandRevalidationError
+
+    old_parent, new_parent = tmp_path / 'old', tmp_path / 'new'
+    old_parent.mkdir()
+    new_parent.mkdir()
+    old, new = old_parent / 'authority', new_parent / 'authority'
+    old.mkdir(mode=0o700)
+    new.mkdir(mode=0o700)
+    command, producer, standalone, clock, _ = setup_producer(old)
+    old_file = producer.publish(command)
+    initial = standalone.load(command)
+    alias = tmp_path / 'alias'
+    alias.symlink_to(old_parent, target_is_directory=True)
+    producer.directory = alias / 'authority'
+    source = RefreshingAuthoritySource(producer)
+    assert source.reader.directory == old.resolve()
+    alias.unlink()
+    alias.symlink_to(new_parent, target_is_directory=True)
+    clock[0] += 100
+    # The producer can publish successfully via the new alias, but the cached
+    # resolved reader still points to a different, valid old snapshot.
+    with pytest.raises(CommandRevalidationError, match='published authority generation changed'):
+        source.load(command)
+    assert (new / old_file.name).is_file() and old_file.is_file()
+    assert standalone.load(command) == initial
+
+
+def test_refresh_rejects_published_file_replaced_with_identical_bytes(tmp_path, monkeypatch):
+    from foundry.command_worker import CommandRevalidationError
+
+    command, producer, _, _, _ = setup_producer(tmp_path)
+    source = RefreshingAuthoritySource(producer)
+    publish = producer.publish
+    def replaced(*args, **kwargs):
+        path, generation = publish(*args, **kwargs)
+        fresh = path.with_name('replacement')
+        fresh.write_bytes(path.read_bytes())
+        fresh.chmod(0o600)
+        os.replace(fresh, path)
+        return path, generation
+    monkeypatch.setattr(producer, 'publish', replaced)
+    with pytest.raises(CommandRevalidationError, match='published authority generation changed'):
+        source.load(command)
+
+
+def test_refresh_checks_exact_publication_before_live_devhub_read(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from foundry.command_runtime import LiveRecipeAuthoritySource
+    from foundry.command_worker import CommandRevalidationError
+
+    command, producer, _, _, _ = setup_producer(tmp_path)
+    transport = Mock()
+    source = LiveRecipeAuthoritySource.for_claimed_producer(producer, lambda: transport)
+    publish = producer.publish
+    def replaced(*args, **kwargs):
+        path, generation = publish(*args, **kwargs)
+        path.unlink()
+        path.write_text('{}')
+        path.chmod(0o600)
+        return path, generation
+    monkeypatch.setattr(producer, 'publish', replaced)
+    with pytest.raises(CommandRevalidationError, match='published authority generation changed'):
+        source.load(command)
+    transport.mode.assert_not_called()
+    transport.plan.assert_not_called()

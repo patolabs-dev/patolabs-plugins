@@ -141,7 +141,7 @@ class FileAuthoritySource:
             raise ValueError("répertoire d'autorité Foundry absent")
         self.now_ms = now_ms or (lambda: int(time.time() * 1000))
 
-    def load(self, command: DevHubCommand) -> RuntimeAuthority:
+    def load(self, command: DevHubCommand, *, expected_generation=None) -> RuntimeAuthority:
         if _IDENTIFIER.fullmatch(command.id) is None:
             raise CommandWorkerError("identité d'autorité Foundry invalide")
         name = f"{command.id}.json"
@@ -165,8 +165,11 @@ class FileAuthoritySource:
             raise CommandWorkerError(f"observation d'autorité Foundry {detail}") from None
         except (UnicodeError, json.JSONDecodeError, ValueError):
             raise CommandWorkerError("observation d'autorité Foundry invalide") from None
-        from foundry.authority_producer import PRODUCED_CONTRACT, unwrap_snapshot
+        from foundry.authority_producer import PRODUCED_CONTRACT, snapshot_generation, unwrap_snapshot
         produced = isinstance(raw, dict) and raw.get("contract") == PRODUCED_CONTRACT
+        if expected_generation is not None and (not produced
+                or snapshot_generation(directory, metadata, raw_bytes) != expected_generation):
+            raise CommandRevalidationError("published authority generation changed")
         if produced:
             if (directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700
                     or metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o600

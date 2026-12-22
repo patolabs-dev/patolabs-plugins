@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -308,12 +309,19 @@ def unwrap_snapshot(raw, command, now, current_head):
     return raw["document"]
 
 
+def snapshot_generation(directory, file, payload: bytes):
+    """Private identity of the descriptor-bound directory and published file."""
+    return (directory.st_dev, directory.st_ino, directory.st_uid, directory.st_mode,
+            file.st_dev, file.st_ino, file.st_ctime_ns, file.st_mode, file.st_uid,
+            file.st_nlink, file.st_size, hashlib.sha256(payload).hexdigest())
+
+
 class AuthorityProducer:
     """No default adapters: unknown host or quota authority prevents publication."""
 
     def __init__(self, directory, *, canonical: Callable, sensors: dict,
                  current_head: Callable, now_ms: Callable, source_ids: dict, enabled=False):
-        self.directory = Path(directory)
+        self.directory = Path(directory).expanduser().absolute()
         self.canonical = canonical
         self.sensors = sensors
         self.current_head = current_head
@@ -403,7 +411,7 @@ class AuthorityProducer:
         finally:
             os.close(fd)
 
-    def publish(self, command):
+    def publish(self, command, *, with_generation=False):
         from foundry.command_runtime import _IDENTIFIER
 
         if not isinstance(command.id, str) or _IDENTIFIER.fullmatch(command.id) is None:
@@ -413,7 +421,8 @@ class AuthorityProducer:
         name = f"{command.id}.json"
         try:
             with self._locked_snapshot(name) as (directory_fd, lock_fd):
-                return self._publish(command, name, directory_fd, lock_fd)
+                path, generation = self._publish(command, name, directory_fd, lock_fd)
+                return (path, generation) if with_generation else path
         except OSError as exc:
             raise CommandWorkerError("private authority publication unavailable") from exc
 
@@ -507,6 +516,7 @@ class AuthorityProducer:
                 stream.write(encoded)
                 stream.flush()
                 os.fsync(stream.fileno())
+                pending = os.fstat(stream.fileno())
             publication_started = time.monotonic()
             publication_now, publication_head = read(lambda: (self.now_ms(), self.current_head()))
             # Conservative upper bound includes read/IPC/reaping time before rename.
@@ -523,7 +533,16 @@ class AuthorityProducer:
             except OSError:
                 os.unlink(filename, dir_fd=directory_fd)
                 raise
-            return self.directory / filename
+            # Bind the successful rename to the actual held directory and to
+            # the pending descriptor's inode. Never resolve a path again here.
+            directory = os.fstat(directory_fd)
+            published = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+            if ((published.st_dev, published.st_ino) != (pending.st_dev, pending.st_ino)
+                    or not stat.S_ISREG(published.st_mode) or published.st_nlink != 1
+                    or published.st_uid != os.getuid() or stat.S_IMODE(published.st_mode) != 0o600
+                    or directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700):
+                raise CommandWorkerError("published authority generation changed")
+            return self.directory / filename, snapshot_generation(directory, published, encoded)
         finally:
             if not renamed:
                 os.unlink(temporary, dir_fd=directory_fd)
@@ -550,8 +569,8 @@ class RefreshingAuthoritySource:
 
     def load(self, command):
         try:
-            self.producer.publish(command)
-            return self.reader.load(command)
+            _, generation = self.producer.publish(command, with_generation=True)
+            return self.reader.load(command, expected_generation=generation)
         except CommandWorkerError as exc:
             # Worker scans report this command refused and continue independently.
             raise CommandRevalidationError(str(exc)) from exc
