@@ -166,6 +166,12 @@ The three runner entry/dispatch/QA source files are read at the exact companion
 HEAD. A conservative token recognizer checks the required direct dispatch links,
 top-level Git identity/clean-tracked guards, source paths, mode setup, successful
 test loop and final marker (`tooling/foundry/codehosts/paired_qa_source.py::verify_sources`).
+The three worker/observer/import path bindings must be unique direct properties
+of the exact environment object passed to the test process. Only its initial
+inherited environment spread and the known protocol flags are allowed; nested,
+computed, duplicate, overriding spread and path reassignments are refused
+(`paired_qa_source.py::_safe_env_properties`, `_guard`).
+The child loop is checked against that exact environment binding. Direct wrapper dispatch declarations, branches, spawn and await paths must have the recognized statement order with no extra direct statements (`paired_qa_source.py::_direct_statements`, `_entry`, `_dispatch`).
 It recognizes the known protocol, not arbitrary TypeScript semantics or general
 runtime/dependency compromise, and does not attest untracked or mutable runner
 filesystem state. The private evidence includes observed source SHA256 digests,

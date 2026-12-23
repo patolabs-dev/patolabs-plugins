@@ -910,11 +910,12 @@ def codex_review_plan(
             "all_pass": binding["all_pass"],
         }
 
-    def validate_committed_claim(context, generation):
+    def validate_committed_claim(context, generation, claim_digest, committed_at):
         if recovered_diff_hash is None or context.get("coordinates") != verifier:
             raise RoutingConfigError("réservation reviewer : capability existante et coordonnées exactes requises.")
         return deduplicator.reserved_active_git_claim(
             recovered_diff_hash, recovered_claim_id, context=context, generation=generation,
+            claim_digest=claim_digest, committed_at=committed_at,
         )
 
     result = EscalationStore.for_root(

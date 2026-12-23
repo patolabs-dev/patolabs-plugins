@@ -1747,8 +1747,9 @@ this rollback does not authorize an invocation of any other model.
 ### Technical reviewer rearm after a deterministic escalation (PLP-435)
 
 A consumed technical remediation route normally permits only one current reviewer
-claim (and the existing bounded rearm cases). A terminal blocked proof followed by
-an authenticated `review_blocking_after_fix` tier escalation can authorize one
+claim (and the existing bounded rearm cases). A terminal blocked proof (including
+`AC: PASS · QUALITY: BLOCK`, where all acceptance criteria passed but overall quality
+is blocked) followed by an authenticated `review_blocking_after_fix` tier escalation can authorize one
 replacement review of a different exact Git diff. The escalation receipt records
 the canonical blocked proof binding, including repository, historical root/base,
 diff, proof ID, claim digest, generation and completion timestamp. Under the issue
@@ -1795,14 +1796,24 @@ reviewer: the caller must retain its existing launch deduplication and never use
 flag after a complete response or an already recorded launch. Technical completion refuses
 a still-reserved claim. Existing active-owner `codex-plan reviewer --diff-hash ... --claim-id ...`
 can verify the disclosed or recovered committed capability read-only, not mint it; without that
-capability a direct plan cannot launch this reservation. A changed Git publication generation
-also fails closed for this intent; a separately authorized recovery/diagnostic decision is
-required rather than silently accepting a new generation (ordinary review recovery is unchanged).
+capability a direct plan cannot launch this reservation. The already-existing explicit
+human `recover-review` procedure may replace the active owner on the identical diff, HEAD,
+worktree and base. `reserved_active_git_claim` then verifies the current active capability,
+original publication generation/token digest, native recovery audit length/order/unique
+abandoned IDs, original committed claim digest and the final recovery timestamp, without
+rewriting the original intent or granting another rearm. An old capability or original-token
+publication replay is refused after recovery; a different or unauthenticated generation fails
+closed. No new recovery authority is introduced (ordinary review recovery is unchanged).
 Sources:
 `escalation.py::_atomic_claim_state`, `claim_fresh_reviewer_authorization`,
 `_valid_escalated_claim_intent`, `complete_technical_remediation`;
 `routing.py::claim_git`, `reserved_git_claim`, `reserved_active_git_claim`;
-`routing_facades.py::codex_review_plan`. The preoccupied active/completed/recovered
+`routing_facades.py::codex_review_plan`. Quality-only blocked proofs are accepted by the
+escalation-specific `_normalize_blocking_proof` calls, `_escalated_rearm_matches` and the
+native proof readers in `routing.py`; older credited correction paths retain their existing
+constraints. `tests/test_escalation.py::test_quality_only_blocked_proof_native_cli_escalation_and_rearm`
+and `test_committed_escalated_review_human_recovery_plans_new_generation_only` exercise both
+native CLI paths on disposable exact claims. The preoccupied active/completed/recovered
 marker, concurrent foreign claim, retained-after-crash intent, crash-injection,
 real Git same-diff changed-HEAD and packet/active-plan tests in `tests/test_escalation.py`
 exercise the protocol on disposable ledgers and Git fixtures.

@@ -665,3 +665,18 @@ def test_provider_source_guard_control_flow_must_be_recognized(provider, index, 
     ep[key] = blob(path, source.replace(old, new, 1))
     with pytest.raises(PairedQAError, match="immutable runner source protocol not verified"):
         host.observe_paired_qa(**args)
+
+
+def test_provider_runner_source_refuses_paths_nested_outside_child_environment(provider):
+    from foundry.codehosts.paired_qa_source import RUNNER_PATHS
+    host, ep, args, _ = provider
+    path = RUNNER_PATHS[2]
+    key = f"repos/{REPO}/contents/{path}?ref={HEAD}"
+    source = base64.b64decode(ep[key]["content"])
+    changed = source.replace(b'{...env,QA_PAIR_TEST:', b'{...env,irrelevant:{QA_PAIR_TEST:', 1)
+    changed = changed.replace(b'join(source,"tests")].join(":")};',
+                              b'join(source,"tests")].join(":")}};', 1)
+    assert changed != source
+    ep[key] = blob(path, changed)
+    with pytest.raises(PairedQAError, match="immutable runner source protocol not verified"):
+        host.observe_paired_qa(**args)

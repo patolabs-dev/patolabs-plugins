@@ -1612,8 +1612,14 @@ class ReviewDeduplicator:
             return ReviewClaim(expected_hash, False, record["state"], record["generation"])
 
     def reserved_active_git_claim(self, expected_hash: str, claim_id: str, *,
-                                  context: Mapping[str, object], generation: int) -> ReviewClaim:
-        """Verify a committed reservation's existing capability for planning only."""
+                                  context: Mapping[str, object], generation: int,
+                                  claim_digest: str, committed_at: str) -> ReviewClaim:
+        """Verify the existing active capability and native recovery lineage, read-only.
+
+        The stored generation/digest anchor the *original* publication, never a
+        fresh authorization. Only an authenticated recover-review replacement with
+        the exact current active capability can plan a later generation.
+        """
         expected_hash = self._validate_hash(expected_hash)
         claim_id = self._validate_claim_id(claim_id)
         coordinates = self._validate_coordinates(context.get("coordinates"))
@@ -1625,13 +1631,46 @@ class ReviewDeduplicator:
             self._assert_coordinates(record, coordinates)
             head = self._assert_current_head(record, coordinates["root"])
             publication = record.get("claim_publication")
+            current_generation = record.get("generation")
             if (head != context.get("head") or not isinstance(publication, dict)
                     or not hmac.compare_digest(str(publication.get("attempt_digest")), str(context.get("attempt_digest")))
-                    or record.get("generation") != generation or publication.get("generation") != generation
+                    or type(generation) is not int or generation < 1
+                    or type(current_generation) is not int or current_generation < generation
+                    or publication.get("generation") != generation
+                    or not isinstance(claim_digest, str) or _REVIEW_CLAIM_ATTEMPT_TOKEN.fullmatch(claim_digest) is None
+                    or not self._valid_utc_timestamp(committed_at)
                     or review_diff_hash(git_diff(coordinates["root"], coordinates["base"])) != expected_hash
                     or git_head(coordinates["root"]) != head):
                 raise RoutingConfigError("réservation reviewer : capability ou coordonnées différentes.")
-            return ReviewClaim(expected_hash, True, "in_progress", generation, claim_id)
+            recoveries = record.get("recoveries")
+            owner = record.get("claim")
+            if (not isinstance(recoveries, list) or len(recoveries) != current_generation - 1
+                    or not isinstance(owner, dict) or set(owner) != {"id", "started_at"}
+                    or not self._valid_utc_timestamp(owner.get("started_at"))):
+                raise RoutingConfigError("réservation reviewer : audit de récupération invalide.")
+            abandoned, times = [], []
+            for recovery in recoveries:
+                if (not isinstance(recovery, dict)
+                        or set(recovery) != {"abandoned_claim_id", "reason", "recovered_at"}
+                        or not isinstance(recovery.get("reason"), str) or not recovery["reason"].strip()
+                        or not self._valid_utc_timestamp(recovery.get("recovered_at"))):
+                    raise RoutingConfigError("réservation reviewer : audit de récupération invalide.")
+                abandoned.append(self._validate_claim_id(recovery.get("abandoned_claim_id")))
+                times.append(datetime.fromisoformat(recovery["recovered_at"].replace("Z", "+00:00")))
+            if len(set(abandoned)) != len(abandoned) or claim_id in abandoned or any(
+                    before >= after for before, after in zip(times, times[1:])):
+                raise RoutingConfigError("réservation reviewer : chaîne de récupération ambiguë.")
+            if current_generation == generation:
+                original_claim_id = claim_id
+            else:
+                original_claim_id = abandoned[generation - 1]
+                committed = datetime.fromisoformat(committed_at.replace("Z", "+00:00"))
+                if (times[generation - 1] <= committed
+                        or owner["started_at"] != recoveries[-1]["recovered_at"]):
+                    raise RoutingConfigError("réservation reviewer : ordre de récupération différent.")
+            if not hmac.compare_digest(hashlib.sha256(original_claim_id.encode("ascii")).hexdigest(), claim_digest):
+                raise RoutingConfigError("réservation reviewer : capability d'origine différente.")
+            return ReviewClaim(expected_hash, True, "in_progress", current_generation, claim_id)
 
     def _replay_interrupted_git_claim(
         self,
@@ -3569,7 +3608,7 @@ def main(
                 durable = deduplicator.validated_terminal_proof_binding(
                     args.issue, previous_diff_hash, coordinates=old["coordinates"],
                 )
-                if durable is None or durable["quality"] != "blocked" or durable["all_pass"] is not False:
+                if durable is None or durable["quality"] != "blocked" or type(durable["all_pass"]) is not bool:
                     raise RoutingConfigError("preuve escaladée non bloquante ou absente.")
                 return {**durable, "repository": repository, "diff_hash": previous_diff_hash}
 
@@ -3795,7 +3834,7 @@ def main(
                         )
                         if (
                             binding is None or binding["quality"] != "blocked"
-                            or binding["all_pass"] is not False
+                            or type(binding["all_pass"]) is not bool
                         ):
                             raise RoutingConfigError(
                                 "preuve terminale bloquante authentifiée requise."

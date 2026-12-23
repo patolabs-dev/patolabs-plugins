@@ -38,6 +38,7 @@ export async function runTrackerCi(environment=process.env):Promise<void>{
  if(environment.PATOLABS_ORB_CI==="1"){
    await runTrackerVpsCi({environment:readMacCiEnvironment(environment)});
  }else{
+   if(process.arch==="arm64"&&environment.CI==="true")throw new Error("fixture");
    await runTrackerVpsCi({environment});
  }
 }
@@ -51,15 +52,33 @@ export function vpsCiTarget(environment:NodeJS.ProcessEnv):VpsCiTarget{
 async function runSuite(environment:NodeJS.ProcessEnv,target:VpsCiTarget):Promise<void>{
  const args=target.job==="tracker-qa-pair"?["pnpm","exec","tsx","scripts/run-tracker-qa-pair-ci.ts"]:["pnpm","other"];
  const child=spawn("corepack",args,{env:environment,stdio:"inherit",detached:true});
- await new Promise<void>((resolve,reject)=>{
-  child.once("exit",(code,signal)=>code===0&&!interrupted?resolve():reject(new Error("fixture")));
- });
+ const stop=(signal:NodeJS.Signals)=>{};
+ let interrupted=false;
+ let killTimer:ReturnType<typeof setTimeout>|undefined;
+ const onSignal=(signal:NodeJS.Signals)=>{};
+ const terminate=()=>onSignal("SIGTERM");
+ const interrupt=()=>onSignal("SIGINT");
+ process.once("SIGTERM",terminate);
+ process.once("SIGINT",interrupt);
+ try{
+  await new Promise<void>((resolve,reject)=>{
+   child.once("error",()=>reject(new Error("fixture")));
+   child.once("exit",(code,signal)=>code===0&&!interrupted?resolve():reject(new Error("fixture")));
+  });
+ }finally{}
 }
 export async function runTrackerVpsCi(options:{environment?:NodeJS.ProcessEnv;runSuite?:(environment:NodeJS.ProcessEnv,target:VpsCiTarget)=>Promise<void>;}={}):Promise<void>{
  const environment=options.environment??process.env;
  const target=vpsCiTarget(environment);
- try{await(options.runSuite??runSuite)(vpsCiChildEnvironment(environment,target),target);}
- finally{}
+ const client=adminClient(target);
+ let ownership:DatabaseOwnership|undefined;
+ try{
+  await client.connect();
+  await verifyVpsCiServer(client,target);
+  await client.query("fixture query",[target.databaseName]);
+  ownership=await createVpsCiDatabase(client,target);
+  await(options.runSuite??runSuite)(vpsCiChildEnvironment(environment,target),target);
+ }finally{}
 }
 """
     return dict(zip(protocol.RUNNER_PATHS, (entry.encode(), dispatch.encode(), leaf.encode())))
@@ -95,5 +114,143 @@ def test_control_flow_or_revision_guard_change_refused(index, old, new):
     path = protocol.RUNNER_PATHS[index]
     assert old in sources[path]
     sources[path] = sources[path].replace(old, new, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("old,new", [
+    # Old recognizer saw all three path pairs, even inside a nested object that
+    # never supplies the three QA path variables to the child process.
+    (b'{...env,QA_PAIR_TEST:', b'{...env,irrelevant:{QA_PAIR_TEST:'),
+])
+def test_nested_qa_path_properties_do_not_qualify(old, new):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    leaf = sources[path].replace(old, new, 1)
+    leaf = leaf.replace(b'join(source,"tests")].join(":")};',
+                        b'join(source,"tests")].join(":")}};', 1)
+    assert leaf != sources[path]
+    sources[path] = leaf
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("key,value", [
+    (b'QA_PAIR_TEST', b'"/wrong/worker.py"'),
+    (b'QA_PAIR_OBSERVER', b'"/wrong/observer.py"'),
+    (b'PYTHONPATH', b'"/wrong/imports"'),
+    # A quoted/computed duplicate can override the direct correct property.
+    (b'"QA_PAIR_TEST"', b'"/wrong/worker.py"'),
+    (b'["QA_PAIR_OBSERVER"]', b'"/wrong/observer.py"'),
+    (b'NODE_OPTIONS', b'"--require /wrong/preload.js"'),
+    (b'SESSION_SECRET', b'changeCheckoutAndReturn()'),
+])
+def test_duplicate_computed_or_nonprotocol_environment_properties_refused(key, value):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    leaf = sources[path]
+    anchor = b'join(source,"tests")].join(":")};'
+    assert anchor in leaf
+    sources[path] = leaf.replace(anchor, b'join(source,"tests")].join(":"),' + key + b':' + value + b'};', 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("rewrite", [
+    b',...env',
+    b',...otherEnv',
+    b',...{QA_PAIR_TEST:"/wrong.py"}',
+])
+def test_post_binding_spread_cannot_override_paths(rewrite):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    leaf = sources[path]
+    anchor = b'join(source,"tests")].join(":")};'
+    assert anchor in leaf
+    sources[path] = leaf.replace(anchor, b'join(source,"tests")].join(":")' + rewrite + b'};', 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("rewrite", [
+    b'safeEnv.QA_PAIR_TEST="/wrong.py";',
+    b'Object.assign(safeEnv,{QA_PAIR_OBSERVER:"/wrong.py"});',
+    b'source="/wrong";',
+])
+def test_path_object_cannot_be_reassigned_before_spawn(rewrite):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    anchor = b'delete safeEnv.QA_PAIR_DISTINCT;'
+    assert anchor in sources[path]
+    sources[path] = sources[path].replace(anchor, rewrite + anchor, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+def test_known_protocol_fields_may_coexist_with_exact_direct_path_properties():
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    anchor = b'{...env,QA_PAIR_TEST:'
+    sources[path] = sources[path].replace(
+        anchor,
+        b'{...env,SESSION_SECRET:randomBytes(32).toString("hex"),'
+        b'DEVHUB_NAMED_RECIPES_QUALIFICATION:"1",QA_PAIR_NATIVE_WORKER:"1",'
+        b'PYTHONDONTWRITEBYTECODE:"1",QA_PAIR_TEST:', 1,
+    )
+    protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("old,new", [
+    (b'QA_PAIR_TEST:join(source,', b'QA_PAIR_TEST:join(repo,'),
+    (b'QA_PAIR_OBSERVER:join(source,', b'QA_PAIR_OBSERVER:join(repo,'),
+    (b'PYTHONPATH:[join(source,"tooling"),join(source,"tests")]', b'PYTHONPATH:[join(repo,"tooling"),join(repo,"tests")]'),
+    (b'env:safeEnv', b'env:env'),
+])
+def test_leaf_path_values_and_spawn_environment_cannot_be_substituted(old, new):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    assert old in sources[path]
+    sources[path] = sources[path].replace(old, new, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("index,anchor,inserted", [
+    (0, b'await runTrackerVpsCi({environment});',
+        b'changeCheckout();'),
+    (0, b'await runTrackerVpsCi({environment:readMacCiEnvironment(environment)});',
+        b'changeCheckout();'),
+    (1, b'const child=spawn("corepack",args,',
+        b'changeCheckout();'),
+    (1, b'const stop=(signal:NodeJS.Signals)=>{};', b'changeCheckout();'),
+    (1, b'await new Promise<void>', b'changeCheckout();'),
+    (1, b'child.once("exit",', b'changeCheckout();'),
+    (1, b'const client=adminClient(target);', b'changeCheckout();'),
+    (1, b'await(options.runSuite??runSuite)', b'changeCheckout();'),
+    (1, b'await(options.runSuite??runSuite)', b'if(false) '),
+])
+def test_dispatch_path_rejects_extra_ambiguous_direct_code(index, anchor, inserted):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[index]
+    assert anchor in sources[path]
+    sources[path] = sources[path].replace(anchor, inserted + anchor, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+def test_signal_handler_cannot_be_immediate_invocation_before_dispatch():
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[1]
+    anchor = b'const stop=(signal:NodeJS.Signals)=>{};'
+    sources[path] = sources[path].replace(anchor, b'const stop=(signal:NodeJS.Signals)=>{}();', 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+def test_args_declaration_cannot_add_side_effectful_comma_binding():
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[1]
+    anchor = b':["pnpm","other"];'
+    sources[path] = sources[path].replace(anchor, b':["pnpm","other"], sideEffect=changeCheckout();', 1)
     with pytest.raises(ValueError):
         protocol.verify_sources(sources)

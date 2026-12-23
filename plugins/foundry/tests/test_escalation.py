@@ -5298,7 +5298,7 @@ def _escalated_rearm_case(tmp_path, *, legacy=False):
     return _escalated_rearm_case_impl(tmp_path, legacy=False)
 
 
-def _escalated_rearm_case_impl(tmp_path, *, legacy):
+def _escalated_rearm_case_impl(tmp_path, *, legacy, quality_only=False, cli_escalation=False):
     issue = "FOUNDRY-435"
     base, diff = _git_review_fixture(tmp_path)
     store = EscalationStore.for_root(tmp_path, state_dir=tmp_path)
@@ -5317,7 +5317,8 @@ def _escalated_rearm_case_impl(tmp_path, *, legacy):
     body = "- [ ] actual correction\n"
     proof = AcceptanceProofStore(repository, tmp_path).create(
         issue_id=issue, issue_body=body, reviewer_role="reviewer",
-        outcomes=[{**criterion, "verdict": "fail"} for criterion in acceptance_criteria(body)],
+        outcomes=[{**criterion, "verdict": "pass" if quality_only else "fail"}
+                  for criterion in acceptance_criteria(body)],
         quality="blocked", diff_hash=old_diff, claim_id=claim.claim_id,
         root=tmp_path, base=base, state_dir=tmp_path,
     )
@@ -5325,10 +5326,19 @@ def _escalated_rearm_case_impl(tmp_path, *, legacy):
                "repository": repository, "diff_hash": old_diff}
     assert binding["proof_id"] == proof["proof_id"]
     receipt_key = proof["proof_id"]
-    assert store.record_failure(
-        issue, "implementer", "review_blocking_after_fix", "frontier",
-        idempotency_key=receipt_key, validated_blocking_proof=None if legacy else lambda: binding,
-    ).final_tier == "apex"
+    if cli_escalation:
+        verdict_file = tmp_path / "quality-verdict.json"
+        verdict_file.write_text(json.dumps({"quality": "blocked", "outcomes": [
+            {"verdict": "pass" if quality_only else "fail"},
+        ]}), encoding="utf-8")
+        main(["escalation", "failure", issue, "implementer", "--kind", "review_blocking_after_fix",
+              "--current-tier", "frontier", "--idempotency-key", receipt_key,
+              "--review-verdict-file", str(verdict_file), "--root", str(tmp_path), "--base", base])
+    else:
+        assert store.record_failure(
+            issue, "implementer", "review_blocking_after_fix", "frontier",
+            idempotency_key=receipt_key, validated_blocking_proof=None if legacy else lambda: binding,
+        ).final_tier == "apex"
     tracked = tmp_path / "reviewed.txt"
     tracked.write_text("base\nsecond correction\n", encoding="utf-8")
     subprocess.run(["git", "commit", "-qam", "second correction"], cwd=tmp_path, check=True)
@@ -6004,3 +6014,72 @@ def test_escalated_intent_retained_if_head_changes_after_checkpoint_before_publi
     assert review_diff_hash(git_diff(tmp_path, coordinates["base"])) == new_diff
     audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
     assert audit["new_diff_hash"] == new_diff and audit["claim_intent"]["state"] == "reserved"
+
+
+def test_quality_only_blocked_proof_native_cli_escalation_and_rearm(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, receipt, binding, coordinates, old_diff, new_diff = _escalated_rearm_case_impl(
+        tmp_path, legacy=False, quality_only=True, cli_escalation=True,
+    )
+    decision = json.loads(capsys.readouterr().out)
+    assert decision["action"] == "escalated" and decision["final_tier"] == "apex"
+    assert binding["quality"] == "blocked" and binding["all_pass"] is True
+    original_receipt = json.loads(store._path(issue).read_text())["failure_receipts"][receipt]
+    assert original_receipt["blocking_proof"] == binding
+    assert original_receipt["review_escalation_attestation"]["proof_id"] == receipt
+    main(_intent_cli_args(tmp_path, issue, coordinates))
+    claim = json.loads(capsys.readouterr().out)
+    assert claim["should_run"] is True and claim["diff_hash"] == new_diff
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
+    assert audit["previous_diff_hash"] == old_diff and audit["blocking_proof"]["all_pass"] is True
+    assert audit["claim_intent"]["state"] == "committed"
+    assert ledger.validated_terminal_proof_binding(issue, old_diff)["proof_id"] == receipt
+    assert json.loads(store._path(issue).read_text())["failure_receipts"][receipt] == original_receipt
+
+
+def test_committed_escalated_review_human_recovery_plans_new_generation_only(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+    from foundry.routing_facades import codex_review_plan
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, _, _, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    main(args)
+    original = json.loads(capsys.readouterr().out)
+    state_before = store._path(issue).read_bytes()
+    main(["recover-review", "--diff-hash", new_diff, "--generation", str(original["generation"]),
+          "--claim-id", original["claim_id"], "--reason", "fixture authorized recovery",
+          "--root", str(tmp_path), "--base", coordinates["base"]])
+    recovered = json.loads(capsys.readouterr().out)
+    assert recovered["generation"] == 2 and recovered["claim_id"] != original["claim_id"]
+    marker = ledger.directory / new_diff
+    marker_before = marker.read_bytes()
+    kwargs = dict(root=tmp_path, base=coordinates["base"], state_dir=tmp_path,
+                  issue_id=issue, recovered_diff_hash=new_diff)
+    plan = codex_review_plan(_packet(), **kwargs, recovered_claim_id=recovered["claim_id"])
+    assert plan["review_claim"]["generation"] == 2
+    assert plan["review_claim"]["claim_id"] == recovered["claim_id"]
+    for wrong in (original["claim_id"], "d" * 64):
+        with pytest.raises(RoutingConfigError):
+            codex_review_plan(_packet(), **kwargs, recovered_claim_id=wrong)
+    with pytest.raises(SystemExit):
+        main([*args, "--replay-interrupted"])
+    assert state_before == store._path(issue).read_bytes() and marker_before == marker.read_bytes()
+    # Corrupted lineage cannot plan even the current active claim.
+    for key, wrong in (("abandoned_claim_id", "c" * 64), ("reason", ""),
+                       ("recovered_at", "2000-01-01T00:00:00Z")):
+        raw = json.loads(marker_before)
+        raw["recoveries"][0][key] = wrong
+        marker.write_text(json.dumps(raw), encoding="utf-8")
+        with pytest.raises(RoutingConfigError):
+            codex_review_plan(_packet(), **kwargs, recovered_claim_id=recovered["claim_id"])
+        assert state_before == store._path(issue).read_bytes()
+    raw = json.loads(marker_before)
+    raw["generation"] += 1  # missing native recovery event
+    marker.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(RoutingConfigError):
+        codex_review_plan(_packet(), **kwargs, recovered_claim_id=recovered["claim_id"])
+    marker.write_bytes(marker_before)
+    assert state_before == store._path(issue).read_bytes()
