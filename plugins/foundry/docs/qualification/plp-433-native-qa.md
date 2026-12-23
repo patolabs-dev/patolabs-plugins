@@ -331,3 +331,30 @@ replacement lease.
 
 All input sources and effects are synthetic. No production host, quota,
 provider, rollout, deployment or campaign mutation was qualified.
+
+## G11: final configured-name witness and complete revocation
+
+G10's independent review found a parent alias could move after the directory
+identity check but before the final descriptor-relative file stat. The final
+refreshing reader witness now stats the configured filename itself and verifies
+its exact generation. The producer likewise checks the configured filename
+against the generation witnessed under the lock, and any post-rename
+filesystem/metadata/identity failure revokes only the name in the owned locked
+directory. No outside-directory mutation or historical V1 reader change.
+Regressions switch the alias between directory verification and final stat,
+with an identical-bytes file in B, and trigger post-rename stat/mode failure.
+239 focused tests passed, with three existing Python fork warnings.
+
+G11 receipts match the exact sources and DevHub revision
+50a82a3b1d7787ddb5e3705ec0d4e059554ada28. Both prove actual QEMU guest stop,
+SSH/QMP unavailable, consent persisted offline, natural expiry, same disk with
+distinct boot identity, automatic systemd recovery, zero refusal appends and
+exactly one running event under the replacement lease.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,079 | 11,994 | 11,790 | 0 | 1 |
+| Revoked approval | 41,399 | 12,324 | 12,111 | 0 | 1 |
+
+All input sources and effects remain synthetic. No production host, quota,
+provider, rollout, deployment or campaign mutation was qualified.

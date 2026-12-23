@@ -467,7 +467,13 @@ class FileAuthoritySource:
                     current_fd = self._open_directory()
                     try:
                         current_dir = os.fstat(current_fd)
-                        current = os.stat(name, dir_fd=current_fd, follow_symlinks=False)
+                        if self._configured_directory is not None:
+                            # Last filesystem observation must follow the
+                            # configured name, not a descriptor that can outlive
+                            # a parent alias change between the checks.
+                            current = os.stat(self._configured_directory / name, follow_symlinks=False)
+                        else:
+                            current = os.stat(name, dir_fd=current_fd, follow_symlinks=False)
                     finally:
                         os.close(current_fd)
                 except OSError:

@@ -562,26 +562,30 @@ class AuthorityProducer:
             renamed = True
             try:
                 os.fsync(directory_fd)
-            except OSError:
-                os.unlink(filename, dir_fd=directory_fd)
-                raise
-            # Bind the successful rename to the actual held directory and to
-            # the pending descriptor's inode. Never resolve a path again here.
-            directory = os.fstat(directory_fd)
-            published = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
-            if ((published.st_dev, published.st_ino) != (pending.st_dev, pending.st_ino)
-                    or not stat.S_ISREG(published.st_mode) or published.st_nlink != 1
-                    or published.st_uid != os.getuid() or stat.S_IMODE(published.st_mode) != 0o600
-                    or directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700):
-                raise CommandWorkerError("published authority generation changed")
-            try:
+                # Prove generation under the owned descriptor, then witness
+                # the configured filename at the last observation.
+                directory = os.fstat(directory_fd)
+                published = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+                if ((published.st_dev, published.st_ino) != (pending.st_dev, pending.st_ino)
+                        or not stat.S_ISREG(published.st_mode) or published.st_nlink != 1
+                        or published.st_uid != os.getuid() or stat.S_IMODE(published.st_mode) != 0o600
+                        or directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700):
+                    raise CommandWorkerError("published authority generation changed")
                 self._assert_configured_directory(directory_fd)
-            except CommandWorkerError:
-                # The exact validated publication is still under our own lock.
-                os.unlink(filename, dir_fd=directory_fd)
+                named = os.stat(self.directory / filename, follow_symlinks=False)
+                generation = snapshot_generation(directory, published, encoded)
+                if snapshot_generation(directory, named, encoded) != generation:
+                    raise CommandWorkerError("published authority generation changed")
+            except (OSError, CommandWorkerError):
+                # Any post-rename failure revokes only the name in our locked
+                # directory. Never use the potentially moved configured path.
+                try:
+                    os.unlink(filename, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
                 os.fsync(directory_fd)
                 raise
-            return self.directory / filename, snapshot_generation(directory, published, encoded)
+            return self.directory / filename, generation
         finally:
             if not renamed:
                 os.unlink(temporary, dir_fd=directory_fd)

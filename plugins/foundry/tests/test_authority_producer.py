@@ -1331,3 +1331,61 @@ def test_publish_revokes_only_its_owned_snapshot_if_alias_moves_at_rename(tmp_pa
         source.load(command)
     assert not (a / name).exists()
     assert sentinel.read_bytes() == b"other generation"
+
+def test_final_file_witness_follows_configured_name_after_directory_check(tmp_path, monkeypatch):
+    from foundry.command_worker import CommandRevalidationError
+
+    old_parent, new_parent = tmp_path / "old", tmp_path / "new"
+    old_parent.mkdir()
+    new_parent.mkdir()
+    a, b = old_parent / "authority", new_parent / "authority"
+    a.mkdir(mode=0o700)
+    b.mkdir(mode=0o700)
+    command, producer, _, _, _ = setup_producer(a)
+    alias = tmp_path / "alias"
+    alias.symlink_to(old_parent, target_is_directory=True)
+    producer.directory = alias / "authority"
+    source = RefreshingAuthoritySource(producer)
+    authority = source.load(command)
+    name = f"{command.id}.json"
+    sentinel = b / name
+    sentinel.write_bytes((a / name).read_bytes())
+    sentinel.chmod(0o600)
+    open_dir = source.reader._open_directory
+    def moved():
+        fd = open_dir()
+        alias.unlink()
+        alias.symlink_to(new_parent, target_is_directory=True)
+        return fd
+    monkeypatch.setattr(source.reader, "_open_directory", moved)
+    with pytest.raises(CommandRevalidationError, match="generation changed"):
+        authority.verify_generation()
+    assert sentinel.read_bytes() == (a / name).read_bytes()
+
+
+@pytest.mark.parametrize("failure", ["stat", "mode"])
+def test_failed_post_rename_metadata_revokes_owned_snapshot(tmp_path, monkeypatch, failure):
+    from foundry.command_worker import CommandRevalidationError
+
+    command, producer, _, _, _ = setup_producer(tmp_path)
+    source = RefreshingAuthoritySource(producer)
+    name = f"{command.id}.json"
+    replaced = False
+    actual_replace, actual_stat = os.replace, os.stat
+    def replace(src, dst, **kwargs):
+        nonlocal replaced
+        result = actual_replace(src, dst, **kwargs)
+        if dst == name and kwargs.get("dst_dir_fd") is not None:
+            replaced = True
+        return result
+    def check(path, **kwargs):
+        if replaced and path == name and kwargs.get("dir_fd") is not None:
+            if failure == "stat":
+                raise OSError("fixture stat refusal")
+            os.chmod(path, 0o644, dir_fd=kwargs["dir_fd"])
+        return actual_stat(path, **kwargs)
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "stat", check)
+    with pytest.raises(CommandRevalidationError):
+        source.load(command)
+    assert not (tmp_path / name).exists()
