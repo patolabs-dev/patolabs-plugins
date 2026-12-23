@@ -152,7 +152,7 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
         recovered._codehost_coordinates = runner._codehost_coordinates
         if mode == "lost_merge":
             promotion.mode = "disagreement"
-            with pytest.raises(CampaignRevalidationError, match="dispatch_unknown"):
+            with pytest.raises(CampaignRevalidationError, match="merge_consensus_unavailable"):
                 recovered.merge_issue(envelope, engage=None)
             assert len(journal) == 1 and events.count("arm") == 1
             promotion.mode = "ok"
@@ -807,3 +807,32 @@ def test_qa_wait_never_hides_human_control_or_ordinary_pause(tmp_path, monkeypat
     assert not provider.retains_qa_running_projection(replace(c, projection_stale=True), effect)
     assert not provider.retains_qa_running_projection(c, replace(effect, attempt_id="other"))
     assert not provider.retains_qa_running_projection(c, replace(effect, status="completed"))
+
+
+@pytest.mark.parametrize("reason,sha,attempt,expected", [
+    ("qa_promotion_dispatch_unknown", RESULT, "attempt-1", True),
+    ("qa_promotion_merge_consensus_unavailable", RESULT, "attempt-1", True),
+    ("qa_promotion_dispatch_unknown", None, "attempt-1", False),
+    ("qa_promotion_merge_consensus_unavailable", HEAD, "attempt-1", False),
+    ("qa_promotion_merge_consensus_unavailable", RESULT, "other", False),
+    ("human_gate", RESULT, "attempt-1", False),
+])
+def test_qa_confirmation_wait_requires_exact_armed_result(tmp_path, monkeypatch, reason, sha, attempt, expected):
+    from foundry import campaign_runtime as runtime
+    from foundry.command_worker import EffectReceipt
+    from foundry.devhub_commands import CommandLease
+    from test_campaign_runtime import command
+    c = replace(command(), project="NRP", state="running", lease=CommandLease("lease-1", "worker-1", 10000, 1))
+    provider = object.__new__(runtime.CampaignCommandEffectProvider)
+    provider.state = tmp_path
+    provider.qa_fixture = SimpleNamespace(permits=lambda *_: True)
+    provider._persisted_attempt_id = lambda _: "attempt-1"
+    effect = EffectReceipt(c.id, "paused", "a"*64, 0, 0, "attempt-1", 1)
+    store=SimpleNamespace(campaign=lambda _:SimpleNamespace(state="suspended",reason=reason),
+        campaign_spec=lambda _:SimpleNamespace(waves=(("NRP-2",),)), engaged_merge_issues=lambda _:("NRP-2",),
+        issue=lambda *_:{"attempt":1,"next_step":"merge"},effect=lambda *_:("exact-effect","work","intent"))
+    primitive=SimpleNamespace(qa_coordinate=lambda _:{"phase":"armed","attempt_id":attempt,
+        "merge_result_sha":sha,"payload":{"pr":{"head_sha":HEAD}}})
+    monkeypatch.setattr(runtime,"CampaignStore",lambda _:store)
+    monkeypatch.setattr(runtime,"CampaignEffectStore",lambda _:primitive)
+    assert provider.retains_qa_running_projection(c,effect) is expected

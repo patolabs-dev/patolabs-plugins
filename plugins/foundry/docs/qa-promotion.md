@@ -76,45 +76,27 @@ is triggered by the bridge.
 
 ## Paired qualification
 
-Use a **disposable** checkout of DevHub at
-`315858f5d11f1f48af58056bddc02d087f553b3a` (DEVHUB-235), not a live service
-or your regular checkout. The adapter in `tooling/qa/plp434/` overlays its
-native integration test to call `CampaignCommandEffectProvider.launch` and
-`resume`, with `CampaignStore`, primitive receipts and independent observer
-subprocesses. Existing DevHub
-routes, session/credential checks and SQL are not replaced. Prepare a
-fresh migrated PostgreSQL database whose name begins `devhub_ci_`, a Python
-with pytest, and DevHub dependencies, following DevHub's
-`docs/qa/foundry-promotion-bridge.md`. Use no real tokens.
+Use a **disposable** checkout of the companion DevHub #195, at the exact
+revision whose `scripts/qa/plp434/foundry-revision.txt` pins this public Foundry
+checkout. Do not use a live service or a regular application database. The
+versioned runner uses fresh isolated `devhub_ci_*` PostgreSQL databases, actual
+named-recipe HTTP handlers, `CommandWorker`, durable campaign/primitive journals
+and independent synthetic observers. With Docker, Corepack and Python pytest:
 
 ```sh
-# FOUNDRY_QA_ROOT is the absolute Foundry plugin folder, not the monorepo root.
-# Apply only to the disposable DevHub checkout, never the active PR.
-git apply "$FOUNDRY_QA_ROOT/tooling/qa/plp434/devhub_causal_fixture.patch"
-python3 "$FOUNDRY_QA_ROOT/tooling/qa/plp434/devhub_overlay.py" tests/foundry-named-recipe.integration.test.ts
-export DEVHUB_TRACKER_INTEGRATION=1 DEVHUB_NAMED_RECIPES_QUALIFICATION=1
-export QA_PAIR_TEST="$FOUNDRY_QA_ROOT/tooling/qa/plp434/paired_worker.py"
-export QA_PAIR_PYTHON=/absolute/path/to/python-with-pytest
-export PYTHONPATH="$FOUNDRY_QA_ROOT/tooling:$FOUNDRY_QA_ROOT/tests"
-corepack pnpm exec vitest run tests/foundry-named-recipe.integration.test.ts
-# For distinct target lanes, use a second fresh migrated disposable database:
-QA_PAIR_DISTINCT=1 corepack pnpm exec vitest run tests/foundry-named-recipe.integration.test.ts
+# In the disposable DevHub checkout, pass the pinned Foundry monorepo checkout.
+QA_PAIR_PYTHON=/absolute/path/to/python-with-pytest scripts/qa/plp434/run-local.sh /absolute/path/to/pinned/foundry-checkout
 ```
 
-The fixture seeds two Epic graphs (NRP and NRS), named-recipe consent, loopback
-native Next HTTP handlers and PostgreSQL. Synthetic adapters provide Git, tracker,
-implementation and codehost facts; the native CI and acceptance-proof validators
-remain in the path. The interruption occurs after the native child returns and
-before its primitive receipt is written. Another worker process reopens both
-SQLite journals and calls provider `resume`; the codehost adapter asserts the
-real coordinator dispatch marker at the sole merge call. See
-`tests/qa_native_fixture.py` and `tooling/qa/plp434/paired_worker.py`.
-
-For a shared target the overlay asserts B remains busy through recovery and every
-invalid proof until exact proof; distinct targets form a separate DevHub lane
-case, not evidence that PLP-434 AC2's unqualified second-Epic wording is satisfied.
-The refusal matrix and independent observer identities are in
-`tooling/qa/plp434/devhub_overlay.py` and `observer.py`.
+The DevHub CI `tracker-qa-pair` job runs both native shared/distinct cases
+against the exact PR head and public Foundry pin. The native worker harness is
+`tooling/qa/plp434/paired_worker_native.py`; the legacy single-child matrix is
+`tooling/qa/plp434/paired_worker.py`. Two Epics with two waves use synthetic
+implementation and codehost facts; no provider/model or real deployment.
+Both lost merge and lost exact worker confirmation responses are reconciled on
+the original dispatch identity before the next named human gate. The historic
+conditional overlay instructions remain available only at their old commit
+`5e0730e9ff3bd622226e25f0761408778831a99d`, not on this HEAD.
 
 If another ticket reaches the merge gate but has not yet written an intent at
 campaign suspension, it has not crossed the dispatch boundary and does not
@@ -145,7 +127,9 @@ native composition binds that lease and fails closed if absent. The
 fixture's authority source retains the frozen preview's parent version;
 live tracker parent changes are independently reconciled through native gates.
 
-Observed by source inspection at the pinned DevHub revision: its
+### Historical causal-boundary finding (superseded by current companion CI)
+
+Observed by source inspection at the historically pinned DevHub revision: its
 `src/tracker/foundry-qa-fixture.ts::qaReceiptFromObservation` floors
 `merged_at_ms` and rejects only observations before that whole second;
 `src/tracker/foundry-qa-promotion.ts::observeQaPromotionDelivery` recomputes this
@@ -186,8 +170,11 @@ with a durable unengaged busy merge intent or an armed interrupted merge
 retains that already published running boundary; it never creates another
 resume event or grants new dispatch authority. Local state is suspended and
 the authenticated DevHub lot projects a shared-target or unresolved-proof
-blocker. A real human pause/cancel and the next named human gate still use the
-ordinary lifecycle gates. This composition is explicitly isolated QA only;
+blocker. A lost worker confirmation/status response after the exact local armed squash
+result has been persisted follows the same bounded technical-wait rule: the
+worker replays only the original fact and retains the consumed native boundary.
+A lost arm without a proven local result cannot use this rule. A real human
+pause/cancel and the next named human gate still use the ordinary lifecycle gates. This composition is explicitly isolated QA only;
 no provider/model, real codehost, production target or deployment is qualified.
 
 The native synthetic merge adapter is per-call rather than process-global;

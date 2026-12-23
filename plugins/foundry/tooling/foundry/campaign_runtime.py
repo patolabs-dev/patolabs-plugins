@@ -1472,7 +1472,12 @@ class FoundryPrimitiveRunner:
         response = self.qa_promotion.confirm_merge(project=envelope.project, command_id=envelope.command_id,
             payload={"reservation_id": record["cas"]["id"], "dispatch_id": record["armed"]["dispatch_id"],
                      "request_id": record["payload"]["request_id"], "merge_commit_sha": result_sha})
-        reconcile_status(response, record)
+        try:
+            reconcile_status(response, record)
+        except CampaignRevalidationError:
+            # This is after the exact local result has been persisted, not an
+            # ambiguous first arm. The same confirmation can be replayed safely.
+            raise CampaignRevalidationError("qa_promotion_merge_consensus_unavailable") from None
         if response.get("merge_result_sha") != result_sha:
             raise CampaignRevalidationError("qa_promotion_merge_consensus_unavailable")
 
@@ -2942,7 +2947,8 @@ class CampaignCommandEffectProvider:
         try:
             store = CampaignStore(root / "campaign.sqlite3")
             row = store.campaign(command.id)
-            if row.state != "suspended" or row.reason not in {"qa_promotion_busy", "host_or_effect_failure"}:
+            consensus_wait = row.reason in {"qa_promotion_dispatch_unknown", "qa_promotion_merge_consensus_unavailable"}
+            if row.state != "suspended" or (not consensus_wait and row.reason not in {"qa_promotion_busy", "host_or_effect_failure"}):
                 return False
             spec = store.campaign_spec(command.id)
             engaged = store.engaged_merge_issues(command.id)
@@ -2956,8 +2962,22 @@ class CampaignCommandEffectProvider:
             if row.reason == "qa_promotion_busy":
                 return bool(candidates) and not engaged
             primitive = CampaignEffectStore(root / "primitive-receipts.sqlite3")
+            def exact_armed_result(effect_id):
+                coordinate = primitive.qa_coordinate(effect_id)
+                if (not coordinate or coordinate.get("phase") != "armed"
+                        or coordinate.get("attempt_id") != effect.attempt_id):
+                    return False
+                if not consensus_wait:
+                    return True
+                # Only a proven local squash result on this exact dispatched
+                # merge may preserve a consumed running boundary after a lost
+                # status/confirmation response. Never treat a lost first arm
+                # or a coincidental merged PR as a resumable confirmation.
+                sha = coordinate.get("merge_result_sha")
+                return (isinstance(sha, str) and _SHA.fullmatch(sha) is not None
+                        and sha != coordinate["payload"]["pr"]["head_sha"])
             return bool(engaged) and all(
-                any(issue_id == child_id and (primitive.qa_coordinate(effect_id) or {}).get("phase") == "armed"
+                any(issue_id == child_id and exact_armed_result(effect_id)
                     for issue_id, effect_id in candidates) for child_id in engaged)
         except (CampaignError, OSError, sqlite3.Error):
             return False

@@ -24,6 +24,16 @@ def test_native_worker_pair(monkeypatch):
     from dataclasses import asdict
     packet['native_command'] = asdict(observed)
     promotion = QAPromotionHttpClient(base, token, enabled=True, isolated_qa=True, projects=('NRP','NRS'))
+    if packet.get("mode") == "lost_confirm":
+        marker = Path(packet["state_dir"]) / "lost-confirmation-response"
+        original = promotion.confirm_merge
+        def lose_reply(**request):
+            response = original(**request)
+            if not marker.exists() and response is not None:
+                marker.write_text("exact server confirmation committed; synthetic reply lost\n")
+                return None
+            return response
+        monkeypatch.setattr(promotion, "confirm_merge", lose_reply)
     provider, command, _ = native_provider(packet, monkeypatch, promotion)
     worker = CommandWorker(provider.recipe_client, ReceiptStore(Path(packet['state_dir'])/'worker.sqlite3'),
         provider, worker_id=packet['worker_id'], lease_seconds=120, execution_receipts=provider.execution_receipts)
@@ -53,4 +63,5 @@ def test_native_worker_pair(monkeypatch):
         merges.append(value)
     print('PAIR_RESULT='+json.dumps({'native_state':latest.state,'native_sequence':latest.next_event_sequence,
         'coordinator_state':row.state,'reason':row.reason,'outcomes':[x.status for x in outcome],
-        'outcome_reason':[x.detail for x in outcome],'merges':merges}))
+        'outcome_reason':[x.detail for x in outcome],'merges':merges,
+        'lost_confirmation_reply':(Path(packet['state_dir'])/'lost-confirmation-response').is_file()}))
