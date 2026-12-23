@@ -15,9 +15,12 @@ async function main(){
  const pin=readFileSync(join(repo,"scripts/qa/plp434/foundry-revision.txt"),"utf8").trim();
  if(!/^[a-f0-9]{40}$/.test(pin))throw new Error("fixture");
  const git=(root:string,args:string[])=>execFileSync("git",["-C",root,...args],{encoding:"utf8"}).trim();
+ const assertSourceIdentity=()=>{
  if(git(foundry,["rev-parse","HEAD"])!==pin||git(foundry,["status","--porcelain","--untracked-files=no"]))
    throw new Error("fixture");
  if(!env.DEVHUB_QA_HEAD||git(repo,["rev-parse","HEAD"])!==env.DEVHUB_QA_HEAD||git(repo,["status","--porcelain","--untracked-files=no"]))throw new Error("fixture");
+ };
+ assertSourceIdentity();
  await assertFreshTrackerDatabase(env.DATABASE_URL);
  const source=join(foundry,"plugins/foundry"),python=env.QA_PAIR_PYTHON;
  if(!python||!python.startsWith("/"))throw new Error("fixture");
@@ -26,8 +29,10 @@ async function main(){
  delete safeEnv.QA_PAIR_DISTINCT;
  if(mode==="distinct")safeEnv.QA_PAIR_DISTINCT="1";
  for(const args of [["pnpm","db:migrate"],["pnpm","exec","vitest","run","--no-file-parallelism","tests/foundry-named-recipe.integration.test.ts"]]){
+   assertSourceIdentity();
    const result=spawnSync("corepack",args,{stdio:"inherit",env:safeEnv});
    if(result.status!==0)throw new Error("fixture");
+   assertSourceIdentity();
  }
  console.log(`QA_PAIR_VERIFIED mode=${mode} devhub=${env.DEVHUB_QA_HEAD} foundry=${pin}`);
 }
@@ -435,3 +440,21 @@ def test_native_qualification_flags_are_mandatory(flag):
         changed[path] = sources[path].replace(flag, replacement, 1)
         with pytest.raises(ValueError):
             protocol.verify_sources(changed)
+
+
+@pytest.mark.parametrize("old,new", [
+    (b'assertSourceIdentity();\n await assertFreshTrackerDatabase', b'await assertFreshTrackerDatabase'),
+    (b'assertSourceIdentity();\n   const result=spawnSync', b'const result=spawnSync'),
+    (b'assertSourceIdentity();\n }\n console.log', b'}\n console.log'),
+    (b'assertSourceIdentity();\n }\n console.log', b'assertSourceIdentity();\n }\n changeCheckout();\n console.log'),
+    (b'const assertSourceIdentity=()=>{', b'const assertSourceIdentity=()=>{changeCheckout();'),
+    (b'assertSourceIdentity();\n   const result=spawnSync', b'if(mode==="shared")assertSourceIdentity();\n   const result=spawnSync'),
+    (b'assertSourceIdentity();\n }\n console.log', b'assertSourceIdentity();\n   changeCheckout();\n }\n console.log'),
+])
+def test_source_identity_must_bracket_every_child_and_marker(old, new):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    assert old in sources[path]
+    sources[path] = sources[path].replace(old, new, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)

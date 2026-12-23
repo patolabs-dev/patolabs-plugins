@@ -1787,7 +1787,11 @@ admitted and technical closure remains refused. Only the exact original attempt 
 with the prior proof/current counters revalidated. If no Git marker was published yet,
 retry normally with the original token. An interrupted Git publication while `reserved`
 requires the exact token and `--replay-interrupted`. After `committed`, a normal duplicate
-still returns only a capability-free verdict. If stdout was lost after final commitment,
+on the exact same root/base/HEAD/diff returns only a capability-free verdict, even
+with a new or absent attempt token. The read-only Git ledger check verifies the
+original committed publication and its native recovery lineage before reporting
+the current generation/state. The explicit historical receipt is never an
+authority for an ordinary first claim or an unrelated claim/rearm. If stdout was lost after final commitment,
 the explicit replay with the exact original token/diff/HEAD/root/base reconstructs the
 same active capability read-only (`routing.py::_replay_interrupted_git_claim`); its generation
 and claim digest must match the committed intent. No new claim, state write, tier/credit,

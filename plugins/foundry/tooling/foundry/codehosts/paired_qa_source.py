@@ -180,15 +180,22 @@ def _guard(items):
              and all(items.count(name) == 2 for name in
                      ("execFileSync", "spawnSync", "readFileSync", "realpathSync")))
     _ordered(body, ["const env=process.env;", "const mode=env.DEVHUB_QA_PAIR_CASE;"], top=True)
+    git_binding = 'const git=(root:string,args:string[])=>execFileSync("git",["-C",root,...args],{encoding:"utf8"}).trim();'
     coordinates = _ordered(body, [
         'const repo=resolve(process.cwd()),foundry=realpathSync(join(repo,".qa-foundry"));',
         'const pin=readFileSync(join(repo,"scripts/qa/plp434/foundry-revision.txt"),"utf8").trim();',
-        'const git=(root:string,args:string[])=>execFileSync("git",["-C",root,...args],{encoding:"utf8"}).trim();',
+        git_binding,
     ], top=True)
-    identity, identity_end = _throw_guard(body,
+    identity_prefix = "const assertSourceIdentity=()=>{"
+    identity = _top_at(body, identity_prefix)
+    guards, identity_finish = _block(body, identity + len(tokens(identity_prefix)) - 1)
+    first, first_end = _throw_guard(guards,
         'git(foundry,["rev-parse","HEAD"])!==pin||git(foundry,["status","--porcelain","--untracked-files=no"])')
-    subject, subject_end = _throw_guard(body, '!env.DEVHUB_QA_HEAD||git(repo,["rev-parse","HEAD"])!==env.DEVHUB_QA_HEAD'
+    subject, subject_end = _throw_guard(guards, '!env.DEVHUB_QA_HEAD||git(repo,["rev-parse","HEAD"])!==env.DEVHUB_QA_HEAD'
         '||git(repo,["status","--porcelain","--untracked-files=no"])')
+    _require(first == 0 and first_end == subject and subject_end == len(guards)
+             and identity == coordinates[-1] + len(tokens(git_binding))
+             and items.count("assertSourceIdentity") == 4)
     source = _top_at(body, 'const source=join(foundry,"plugins/foundry"),python=env.QA_PAIR_PYTHON;')
     # Only the existing bounded setup of the child environment lies between the
     # identity guard and the test loop. No additional top-level statements.
@@ -204,7 +211,7 @@ def _guard(items):
     # from a nested or unrelated declaration elsewhere in main.
     _safe_env_properties(body)
     launch = _top_at(body, 'for(const args of')
-    _require(identity_end == subject and subject_end == setup[0])
+    _require(body[identity_finish:setup[0]] == tokens(";assertSourceIdentity();"))
     depth, terminators = 0, []
     for index in range(setup[0], launch):
         token = body[index]
@@ -217,15 +224,20 @@ def _guard(items):
     _require(len(terminators) == len(setup)
              and [setup[0], *(index + 1 for index in terminators[:-1])] == setup
              and terminators[-1] + 1 == launch)
-    loop = _body(body,
-        'for(const args of [["pnpm","db:migrate"],'
+    loop_prefix = ('for(const args of [["pnpm","db:migrate"],'
         '["pnpm","exec","vitest","run","--no-file-parallelism","tests/foundry-named-recipe.integration.test.ts"]]){')
-    # No bypass within the small actual test loop.
+    loop, loop_finish = _block(body, launch + len(tokens(loop_prefix)) - 1)
+    _require(body[launch:launch + len(tokens(loop_prefix))] == tokens(loop_prefix))
+    # The same two-source check must bracket every child, with no alternate
+    # child arguments or bypass. The post-Vitest check is immediately before
+    # the marker, so no successful child can leave persistent tracked drift.
     _require(_equal(loop,
+        'assertSourceIdentity();'
         'const result=spawnSync("corepack",args,{stdio:"inherit",env:safeEnv});'
-        'if(result.status!==0)throw new Error("<diagnostic>");'))
+        'if(result.status!==0)throw new Error("<diagnostic>");'
+        'assertSourceIdentity();'))
     marker = _top_at(body, 'console.log(`QA_PAIR_VERIFIED mode=${mode} devhub=${env.DEVHUB_QA_HEAD} foundry=${pin}`);')
-    _require(coordinates[-1] < identity < subject < source < launch < marker)
+    _require(coordinates[-1] < identity < source < launch < marker and loop_finish == marker)
     _require(body[marker:] == tokens(
         'console.log(`QA_PAIR_VERIFIED mode=${mode} devhub=${env.DEVHUB_QA_HEAD} foundry=${pin}`);'))
     _require(not ({"return", "try", "catch", "while", "switch", "function", "eval"} & set(body))

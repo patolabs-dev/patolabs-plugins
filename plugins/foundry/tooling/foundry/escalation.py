@@ -4035,6 +4035,7 @@ class EscalationStore:
         validated_intent_claim: Callable[[Mapping[str, object], bool], object] | None = None,
         validated_intent_reservation: Callable[[Mapping[str, object], Callable[[], None]], object] | None = None,
         validated_committed_claim: Callable[[Mapping[str, object], int, str, str], object] | None = None,
+        validated_committed_duplicate: Callable[[Mapping[str, object], int, str, str], object] | None = None,
         replay_reserved_claim: bool = False,
         validated_credited_rearm: (
             Callable[[str, Mapping[str, object]], object | None] | None
@@ -4121,6 +4122,20 @@ class EscalationStore:
             return claim_state == "in_progress"
 
         def mutate(state):
+            technical_event = self._technical_remediation_event(state)
+            # The explicit migration receipt is solely an authority for an
+            # authenticated historical rearm, never an ordinary claim or a
+            # replay of an unrelated (native or credited) rearm.
+            if legacy_escalation_receipt is not None:
+                if technical_event is None or technical_event["review_diff_hash"] is None:
+                    return "technical_reviewer_terminal_proof_required", False
+                if technical_event["review_diff_hash"] == diff_hash:
+                    audit = technical_event["review_rearm_audit"]
+                    if (not audit or audit[0].get("repair_kind") != "escalated_blocking_rearm"
+                            or audit[0].get("escalation_receipt") != legacy_escalation_receipt
+                            or audit[0].get("review_escalation_attestation", {}).get("code")
+                            != "historical_blocked_proof_receipt_attested"):
+                        return "technical_reviewer_terminal_proof_required", False
             remediation = self._remediation(state)
             if remediation["state"] == "invalid":
                 self._halt(
@@ -4134,7 +4149,6 @@ class EscalationStore:
                 return "technical_blocked", True
             if state["halted"]:
                 return self._terminal_outcome(state)["action"], False
-            technical_event = self._technical_remediation_event(state)
             if technical_event is None:
                 return ("validated", validated_claim()), False
             if (
@@ -4175,6 +4189,21 @@ class EscalationStore:
                                 or (claim.generation == intent["claim_generation"] and hashlib.sha256(
                                     claim.claim_id.encode("ascii")).hexdigest() != intent["claim_digest"])):
                             raise RoutingConfigError("réservation reviewer : capability d'origine requise.")
+                        return ("validated", claim), False
+                    if intent["state"] == "committed" and not replay_reserved_claim:
+                        # Normal duplicates disclose no capability. A distinct or
+                        # absent attempt token is not proof of ownership and does
+                        # not need to be: the read-only port independently checks
+                        # exact coordinates and the original publication lineage.
+                        if validated_committed_duplicate is None:
+                            return "technical_reviewer_rearm_consumed", False
+                        claim = validated_committed_duplicate(
+                            intent["context"], intent["claim_generation"], intent["claim_digest"], intent["committed_at"])
+                        claim_reserves_slot(claim)
+                        if (claim.should_run or claim.diff_hash != diff_hash
+                                or type(claim.generation) is not int or claim.generation < intent["claim_generation"]
+                                or claim.claim_id is not None):
+                            raise RoutingConfigError("réservation reviewer : verdict de doublon invalide.")
                         return ("validated", claim), False
                     if validated_intent_claim is None:
                         return "technical_reviewer_rearm_consumed", False
