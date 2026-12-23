@@ -166,6 +166,10 @@ The three runner entry/dispatch/QA source files are read at the exact companion
 HEAD. A conservative token recognizer checks the required direct dispatch links,
 top-level Git identity/clean-tracked guards, source paths, mode setup, successful
 test loop and final marker (`tooling/foundry/codehosts/paired_qa_source.py::verify_sources`).
+The leaf runner's direct native named imports from `node:path` (`join`,
+`resolve`), `node:fs` and `node:child_process` must be top-level, unaliased
+and used only by the recognized expressions; omitted, replaced, shadowed
+or rebound bindings fail closed (`paired_qa_source.py::_guard`).
 The three worker/observer/import path bindings must be unique direct properties
 of the exact environment object passed to the test process. Only its initial
 inherited environment spread and the known protocol flags are allowed; nested,

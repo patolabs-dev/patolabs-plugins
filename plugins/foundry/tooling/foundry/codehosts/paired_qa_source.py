@@ -168,8 +168,16 @@ def _guard(items):
     # Verify bindings of the actual filesystem and git executable, then both
     # unavoidable top-level identity guards. These narrow protocol predicates
     # do not reproduce the private program or claim general TS analysis.
-    _locate(items, 'import{execFileSync,spawnSync}from"node:child_process";')
-    _locate(items, 'import{readFileSync,realpathSync}from"node:fs";')
+    _top_at(items, 'import{execFileSync,spawnSync}from"node:child_process";')
+    _top_at(items, 'import{readFileSync,realpathSync}from"node:fs";')
+    _top_at(items, 'import{join,resolve}from"node:path";')
+    # Exactly the recognized native bindings and their recognized references.
+    # "join" includes the single array method in the asserted PYTHONPATH
+    # expression; the other references are direct path calls. There is no
+    # allowance for another binding, shadow or reassignment.
+    _require(items.count("join") == 9 and items.count("resolve") == 2
+             and all(items.count(name) == 2 for name in
+                     ("execFileSync", "spawnSync", "readFileSync", "realpathSync")))
     _ordered(body, ["const env=process.env;", "const mode=env.DEVHUB_QA_PAIR_CASE;"], top=True)
     coordinates = _ordered(body, [
         'const repo=resolve(process.cwd()),foundry=realpathSync(join(repo,".qa-foundry"));',

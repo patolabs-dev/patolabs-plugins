@@ -748,6 +748,9 @@ def test_workflow_refuses_intermediate_checkout_mutation_or_redirect(provider, c
     (2, b'||git(foundry,["status","--porcelain","--untracked-files=no"])', b''),
     (2, b'const source=join(foundry,', b'changeCheckout();const source=join(foundry,'),
     (1, b'scripts/run-tracker-qa-pair-ci.ts', b'scripts/elsewhere.ts'),
+    (2, b'import {join,resolve} from "node:path";', b''),
+    (2, b'import {join,resolve} from "node:path";', b'import {join,resolve} from "./fake";'),
+    (2, b'const repo=resolve', b'const resolve=fake; const repo=resolve'),
 ])
 def test_provider_source_guard_control_flow_must_be_recognized(provider, index, old, new):
     from foundry.codehosts.paired_qa_source import RUNNER_PATHS

@@ -7,6 +7,7 @@ def synthetic_sources():
     leaf = """
 import {execFileSync,spawnSync} from "node:child_process";
 import {readFileSync,realpathSync} from "node:fs";
+import {join,resolve} from "node:path";
 async function main(){
  const env=process.env;
  const mode=env.DEVHUB_QA_PAIR_CASE;
@@ -283,5 +284,47 @@ def test_dispatch_spawn_cannot_be_shadowed_in_local_scope():
     anchor = b'const args=target.job'
     assert anchor in sources[path]
     sources[path] = sources[path].replace(anchor, b'const spawn=fake; ' + anchor, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("replacement", [
+    b'',
+    b'import {join,resolve} from "./fake";',
+    b'import {fake as join,resolve} from "node:path";',
+    b'import {join,fake as resolve} from "node:path";',
+    b'import {join as join,resolve} from "node:path";',
+    b'import {join,resolve} from "node:path";\njoin=fake;',
+    b'import {join,resolve} from "node:path";\nresolve=fake;',
+    b'import {join,resolve} from "node:path";\nfunction join() {}',
+    b'import {join,resolve} from "node:path";\nconst resolve=fake;',
+])
+def test_leaf_path_functions_require_unique_native_named_import(replacement):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    anchor = b'import {join,resolve} from "node:path";'
+    assert anchor in sources[path]
+    sources[path] = sources[path].replace(anchor, replacement, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("name", ["join", "resolve", "execFileSync", "spawnSync", "readFileSync", "realpathSync"])
+def test_leaf_native_bindings_cannot_be_shadowed_in_main(name):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    anchor = b'const repo=resolve'
+    assert anchor in sources[path]
+    sources[path] = sources[path].replace(anchor, f"const {name}=fake; ".encode() + anchor, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("name", ["execFileSync", "spawnSync", "readFileSync", "realpathSync"])
+def test_leaf_existing_native_bindings_cannot_be_rebound_outside_main(name):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    anchor = b'async function main(){'
+    sources[path] = sources[path].replace(anchor, f"{name}=fake; ".encode() + anchor, 1)
     with pytest.raises(ValueError):
         protocol.verify_sources(sources)
