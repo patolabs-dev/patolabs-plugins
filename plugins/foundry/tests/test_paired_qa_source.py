@@ -328,3 +328,60 @@ def test_leaf_existing_native_bindings_cannot_be_rebound_outside_main(name):
     sources[path] = sources[path].replace(anchor, f"{name}=fake; ".encode() + anchor, 1)
     with pytest.raises(ValueError):
         protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("spelling", [
+    rb"j\u006fin",
+    rb"\u006aoin",
+    rb"jo\u{69}n",
+    rb"\u{00006A}o\u0069n",
+    rb"res\u006flve",
+    rb"\u{72}esol\u0076e",
+    rb"\u0065xecFileSync",
+    rb"spawn\u{53}ync",
+    rb"readFile\u0053ync",
+    rb"realpath\u{53}ync",
+])
+def test_leaf_rejects_unicode_escaped_native_shadow(spelling):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    anchor = b"const repo=resolve"
+    sources[path] = sources[path].replace(anchor, b"const " + spelling + b"=fake; " + anchor, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("injection", [
+    rb"const hidden= `value ${(j\u006fin=fake)}`; ",
+    rb"const nested= `value ${`nested ${res\u{6f}lve=fake}`}`; ",
+    rb"const text='literal \\u006a'; ",
+    rb"/* harmless text \u006a */ ",
+])
+def test_unsupported_unicode_escape_is_rejected_before_lexing(injection):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    anchor = b"const repo=resolve"
+    sources[path] = sources[path].replace(anchor, injection + anchor, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+def test_plain_unicode_comment_without_escape_is_supported():
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    sources[path] = "// Vérification native — sans échappement\n".encode() + sources[path]
+    protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("index,anchor,replacement", [
+    (2, b"import {join,resolve}", rb"import {j\u006fin,resolve}"),
+    (1, b'const args=target.job', rb'const sp\u0061wn=fake; const args=target.job'),
+    (0, b'import {runTrackerVpsCi', rb'import {runTrackerVpsC\u0069'),
+])
+def test_escape_policy_covers_all_runner_sources(index, anchor, replacement):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[index]
+    assert anchor in sources[path]
+    sources[path] = sources[path].replace(anchor, replacement, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)

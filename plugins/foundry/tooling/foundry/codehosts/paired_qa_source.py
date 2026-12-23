@@ -379,7 +379,14 @@ def _dispatch(items):
 def verify_sources(sources):
     """Recognize the required source guards and dispatch links, not arbitrary semantics."""
     _require(set(sources) == set(RUNNER_PATHS))
-    parsed = [tokens(sources[path].decode("utf-8")) for path in RUNNER_PATHS]
+    decoded = [sources[path].decode("utf-8") for path in RUNNER_PATHS]
+    # The recognized protocol has no Unicode escapes. Reject their raw prefix
+    # before tokenization: JS identifier escapes can hide a native binding's
+    # canonical spelling, including inside template interpolations that this
+    # deliberately small lexer treats as opaque. Conservative even in strings
+    # and comments, so lexical context ambiguity cannot hide an escape.
+    _require(all(r"\u" not in source for source in decoded))
+    parsed = [tokens(source) for source in decoded]
     _require(not any("QA_PAIR_VERIFIED" in token for source in parsed[:2] for token in source))
     _entry(parsed[0])
     _dispatch(parsed[1])
