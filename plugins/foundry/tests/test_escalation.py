@@ -5279,3 +5279,901 @@ def test_coordinator_request_is_not_applied_once_the_remediation_window_is_cance
     assert after == before
     assert after["coordinator_request_audit"] == []
     assert after["halt_generation"] == before["halt_generation"]
+
+
+def _escalated_rearm_case(tmp_path, *, legacy=False):
+    if legacy:
+        # Historic fixture is produced before the explicit migration cutoff,
+        # not by stripping fields from a modern proof receipt.
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+
+        instant = datetime(2026, 12, 22, tzinfo=timezone.utc)
+        def now():
+            nonlocal instant
+            instant += timedelta(seconds=1)
+            return instant.isoformat().replace("+00:00", "Z")
+        with patch("foundry.escalation._now_utc", now), patch("foundry.routing._utc_now", now):
+            return _escalated_rearm_case_impl(tmp_path, legacy=True)
+    return _escalated_rearm_case_impl(tmp_path, legacy=False)
+
+
+def _escalated_rearm_case_impl(tmp_path, *, legacy, quality_only=False, cli_escalation=False):
+    issue = "FOUNDRY-435"
+    base, diff = _git_review_fixture(tmp_path)
+    store = EscalationStore.for_root(tmp_path, state_dir=tmp_path)
+    assert store.record_failure(issue, "implementer", "review_blocking_after_fix", "balanced").final_tier == "frontier"
+    assert store.record_failure(issue, "implementer", "review_blocking_after_fix", "apex").action == "technical_blocked"
+    generation = store.status(issue)["halt_generation"]
+    store.resume_technical_remediation(issue, generation, "e" * 64)
+    store.claim_technical_remediation_route(issue, "implementer", generation, "technical-435-route")
+    repository = str(tmp_path.resolve())
+    coordinates = {"root": repository, "base": base}
+    ledger = ReviewDeduplicator(repository, tmp_path)
+    old_diff = review_diff_hash(diff)
+    claim = store.claim_fresh_reviewer_authorization(
+        issue, old_diff, validated_claim=lambda: ledger.claim_git(old_diff, coordinates=coordinates, claim_attempt_token="a" * 64),
+    )
+    body = "- [ ] actual correction\n"
+    proof = AcceptanceProofStore(repository, tmp_path).create(
+        issue_id=issue, issue_body=body, reviewer_role="reviewer",
+        outcomes=[{**criterion, "verdict": "pass" if quality_only else "fail"}
+                  for criterion in acceptance_criteria(body)],
+        quality="blocked", diff_hash=old_diff, claim_id=claim.claim_id,
+        root=tmp_path, base=base, state_dir=tmp_path,
+    )
+    binding = {**ledger.validated_terminal_proof_binding(issue, old_diff, coordinates=coordinates),
+               "repository": repository, "diff_hash": old_diff}
+    assert binding["proof_id"] == proof["proof_id"]
+    receipt_key = proof["proof_id"]
+    if cli_escalation:
+        verdict_file = tmp_path / "quality-verdict.json"
+        verdict_file.write_text(json.dumps({"quality": "blocked", "outcomes": [
+            {"verdict": "pass" if quality_only else "fail"},
+        ]}), encoding="utf-8")
+        main(["escalation", "failure", issue, "implementer", "--kind", "review_blocking_after_fix",
+              "--current-tier", "frontier", "--idempotency-key", receipt_key,
+              "--review-verdict-file", str(verdict_file), "--root", str(tmp_path), "--base", base])
+    else:
+        assert store.record_failure(
+            issue, "implementer", "review_blocking_after_fix", "frontier",
+            idempotency_key=receipt_key, validated_blocking_proof=None if legacy else lambda: binding,
+        ).final_tier == "apex"
+    tracked = tmp_path / "reviewed.txt"
+    tracked.write_text("base\nsecond correction\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "second correction"], cwd=tmp_path, check=True)
+    new_diff = review_diff_hash(git_diff(tmp_path, base))
+    return store, ledger, issue, receipt_key, binding, coordinates, old_diff, new_diff
+
+
+def _escalated_intent_options(binding, diff, *, ledger=None, token="b" * 64, replay=False, callback=None):
+    import hashlib
+    coordinates = binding["coordinates"]
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=coordinates["root"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+    context = {"repository": binding["repository"], "coordinates": coordinates,
+               "head": head, "attempt_digest": hashlib.sha256(token.encode("ascii")).hexdigest()}
+    def run(ctx, allow_effect):
+        if callback is not None:
+            return callback(ctx, allow_effect)
+        if ledger is not None:
+            return ledger.reserved_git_claim(diff, coordinates=coordinates, head=head,
+                                             attempt_token=token, allow_effect=allow_effect,
+                                             replay_interrupted=replay)
+        return _executable_review_claim(diff) if allow_effect else ReviewClaim(diff, False, "in_progress", 1)
+    def reserve(ctx, publish):
+        if ledger is not None and callback is None:
+            return ledger.reserved_git_claim(diff, coordinates=coordinates, head=head,
+                                             attempt_token=token, allow_effect=True,
+                                             before_reserved_publication=publish)
+        publish()
+        return run(ctx, True)
+    def duplicate(ctx, generation, claim_digest, committed_at):
+        if ledger is not None:
+            return ledger.reserved_committed_git_duplicate(
+                diff, coordinates=coordinates, context=ctx, generation=generation,
+                claim_digest=claim_digest, committed_at=committed_at)
+        return ReviewClaim(diff, False, "in_progress", generation)
+    return dict(escalated_claim_context=context, validated_intent_claim=run,
+                validated_intent_reservation=reserve, validated_committed_duplicate=duplicate)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_technical_blocked_review_rearm_after_authenticated_escalation(tmp_path, legacy):
+    store, ledger, issue, receipt, binding, coordinates, old_diff, new_diff = _escalated_rearm_case(tmp_path, legacy=legacy)
+    previous_receipts = store.status(issue)["failure_receipts"] if "failure_receipts" in store.status(issue) else json.loads(store._path(issue).read_text())["failure_receipts"]
+    kwargs = dict(validated_claim=lambda: ledger.claim_git(new_diff, coordinates=coordinates, claim_attempt_token="b" * 64),
+                  validated_escalated_rearm=lambda previous: binding if previous == old_diff else None,
+                  **_escalated_intent_options(binding, new_diff, ledger=ledger))
+    if legacy:
+        before = store._path(issue).read_bytes()
+        with pytest.raises(EscalationTechnicalBlockedError):
+            store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs)
+        assert store._path(issue).read_bytes() == before
+        assert json.loads(store._path(issue).read_text())["failure_receipts"] == previous_receipts
+        kwargs["legacy_escalation_receipt"] = receipt
+    claim = store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs)
+    assert claim.should_run
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
+    assert audit["repair_kind"] == "escalated_blocking_rearm"
+    attestation = audit["review_escalation_attestation"]
+    if legacy:
+        assert attestation["code"] == "historical_blocked_proof_receipt_attested"
+        assert attestation["review_claimed_at"] < binding["completed_at"] <= attestation["receipt_audit_at"] < attestation["attested_at"]
+        assert "review_escalation_attestation" not in previous_receipts[receipt]
+    else:
+        assert attestation == previous_receipts[receipt]["review_escalation_attestation"]
+        assert binding["completed_at"] < attestation["proof_observed_at"] < attestation["escalation_recorded_at"]
+    assert audit["escalation_receipt"] == receipt
+    assert audit["blocking_proof"] == binding
+    assert json.loads(store._path(issue).read_text())["failure_receipts"] == previous_receipts
+    before = store._path(issue).read_bytes()
+    with pytest.raises(EscalationTechnicalBlockedError):
+        store.claim_fresh_reviewer_authorization(issue, "c" * 64, **kwargs)
+    assert store._path(issue).read_bytes() == before
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("audit_time", [None, "2000-01-01T00:00:00Z"])
+def test_modern_rearm_independent_of_kpi_legacy_refuses_missing_or_early_audit(tmp_path, legacy, audit_time):
+    store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path, legacy=legacy)
+    path = store._path(issue)
+    raw = json.loads(path.read_text())
+    stored = raw["failure_receipts"][receipt]
+    if audit_time is None:
+        stored.pop("decided_at")
+    else:
+        stored["decided_at"] = audit_time
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    kwargs = dict(validated_claim=lambda: _executable_review_claim(new_diff),
+                  validated_escalated_rearm=lambda _: binding,
+                  **_escalated_intent_options(binding, new_diff))
+    if legacy:
+        with pytest.raises(EscalationTechnicalBlockedError):
+            store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs,
+                                                       legacy_escalation_receipt=receipt)
+    else:
+        assert store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs).should_run
+    assert json.loads(path.read_text())["failure_receipts"][receipt] == stored
+
+
+@pytest.mark.parametrize("tamper", ["proof", "diff", "role", "time", "legacy_key", "generation"])
+def test_escalated_rearm_refuses_unrelated_or_tampered_evidence(tmp_path, tamper):
+    store, ledger, issue, receipt, binding, coordinates, old_diff, new_diff = _escalated_rearm_case(
+        tmp_path, legacy=tamper == "legacy_key",
+    )
+    if tamper == "proof":
+        binding = {**binding, "proof_id": "c" * 64}
+    elif tamper == "diff":
+        binding = {**binding, "diff_hash": "c" * 64}
+    elif tamper == "generation":
+        binding = {**binding, "generation": binding["generation"] + 1}
+    elif tamper == "time":
+        binding = {**binding, "completed_at": "2099-01-01T00:00:00Z"}
+    elif tamper == "role":
+        path = store._path(issue)
+        state = json.loads(path.read_text())
+        state["failure_receipts"][receipt]["role"] = "reviewer"
+        path.write_text(json.dumps(state), encoding="utf-8")
+    before = store._path(issue).read_bytes()
+    calls = []
+    with pytest.raises((RoutingConfigError, EscalationTechnicalBlockedError)):
+        store.claim_fresh_reviewer_authorization(
+            issue, new_diff, validated_claim=lambda: calls.append(True),
+            validated_escalated_rearm=lambda _previous: binding,
+            **_escalated_intent_options(binding, new_diff),
+            legacy_escalation_receipt="c" * 64 if tamper == "legacy_key" else None,
+        )
+    assert calls == []
+    assert store._path(issue).read_bytes() == before
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_escalation_cli_rearm_validates_historical_base_and_new_head(tmp_path, monkeypatch, capsys, legacy):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, receipt, binding, coordinates, old_diff, _ = _escalated_rearm_case(tmp_path, legacy=legacy)
+    old_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True,
+                              capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "checkout", "-qb", "new-base", coordinates["base"]], cwd=tmp_path, check=True)
+    (tmp_path / "base-advance.txt").write_text("new base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base-advance.txt"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "advanced base"], cwd=tmp_path, check=True)
+    new_base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True,
+                              capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "checkout", "--detach", old_head], cwd=tmp_path, check=True)
+    new_diff = review_diff_hash(git_diff(tmp_path, new_base))
+    args = ["claim-review", "--host", "claude", "--git-diff", "--issue", issue,
+            "--root", str(tmp_path), "--base", new_base,
+            "--repository", coordinates["root"], "--claim-attempt-token", "b" * 64]
+    if legacy:
+        with pytest.raises(SystemExit):
+            main(args)
+        capsys.readouterr()
+        args += ["--legacy-escalation-receipt", receipt]
+    main(args)
+    claim = json.loads(capsys.readouterr().out)
+    assert claim["should_run"] is True and claim["diff_hash"] == new_diff
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
+    assert audit["blocking_proof"] == binding
+    assert ledger.validated_terminal_proof_binding(issue, old_diff, coordinates=coordinates)["proof_id"] == receipt
+    assert json.loads((ledger.directory / new_diff).read_text())["coordinates"] == {
+        "root": coordinates["root"], "base": new_base,
+    }
+
+
+def test_escalated_rearm_competing_diff_claims_reserve_at_most_one_slot(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, _, issue, _, binding, _, _, new_diff = _escalated_rearm_case(tmp_path)
+    def request(diff):
+        try:
+            return store.claim_fresh_reviewer_authorization(
+                issue, diff, validated_claim=lambda: _executable_review_claim(diff),
+                validated_escalated_rearm=lambda previous: binding,
+                **_escalated_intent_options(binding, diff),
+            ).diff_hash
+        except EscalationTechnicalBlockedError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(request, [new_diff, "c" * 64]))
+    assert sum(result is not None for result in results) == 1
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"]
+    assert len(audit) == 1 and audit[0]["new_diff_hash"] in results
+
+
+@pytest.mark.parametrize("field,replacement", [
+    ("escalation_receipt", "c" * 64), ("review_escalation_attestation", {}),
+    ("terminal_proof_id", "c" * 64), ("terminal_quality", "mergeable"),
+])
+def test_escalated_rearm_persisted_audit_fails_closed_on_tamper(tmp_path, field, replacement):
+    store, _, issue, _, binding, _, _, new_diff = _escalated_rearm_case(tmp_path)
+    store.claim_fresh_reviewer_authorization(
+        issue, new_diff, validated_claim=lambda: _executable_review_claim(new_diff),
+        validated_escalated_rearm=lambda previous: binding,
+        **_escalated_intent_options(binding, new_diff),
+    )
+    path = store._path(issue)
+    raw = json.loads(path.read_text())
+    raw["technical_remediation_audit"][-1]["review_rearm_audit"][0][field] = replacement
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(RoutingConfigError):
+        store.status(issue)
+
+
+@pytest.mark.parametrize("tamper", ["missing", "late_proof", "wrong_generation", "equal_times", "different_claim"])
+def test_escalated_rearm_requires_native_causal_attestation(tmp_path, tamper):
+    store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path)
+    path = store._path(issue)
+    raw = json.loads(path.read_text())
+    stored = raw["failure_receipts"][receipt]
+    attestation = stored["review_escalation_attestation"]
+    if tamper == "missing":
+        stored.pop("review_escalation_attestation")
+    elif tamper == "late_proof":
+        attestation["proof_observed_at"] = "2000-01-01T00:00:00Z"
+    elif tamper == "equal_times":
+        attestation["escalation_recorded_at"] = attestation["proof_observed_at"]
+    elif tamper == "wrong_generation":
+        attestation["halt_generation"] += 1
+    else:
+        attestation["review_claimed_at"] = "2000-01-01T00:00:00Z"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    before = path.read_bytes()
+    calls = []
+    with pytest.raises((RoutingConfigError, EscalationTechnicalBlockedError)):
+        store.claim_fresh_reviewer_authorization(
+            issue, new_diff, validated_claim=lambda: calls.append(True),
+            validated_escalated_rearm=lambda _: binding,
+            **_escalated_intent_options(binding, new_diff),
+        )
+    assert calls == [] and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("problem", ["future_audit", "post_cutoff", "future_proof", "wrong_repository", "ambiguous_receipt", "wrong_role", "wrong_key"])
+def test_explicit_historical_attestation_refuses_incoherent_or_future_evidence(tmp_path, problem):
+    store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path, legacy=True)
+    path = store._path(issue)
+    raw = json.loads(path.read_text())
+    stored = raw["failure_receipts"][receipt]
+    if problem == "future_audit":
+        stored["decided_at"] = "2099-01-01T00:00:00Z"
+    elif problem == "post_cutoff":
+        stored["decided_at"] = "2026-12-23T09:59:19Z"
+    elif problem == "future_proof":
+        binding = {**binding, "completed_at": "2099-01-01T00:00:00Z"}
+    elif problem == "wrong_repository":
+        binding = {**binding, "repository": "owner/other"}
+    elif problem == "ambiguous_receipt":
+        raw["failure_receipts"]["c" * 64] = {**stored, "blocking_proof": binding}
+    elif problem == "wrong_role":
+        stored["role"] = "reviewer"
+    elif problem == "wrong_key":
+        raw["failure_receipts"]["c" * 64] = raw["failure_receipts"].pop(receipt)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    before = path.read_bytes()
+    calls = []
+    with pytest.raises((RoutingConfigError, EscalationTechnicalBlockedError)):
+        store.claim_fresh_reviewer_authorization(
+            issue, new_diff, validated_claim=lambda: calls.append(True),
+            validated_escalated_rearm=lambda _: binding,
+            **_escalated_intent_options(binding, new_diff),
+            legacy_escalation_receipt="c" * 64 if problem == "wrong_key" else receipt,
+        )
+    assert calls == [] and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("field,replacement", [
+    ("decided_at", "2000-01-01T00:00:00Z"), ("current_tier", "balanced"),
+])
+def test_attested_historical_receipt_is_not_rewritten_and_tamper_fails_closed(tmp_path, field, replacement):
+    store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path, legacy=True)
+    path = store._path(issue)
+    original = json.loads(path.read_text())["failure_receipts"][receipt]
+    kwargs = dict(validated_claim=lambda: _executable_review_claim(new_diff),
+                  validated_escalated_rearm=lambda _: binding, legacy_escalation_receipt=receipt,
+                  **_escalated_intent_options(binding, new_diff))
+    assert store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs).should_run
+    raw = json.loads(path.read_text())
+    assert raw["failure_receipts"][receipt] == original
+    raw["failure_receipts"][receipt][field] = replacement
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(RoutingConfigError):
+        store.status(issue)
+
+
+def test_historical_attestation_is_one_shot_duplicate_claim_idempotent(tmp_path):
+    store, ledger, issue, receipt, binding, coordinates, _, new_diff = _escalated_rearm_case(tmp_path, legacy=True)
+    kwargs = dict(validated_claim=lambda: ledger.claim_git(new_diff, coordinates=coordinates, claim_attempt_token="b" * 64),
+                  validated_escalated_rearm=lambda _: binding, legacy_escalation_receipt=receipt,
+                  **_escalated_intent_options(binding, new_diff, ledger=ledger))
+    assert store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs).should_run
+    before = store._path(issue).read_bytes()
+    assert not store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs).should_run
+    assert store._path(issue).read_bytes() == before
+    with pytest.raises(EscalationTechnicalBlockedError):
+        store.claim_fresh_reviewer_authorization(issue, "c" * 64, **kwargs)
+    assert store._path(issue).read_bytes() == before
+
+
+def test_modern_receipt_stripped_of_attestation_is_not_historical(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+
+    instant = datetime(2026, 12, 23, 10, tzinfo=timezone.utc)
+    def now():
+        nonlocal instant
+        instant += timedelta(seconds=1)
+        return instant.isoformat().replace("+00:00", "Z")
+    with patch("foundry.escalation._now_utc", now), patch("foundry.routing._utc_now", now):
+        store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path)
+        path = store._path(issue)
+        raw = json.loads(path.read_text())
+        modern = raw["failure_receipts"][receipt]
+        del modern["blocking_proof"]
+        del modern["review_escalation_attestation"]
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        before = path.read_bytes()
+        calls = []
+        with pytest.raises(EscalationTechnicalBlockedError):
+            store.claim_fresh_reviewer_authorization(
+                issue, new_diff, validated_claim=lambda: calls.append(True),
+                validated_escalated_rearm=lambda _: binding, legacy_escalation_receipt=receipt,
+                **_escalated_intent_options(binding, new_diff),
+            )
+        assert calls == [] and path.read_bytes() == before
+
+
+def _intent_cli_args(root, issue, coordinates, token="b" * 64):
+    return ["claim-review", "--host", "claude", "--git-diff", "--issue", issue,
+            "--root", str(root), "--base", coordinates["base"],
+            "--claim-attempt-token", token]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_escalated_intent_recovers_after_real_git_publication_interruption(tmp_path, monkeypatch, capsys, legacy):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, receipt, binding, coordinates, old_diff, new_diff = _escalated_rearm_case(tmp_path, legacy=legacy)
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    if legacy:
+        args += ["--legacy-escalation-receipt", receipt]
+    original = ReviewDeduplicator._atomic_write
+    def interrupt(self, marker, record):
+        original(self, marker, record)
+        if marker.name == new_diff:
+            raise KeyboardInterrupt("after durable Git claim, before intent reconciliation")
+    monkeypatch.setattr(ReviewDeduplicator, "_atomic_write", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        main(args)
+    monkeypatch.setattr(ReviewDeduplicator, "_atomic_write", original)
+    capsys.readouterr()
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
+    assert audit["new_diff_hash"] == new_diff and audit["claim_intent"]["state"] == "reserved"
+    marker = ledger.directory / new_diff
+    publication = marker.read_bytes()
+    claim_id = json.loads(publication)["claim"]["id"]
+    # C is truly a different committed Git diff; it cannot reserve a second slot.
+    b_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True,
+                            capture_output=True, text=True).stdout.strip()
+    (tmp_path / "reviewed.txt").write_text("base\nthird correction\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "third correction"], cwd=tmp_path, check=True)
+    c_hash = review_diff_hash(git_diff(tmp_path, coordinates["base"]))
+    with pytest.raises(SystemExit):
+        main(_intent_cli_args(tmp_path, issue, coordinates, token="c" * 64))
+    assert not (ledger.directory / c_hash).exists()
+    subprocess.run(["git", "checkout", "--detach", b_head], cwd=tmp_path, check=True)
+    capsys.readouterr()
+    reserved_state = store._path(issue).read_bytes()
+    for wrong_request in (_intent_cli_args(tmp_path, issue, coordinates, token="c" * 64), args[:-2]):
+        with pytest.raises(SystemExit):
+            main(wrong_request)
+        assert store._path(issue).read_bytes() == reserved_state and marker.read_bytes() == publication
+    with pytest.raises(SystemExit):
+        main(_intent_cli_args(tmp_path, issue, coordinates, token="c" * 64) + ["--replay-interrupted"])
+    with pytest.raises(SystemExit):
+        main(args)  # normal duplicate cannot recover the lost capability
+    capsys.readouterr()
+    main([*args, "--replay-interrupted"])
+    result = json.loads(capsys.readouterr().out)
+    assert result["should_run"] is True and result["claim_id"] == claim_id
+    assert marker.read_bytes() == publication
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
+    assert audit["claim_intent"]["state"] == "committed"
+    before = store._path(issue).read_bytes()
+    main(args)
+    assert json.loads(capsys.readouterr().out)["should_run"] is False
+    # Explicit lost-response replays are the same capability, not a second owner.
+    main([*args, "--replay-interrupted"])
+    repeated = json.loads(capsys.readouterr().out)
+    assert repeated == result
+    assert store._path(issue).read_bytes() == before and marker.read_bytes() == publication
+
+
+@pytest.mark.parametrize("phase", ["before_reservation", "after_reservation", "after_commit"])
+def test_escalated_intent_atomic_write_interruption(tmp_path, monkeypatch, capsys, phase):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, _, _, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    original = EscalationStore._atomic_claim_state
+    before = store._path(issue).read_bytes()
+    def interrupted(path, state):
+        intent = state["technical_remediation_audit"][-1]["review_rearm_audit"][0]["claim_intent"]
+        if phase == "before_reservation" and intent["state"] == "reserved":
+            raise KeyboardInterrupt("before intent fsync")
+        original(path, state)
+        if (phase == "after_reservation" and intent["state"] == "reserved"
+                or phase == "after_commit" and intent["state"] == "committed"):
+            raise KeyboardInterrupt("after durable state replacement")
+    monkeypatch.setattr(EscalationStore, "_atomic_claim_state", staticmethod(interrupted))
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    with pytest.raises(KeyboardInterrupt):
+        main(args)
+    monkeypatch.setattr(EscalationStore, "_atomic_claim_state", staticmethod(original))
+    capsys.readouterr()
+    marker = ledger.directory / new_diff
+    if phase == "before_reservation":
+        assert store._path(issue).read_bytes() == before and not marker.exists()
+    else:
+        intent = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]["claim_intent"]
+        assert intent["state"] == ("committed" if phase == "after_commit" else "reserved")
+        assert marker.exists() == (phase == "after_commit")
+    if phase == "after_commit":
+        from foundry.routing_facades import codex_review_plan
+
+        durable_state, durable_marker = store._path(issue).read_bytes(), marker.read_bytes()
+        original_claim_id = json.loads(durable_marker)["claim"]["id"]
+        for duplicate_args in (args, _intent_cli_args(tmp_path, issue, coordinates, token="c" * 64), args[:-2]):
+            main(duplicate_args)
+            duplicate = json.loads(capsys.readouterr().out)
+            assert duplicate["should_run"] is False and duplicate.get("claim_id") is None
+        with pytest.raises(SystemExit):
+            main(_intent_cli_args(tmp_path, issue, coordinates, token="c" * 64) + ["--replay-interrupted"])
+        capsys.readouterr()
+        main([*args, "--replay-interrupted"])
+        result = json.loads(capsys.readouterr().out)
+        assert result["should_run"] is True and result["claim_id"] == original_claim_id
+        plan = codex_review_plan(_packet(), root=tmp_path, base=coordinates["base"],
+                                 state_dir=tmp_path, issue_id=issue,
+                                 recovered_diff_hash=new_diff, recovered_claim_id=original_claim_id)
+        assert plan["review_claim"]["claim_id"] == original_claim_id
+        assert plan["review_claim"]["generation"] == result["generation"] == 1
+        assert store._path(issue).read_bytes() == durable_state and marker.read_bytes() == durable_marker
+        # A genuinely different committed diff cannot be replayed as the old intent.
+        (tmp_path / "reviewed.txt").write_text("base\npost-commit different correction\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-qam", "different correction"], cwd=tmp_path, check=True)
+        different_hash = review_diff_hash(git_diff(tmp_path, coordinates["base"]))
+        with pytest.raises(SystemExit):
+            main([*args, "--replay-interrupted"])
+        assert not (ledger.directory / different_hash).exists()
+        assert store._path(issue).read_bytes() == durable_state and marker.read_bytes() == durable_marker
+    else:
+        main(args)
+        assert json.loads(capsys.readouterr().out)["should_run"] is True
+
+
+def test_escalated_intent_real_distinct_token_concurrency_and_committed_plan(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from foundry.routing_facades import codex_review_plan
+    from foundry.models import Check, Issue, Project, PullRequest
+    from foundry.review_packet import prepare_review_packet
+    from types import SimpleNamespace
+
+    store, ledger, issue, _, binding, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    def claim_for_token(token):
+        return store.claim_fresh_reviewer_authorization(
+            issue, new_diff, validated_claim=lambda: pytest.fail("ordinary claim must not run"),
+            validated_escalated_rearm=lambda _: binding,
+            **_escalated_intent_options(binding, new_diff, ledger=ledger, token=token))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(claim_for_token, ("b" * 64, "c" * 64)))
+    assert sum(claim.should_run for claim in claims) == 1
+    assert next(claim for claim in claims if not claim.should_run).claim_id is None
+    claim = next(claim for claim in claims if claim.should_run)
+    claim_id = claim.claim_id
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True,
+                          capture_output=True, text=True).stdout.strip()
+    issue_record = Issue(issue, "Reserved reviewer", body="- [ ] actual correction\n",
+                         pr_url="https://example.invalid/pr/1")
+    pr = PullRequest(1, issue_record.pr_url, "review", "main", base_sha=coordinates["base"], sha=head)
+    tracker = SimpleNamespace(resolve_checkout_project=lambda *_: Project("FOUNDRY", "Fixture"),
+                              observe_issue=lambda *_: issue_record, list_adrs=lambda *_: [])
+    codehost = SimpleNamespace(resolve_repo=lambda *_: "fixture/repo", get_pr=lambda *_: pr,
+                               check_runs=lambda *_: [Check("tests", "completed", "success")],
+                               commit_statuses=lambda *_: [], ci_expected=lambda *_: True)
+    claim_file = tmp_path / "private-claim.json"
+    claim_file.write_text(json.dumps(claim.to_dict()), encoding="utf-8")
+    packet = tmp_path / "private-packet"
+    prepare_review_packet(issue_id=issue, pr_number=1, root=tmp_path, base=coordinates["base"],
+                          claim_file=claim_file, output_dir=packet, tracker_port=tracker,
+                          codehost_port=codehost, deduplicator=ledger)
+    assert (packet / "manifest.json").is_file()
+    plan = codex_review_plan(_packet(), root=tmp_path, base=coordinates["base"],
+                             state_dir=tmp_path, issue_id=issue,
+                             recovered_diff_hash=new_diff, recovered_claim_id=claim_id)
+    assert plan["review_claim"]["claim_id"] == claim_id
+    assert plan["review_claim"]["generation"] == 1
+    with pytest.raises(EscalationTechnicalBlockedError):
+        codex_review_plan(_packet(), root=tmp_path, base=coordinates["base"], state_dir=tmp_path,
+                          issue_id=issue, claim_attempt_token="c" * 64)
+
+
+def test_escalated_intent_refuses_same_diff_changed_head_before_git_write(tmp_path, monkeypatch):
+    store, ledger, issue, _, binding, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    before = store._path(issue).read_bytes()
+    original = ReviewDeduplicator.claim_git
+    def drift(self, *args, **kwargs):
+        subprocess.run(["git", "commit", "--allow-empty", "-qm", "same diff new HEAD"], cwd=tmp_path, check=True)
+        assert review_diff_hash(git_diff(tmp_path, coordinates["base"])) == new_diff
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(ReviewDeduplicator, "claim_git", drift)
+    with pytest.raises(RoutingConfigError, match="HEAD courant différent"):
+        store.claim_fresh_reviewer_authorization(
+            issue, new_diff, validated_claim=lambda: pytest.fail("ordinary claim must not run"),
+            validated_escalated_rearm=lambda _: binding,
+            **_escalated_intent_options(binding, new_diff, ledger=ledger),
+        )
+    assert not (ledger.directory / new_diff).exists()
+    assert store._path(issue).read_bytes() == before
+    assert store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"] == []
+
+
+def test_committed_escalated_replay_refuses_terminal_claim(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, _, _, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    main(args)
+    claim = json.loads(capsys.readouterr().out)
+    body = "- [ ] actual correction\n"
+    AcceptanceProofStore(coordinates["root"], tmp_path).create(
+        issue_id=issue, issue_body=body, reviewer_role="reviewer",
+        outcomes=[{**criterion, "verdict": "pass"} for criterion in acceptance_criteria(body)],
+        quality="mergeable", diff_hash=new_diff, claim_id=claim["claim_id"],
+        root=tmp_path, base=coordinates["base"], state_dir=tmp_path,
+    )
+    before_state = store._path(issue).read_bytes()
+    marker = ledger.directory / new_diff
+    before_marker = marker.read_bytes()
+    with pytest.raises(SystemExit):
+        main([*args, "--replay-interrupted"])
+    assert store._path(issue).read_bytes() == before_state and marker.read_bytes() == before_marker
+    capsys.readouterr()
+    for duplicate_args in (args, _intent_cli_args(tmp_path, issue, coordinates, token="c" * 64), args[:-2]):
+        main(duplicate_args)
+        duplicate = json.loads(capsys.readouterr().out)
+        assert duplicate["should_run"] is False and duplicate.get("claim_id") is None
+        assert duplicate["state"] == "completed"
+    assert store._path(issue).read_bytes() == before_state and marker.read_bytes() == before_marker
+
+
+def test_committed_escalated_replay_checks_persisted_capability_digest(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, _, _, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    main(args)
+    capsys.readouterr()
+    path = store._path(issue)
+    state = json.loads(path.read_text())
+    state["technical_remediation_audit"][-1]["review_rearm_audit"][0]["claim_intent"]["claim_digest"] = "c" * 64
+    path.write_text(json.dumps(state), encoding="utf-8")
+    before_state = path.read_bytes()
+    marker = ledger.directory / new_diff
+    before_marker = marker.read_bytes()
+    for request in ([*args, "--replay-interrupted"], args, args[:-2]):
+        with pytest.raises(SystemExit):
+            main(request)
+        assert path.read_bytes() == before_state and marker.read_bytes() == before_marker
+
+
+@pytest.mark.parametrize("owner", ["same_attempt", "foreign_attempt", "completed", "recovered_generation"])
+def test_escalated_rearm_preowned_git_diff_refused_without_consuming_intent(tmp_path, monkeypatch, capsys, owner):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, _, _, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    preowned = ledger.claim_git(new_diff, coordinates=coordinates,
+                               claim_attempt_token="b" * 64 if owner == "same_attempt" else "c" * 64)
+    if owner == "completed":
+        body = "- [ ] actual correction\n"
+        AcceptanceProofStore(coordinates["root"], tmp_path).create(
+            issue_id=issue, issue_body=body, reviewer_role="reviewer",
+            outcomes=[{**criterion, "verdict": "pass"} for criterion in acceptance_criteria(body)],
+            quality="mergeable", diff_hash=new_diff, claim_id=preowned.claim_id,
+            root=tmp_path, base=coordinates["base"], state_dir=tmp_path,
+        )
+    elif owner == "recovered_generation":
+        ledger.recover(new_diff, preowned.generation, preowned.claim_id, "fixture recovery",
+                       coordinates=coordinates)
+    state_before = store._path(issue).read_bytes()
+    marker = ledger.directory / new_diff
+    marker_before = marker.read_bytes()
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    with pytest.raises(SystemExit, match="déjà détenu"):
+        main(args)
+    capsys.readouterr()
+    assert store._path(issue).read_bytes() == state_before and marker.read_bytes() == marker_before
+    audit = store.status(issue)["technical_remediation_audit"][-1]
+    assert audit["review_rearm_audit"] == []
+    # C is permitted precisely because no intent was ever persisted for B.
+    (tmp_path / "reviewed.txt").write_text("base\nthird candidate\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "third candidate"], cwd=tmp_path, check=True)
+    c_hash = review_diff_hash(git_diff(tmp_path, coordinates["base"]))
+    main(_intent_cli_args(tmp_path, issue, coordinates, token="d" * 64))
+    claim = json.loads(capsys.readouterr().out)
+    assert claim["should_run"] is True and claim["diff_hash"] == c_hash
+    assert marker.read_bytes() == marker_before
+
+
+def test_escalated_intent_cas_holds_git_lock_through_reservation_and_publication(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    store, ledger, issue, _, binding, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    original = EscalationStore._atomic_claim_state
+    ready, competitor_started = Event(), Event()
+    def checkpoint(path, state):
+        original(path, state)
+        intent = state["technical_remediation_audit"][-1]["review_rearm_audit"][0]["claim_intent"]
+        if intent["state"] == "reserved":
+            ready.set()
+            assert competitor_started.wait(5)
+            # The first publication still holds the Git lock while the durable
+            # escalation reservation is present and the marker is absent.
+            assert not (ledger.directory / new_diff).exists()
+    monkeypatch.setattr(EscalationStore, "_atomic_claim_state", staticmethod(checkpoint))
+    def competing():
+        assert ready.wait(5)
+        competitor_started.set()
+        return ledger.claim_git(new_diff, coordinates=coordinates, claim_attempt_token="c" * 64)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        competitor = pool.submit(competing)
+        claim = store.claim_fresh_reviewer_authorization(
+            issue, new_diff, validated_claim=lambda: pytest.fail("ordinary claim must not run"),
+            validated_escalated_rearm=lambda _: binding,
+            **_escalated_intent_options(binding, new_diff, ledger=ledger),
+        )
+        other = competitor.result(timeout=5)
+    assert claim.should_run and not other.should_run
+    assert json.loads((ledger.directory / new_diff).read_text())["claim"]["id"] == claim.claim_id
+
+
+def test_escalated_intent_retained_if_foreign_claim_appears_after_durable_reservation_crash(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, _, _, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    original = EscalationStore._atomic_claim_state
+    def interrupt(path, state):
+        original(path, state)
+        raise KeyboardInterrupt("durable reservation, no Git publication")
+    monkeypatch.setattr(EscalationStore, "_atomic_claim_state", staticmethod(interrupt))
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    with pytest.raises(KeyboardInterrupt):
+        main(args)
+    monkeypatch.setattr(EscalationStore, "_atomic_claim_state", staticmethod(original))
+    assert not (ledger.directory / new_diff).exists()
+    owner = ledger.claim_git(new_diff, coordinates=coordinates, claim_attempt_token="c" * 64)
+    assert owner.should_run
+    before_state = store._path(issue).read_bytes()
+    before_marker = (ledger.directory / new_diff).read_bytes()
+    with pytest.raises(SystemExit):
+        main([*args, "--replay-interrupted"])
+    (tmp_path / "reviewed.txt").write_text("base\nthird candidate\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "third candidate"], cwd=tmp_path, check=True)
+    c_hash = review_diff_hash(git_diff(tmp_path, coordinates["base"]))
+    with pytest.raises(SystemExit):
+        main(_intent_cli_args(tmp_path, issue, coordinates, token="d" * 64))
+    assert not (ledger.directory / c_hash).exists()
+    assert store._path(issue).read_bytes() == before_state
+    assert (ledger.directory / new_diff).read_bytes() == before_marker
+    assert store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]["claim_intent"]["state"] == "reserved"
+
+
+def test_escalated_intent_retained_if_head_changes_after_checkpoint_before_publication(tmp_path, monkeypatch):
+    store, ledger, issue, _, binding, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    original = EscalationStore._atomic_claim_state
+    def drift(path, state):
+        original(path, state)
+        subprocess.run(["git", "commit", "--allow-empty", "-qm", "drift after checkpoint"],
+                       cwd=tmp_path, check=True)
+    monkeypatch.setattr(EscalationStore, "_atomic_claim_state", staticmethod(drift))
+    with pytest.raises(RoutingConfigError, match="Git a changé après la réservation durable"):
+        store.claim_fresh_reviewer_authorization(
+            issue, new_diff, validated_claim=lambda: pytest.fail("ordinary claim must not run"),
+            validated_escalated_rearm=lambda _: binding,
+            **_escalated_intent_options(binding, new_diff, ledger=ledger),
+        )
+    assert not (ledger.directory / new_diff).exists()
+    assert review_diff_hash(git_diff(tmp_path, coordinates["base"])) == new_diff
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
+    assert audit["new_diff_hash"] == new_diff and audit["claim_intent"]["state"] == "reserved"
+
+
+def test_quality_only_blocked_proof_native_cli_escalation_and_rearm(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, receipt, binding, coordinates, old_diff, new_diff = _escalated_rearm_case_impl(
+        tmp_path, legacy=False, quality_only=True, cli_escalation=True,
+    )
+    decision = json.loads(capsys.readouterr().out)
+    assert decision["action"] == "escalated" and decision["final_tier"] == "apex"
+    assert binding["quality"] == "blocked" and binding["all_pass"] is True
+    original_receipt = json.loads(store._path(issue).read_text())["failure_receipts"][receipt]
+    assert original_receipt["blocking_proof"] == binding
+    assert original_receipt["review_escalation_attestation"]["proof_id"] == receipt
+    main(_intent_cli_args(tmp_path, issue, coordinates))
+    claim = json.loads(capsys.readouterr().out)
+    assert claim["should_run"] is True and claim["diff_hash"] == new_diff
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
+    assert audit["previous_diff_hash"] == old_diff and audit["blocking_proof"]["all_pass"] is True
+    assert audit["claim_intent"]["state"] == "committed"
+    assert ledger.validated_terminal_proof_binding(issue, old_diff)["proof_id"] == receipt
+    assert json.loads(store._path(issue).read_text())["failure_receipts"][receipt] == original_receipt
+
+
+def test_committed_escalated_review_human_recovery_plans_new_generation_only(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+    from foundry.routing_facades import codex_review_plan
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, _, _, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    main(args)
+    original = json.loads(capsys.readouterr().out)
+    state_before = store._path(issue).read_bytes()
+    main(["recover-review", "--diff-hash", new_diff, "--generation", str(original["generation"]),
+          "--claim-id", original["claim_id"], "--reason", "fixture authorized recovery",
+          "--root", str(tmp_path), "--base", coordinates["base"]])
+    recovered = json.loads(capsys.readouterr().out)
+    assert recovered["generation"] == 2 and recovered["claim_id"] != original["claim_id"]
+    marker = ledger.directory / new_diff
+    marker_before = marker.read_bytes()
+    kwargs = dict(root=tmp_path, base=coordinates["base"], state_dir=tmp_path,
+                  issue_id=issue, recovered_diff_hash=new_diff)
+    plan = codex_review_plan(_packet(), **kwargs, recovered_claim_id=recovered["claim_id"])
+    assert plan["review_claim"]["generation"] == 2
+    assert plan["review_claim"]["claim_id"] == recovered["claim_id"]
+    for wrong in (original["claim_id"], "d" * 64):
+        with pytest.raises(RoutingConfigError):
+            codex_review_plan(_packet(), **kwargs, recovered_claim_id=wrong)
+    with pytest.raises(SystemExit):
+        main([*args, "--replay-interrupted"])
+    assert state_before == store._path(issue).read_bytes() and marker_before == marker.read_bytes()
+    capsys.readouterr()
+    for duplicate_args in (args, _intent_cli_args(tmp_path, issue, coordinates, token="c" * 64), args[:-2]):
+        main(duplicate_args)
+        duplicate = json.loads(capsys.readouterr().out)
+        assert duplicate["should_run"] is False and duplicate.get("claim_id") is None
+        assert duplicate["generation"] == 2
+    assert state_before == store._path(issue).read_bytes() and marker_before == marker.read_bytes()
+    # Corrupted lineage cannot plan even the current active claim or report a duplicate.
+    for key, wrong in (("abandoned_claim_id", "c" * 64), ("reason", ""),
+                       ("recovered_at", "2000-01-01T00:00:00Z")):
+        raw = json.loads(marker_before)
+        raw["recoveries"][0][key] = wrong
+        marker.write_text(json.dumps(raw), encoding="utf-8")
+        with pytest.raises(RoutingConfigError):
+            codex_review_plan(_packet(), **kwargs, recovered_claim_id=recovered["claim_id"])
+        tampered_marker = marker.read_bytes()
+        with pytest.raises(SystemExit):
+            main(args[:-2])
+        assert state_before == store._path(issue).read_bytes() and tampered_marker == marker.read_bytes()
+    raw = json.loads(marker_before)
+    raw["generation"] += 1  # missing native recovery event
+    marker.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(RoutingConfigError):
+        codex_review_plan(_packet(), **kwargs, recovered_claim_id=recovered["claim_id"])
+    marker.write_bytes(marker_before)
+    assert state_before == store._path(issue).read_bytes()
+
+
+@pytest.mark.parametrize("phase", ["no_technical_event", "empty_reviewer_diff", "ordinary_same_diff"])
+def test_explicit_legacy_receipt_cannot_publish_ordinary_claim(tmp_path, monkeypatch, capsys, phase):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    issue = "FOUNDRY-435"
+    base, diff = _git_review_fixture(tmp_path)
+    root = str(tmp_path.resolve())
+    coordinates = {"root": root, "base": base}
+    ledger = ReviewDeduplicator(root, tmp_path)
+    store = EscalationStore.for_root(tmp_path, state_dir=tmp_path)
+    digest = review_diff_hash(diff)
+    store.record_failure(issue, "implementer", "review_blocking_after_fix", "balanced")
+    if phase != "no_technical_event":
+        store.record_failure(issue, "implementer", "review_blocking_after_fix", "apex")
+        generation = store.status(issue)["halt_generation"]
+        store.resume_technical_remediation(issue, generation, "e" * 64)
+        store.claim_technical_remediation_route(issue, "implementer", generation, "technical-435-route")
+    if phase == "ordinary_same_diff":
+        assert store.claim_fresh_reviewer_authorization(
+            issue, digest, validated_claim=lambda: ledger.claim_git(
+                digest, coordinates=coordinates, claim_attempt_token="a" * 64),
+        ).should_run
+    marker = ledger.directory / digest
+    before_marker = marker.read_bytes() if marker.exists() else None
+    before_state = store._path(issue).read_bytes()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("ordinary Git claim cannot be invoked by an explicit legacy receipt")
+
+    monkeypatch.setattr(ReviewDeduplicator, "claim_git", forbidden)
+    with pytest.raises(SystemExit):
+        main(_intent_cli_args(tmp_path, issue, coordinates) + ["--legacy-escalation-receipt", "f" * 64])
+    assert not capsys.readouterr().out
+    assert store._path(issue).read_bytes() == before_state
+    assert (marker.read_bytes() if marker.exists() else None) == before_marker
+
+
+def test_committed_ordinary_duplicate_rejects_same_diff_other_head_or_coordinates(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, _, _, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    main(args)
+    capsys.readouterr()
+    intent = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]["claim_intent"]
+    before_state = store._path(issue).read_bytes()
+    marker = ledger.directory / new_diff
+    before_marker = marker.read_bytes()
+    with pytest.raises(RoutingConfigError):
+        ledger.reserved_committed_git_duplicate(
+            new_diff, coordinates={**coordinates, "base": "c" * 40}, context=intent["context"],
+            generation=intent["claim_generation"], claim_digest=intent["claim_digest"],
+            committed_at=intent["committed_at"])
+    subprocess.run(["git", "commit", "--allow-empty", "-qm", "identical diff, other head"], cwd=tmp_path, check=True)
+    assert review_diff_hash(git_diff(tmp_path, coordinates["base"])) == new_diff
+    for request in (args, args[:-2]):
+        with pytest.raises(SystemExit):
+            main(request)
+    assert before_state == store._path(issue).read_bytes() and before_marker == marker.read_bytes()
