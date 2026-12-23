@@ -77,6 +77,8 @@ _CLAUDE_MODEL_DECLARATION = (
     ("fable-5", "claude-fable-5", ("claude-fable-5",)),
     ("sonnet-5.5", "claude-sonnet-5-5", ("claude-sonnet-5-5",)),
     ("opus-5.5", "claude-opus-5-5", ("claude-opus-5-5",)),
+    ("sonnet-5.6", "claude-sonnet-5-6", ("claude-sonnet-5-6",)),
+    ("opus-5.6", "claude-opus-5-6", ("claude-opus-5-6",)),
     ("fable-5.1", "claude-fable-5-1", ("claude-fable-5-1",)),
     ("haiku-5.5", "claude-haiku-5-5", ("claude-haiku-5-5",)),
 )
@@ -100,7 +102,7 @@ CLAUDE_CACHE_TTL_1H_MODELS = tuple(wire for canonical, wire, _ in _CLAUDE_MODEL_
 # Declared pins whose versioned profiles ship in agents/ (every host session lists them). Another
 # declared pin still resolves but fails closed at launch: add it here and run
 # tooling/generate_claude_profiles.py. haiku-4.5 is the rollback PAT-ADR-0016 keeps.
-CLAUDE_SHIPPED_PINS = ("haiku-4.5-20251001", "haiku-4.5", "sonnet-5.5", "opus-5.5", "haiku-5.5")
+CLAUDE_SHIPPED_PINS = ("haiku-4.5-20251001", "haiku-4.5", "sonnet-5.5", "opus-5.5", "haiku-5.5", "sonnet-5.6", "opus-5.6")
 # The other profiles the PAT-17 rollback (examples/claude-pre-promotion-rollback.json) launches: each role at
 # its default tier and at every tier an escalation floor can raise it to.
 CLAUDE_ROLLBACK_PROFILES = (("sonnet-5", "readonly", "medium"), ("sonnet-5", "worker", "medium"),

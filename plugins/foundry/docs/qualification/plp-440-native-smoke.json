@@ -1,0 +1,65 @@
+{
+  "schema": "plp440-native-smoke-v1",
+  "source_commit": "6b02b13a226c936c665a0189bd340a38f62c8341",
+  "exit_code": 0,
+  "timeout": false,
+  "seconds": 12.0,
+  "host": "2.1.353",
+  "plugin_source_observed": true,
+  "agent_count": 2,
+  "checks": {
+    "scout": {
+      "profile": true,
+      "model": true,
+      "effort": true,
+      "fixture": true,
+      "read_only": true
+    },
+    "implementer": {
+      "profile": true,
+      "model": true,
+      "effort": true,
+      "fixture": true,
+      "read_only": true
+    }
+  },
+  "observed": [
+    {
+      "agent_type": "foundry:routed-worker-medium-sonnet-5.6",
+      "models": [
+        "claude-sonnet-5-6"
+      ],
+      "efforts": [
+        "medium"
+      ],
+      "versions": [
+        "2.1.353"
+      ],
+      "log_sha256": "7e43164e2b24e0eecc9899b861094253271fc6465148478da527b97f48ad1026"
+    },
+    {
+      "agent_type": "foundry:routed-readonly-high-opus-5.6",
+      "models": [
+        "claude-opus-5-6"
+      ],
+      "efforts": [
+        "high"
+      ],
+      "versions": [
+        "2.1.353"
+      ],
+      "log_sha256": "2e9bd56858903817340878b3ae3673af853f1e7823fb1906f13e5a24fc1e1c44"
+    }
+  ],
+  "verdict": "conforming",
+  "subscription_observation": {
+    "source": "native stream-json rate_limit_event in same completed parent session",
+    "observed_at": "2026-12-23T20:31:26.794Z",
+    "rate_limit_type": "five_hour",
+    "status": "allowed",
+    "overage_status": "rejected",
+    "overage_disabled_reason": "out_of_credits",
+    "is_using_overage": false,
+    "stream_sha256": "c0c456b19f7a48126f944cbabd26ab2caba13ef57290755a5b1b2eeee9a15a16"
+  }
+}

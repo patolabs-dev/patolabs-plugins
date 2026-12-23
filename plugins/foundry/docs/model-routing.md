@@ -1676,14 +1676,13 @@ the effective target. This does not certify a custom alias's native version.
 ### Agent profiles and why each family is kept (PLP-362)
 
 `plugins/foundry/agents/` holds the four role profiles, the twelve generic profiles and the
-40 versioned profiles listed below; the host lists all of them at the start of every session.
-Counts are those of `ls plugins/foundry/agents` (4 + 12 + 40 = 56):
+60 versioned profiles listed below. Counts are those of `ls plugins/foundry/agents` (4 + 12 + 60 = 76):
 
 | Family | Files | Why it is kept | Source |
 | --- | --- | --- | --- |
 | Role profiles `eiffel`, `lupin`, `maigret`, `vauban` | 4 | The logical roles a skill invokes; the routing hook rewrites the call to a routed profile. | `agents/*.md` |
 | Generic profiles `routed-<capability>-<effort>`, capability `readonly` or `worker`, effort `low`, `medium`, `high`, `xhigh`, `max`, `none` | 12 | Launch target of a short-alias route (`haiku`, `sonnet`, `opus`, `fable`), and the template from which every versioned profile is rendered and compared. | `claude_invocation_binding()`, `claude_pin_profile_text()`, `routing_facades.py` |
-| Versioned profiles of the shipped pins | 34 | Sonnet 5.5, Opus 5.5 and Haiku 5.5 with the 5 executable efforts and 2 capabilities (30), plus the 2 Haiku 4.5 identifiers without effort and 2 capabilities (4; PAT-ADR-0016 keeps the return to Haiku 4.5). | `CLAUDE_SHIPPED_PINS`, `routing_facades.py` |
+| Versioned profiles of the shipped pins | 54 | Sonnet 5.5, Opus 5.5, Haiku 5.5, Sonnet 5.6 and Opus 5.6 with the 5 executable efforts and 2 capabilities (50), plus the 2 Haiku 4.5 identifiers without effort and 2 capabilities (4; PAT-ADR-0016 keeps the return to Haiku 4.5). | `CLAUDE_SHIPPED_PINS`, `routing_facades.py` |
 | Rollback profiles | 6 | `readonly` and `worker` at `medium` for Sonnet 5 and at `high` for Opus 5 and Fable 5: what `examples/claude-pre-promotion-rollback.json` (PAT-17) launches, escalated tiers included. | `CLAUDE_ROLLBACK_PROFILES`, `routing_facades.py` |
 
 A declared pin, effort or capability outside this list (Fable 5.1, or Sonnet 5 at another
@@ -1691,6 +1690,26 @@ effort) still resolves but its launch fails closed (`claude_invocation_binding()
 Claude épinglé préchargé absent"). To ship it, add it to `CLAUDE_SHIPPED_PINS` or
 `CLAUDE_ROLLBACK_PROFILES`, run `tooling/generate_claude_profiles.py` and reload the plugin.
 The short aliases are not affected.
+
+### Claude Sonnet 5.6 and Opus 5.6 explicit pins (PLP-440)
+
+`routing_facades.py::_CLAUDE_MODEL_DECLARATION` maps `sonnet-5.6` and `opus-5.6` to the exact full IDs `claude-sonnet-5-6` and `claude-opus-5-6`. `CLAUDE_SHIPPED_PINS` includes both; the generated frontmatter and its drift test retain the same capabilities and effort levels. `telemetry.py::KNOWN_MODELS` recognizes both canonical names. Default mappings in `routing.py` and `CLAUDE_CACHE_TTL_1H_PINS` are unchanged. Static resolution is not native execution evidence; no default route promotion is implied. The [bounded native smoke](qualification/plp-440-native-smoke.md) records two exact coordinates on Claude Code 2.1.353 (Opus 5.6/high readonly and Sonnet 5.6/medium worker); it is not a comparative benchmark or a review proof.
+
+Example explicit opt-in in the project’s `.foundry/model-routing.json` (`RoutingPolicy.load`, `routing.py`):
+
+```json
+{
+  "version": 1,
+  "mappings": {
+    "claude": {
+      "balanced": {"model": "sonnet-5.6", "effort": "medium"},
+      "frontier": {"model": "opus-5.6", "effort": "high"}
+    }
+  }
+}
+```
+
+Merge these two entries into an existing policy rather than replace the file. To withdraw the opt-in, restore each tier’s previous override if one existed, otherwise remove only its added mapping; the shared defaults remain unchanged (`RoutingPolicy.resolve`, `routing.py`).
 
 ### PAT-198 native qualification of the eight PAT-17 rollback lines
 
