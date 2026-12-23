@@ -343,6 +343,8 @@ def test_user_request_wins_over_project_policy_at_invocation(tmp_path):
             ("haiku-4.5", "claude-haiku-4-5", ("haiku-4.5", "claude-haiku-4-5")),
             ("sonnet-5.5", "claude-sonnet-5-5", ("sonnet-5.5", "claude-sonnet-5-5")),
             ("opus-5.5", "claude-opus-5-5", ("opus-5.5", "claude-opus-5-5")),
+            ("sonnet-5.6", "claude-sonnet-5-6", ("sonnet-5.6", "claude-sonnet-5-6")),
+            ("opus-5.6", "claude-opus-5-6", ("opus-5.6", "claude-opus-5-6")),
             ("haiku-5.5", "claude-haiku-5-5", ("haiku-5.5", "claude-haiku-5-5")),
         )
         for configured in spellings
@@ -1221,7 +1223,7 @@ def _frontmatter(path):
 def test_agent_frontmatter_keeps_models_dynamic_and_effort_boundary_explicit():
     logical = {identity.lower() for identity in AGENT_IDENTITIES.values()}
     profiles = list((PLUGIN_ROOT / "agents").glob("routed-*.md"))
-    assert len(profiles) == 52
+    assert len(profiles) == 72
 
     for path in (PLUGIN_ROOT / "agents").glob("*.md"):
         frontmatter = _frontmatter(path)
