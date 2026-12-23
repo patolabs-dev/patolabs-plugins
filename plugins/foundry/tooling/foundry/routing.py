@@ -2859,6 +2859,9 @@ def main(
     )
     claim.add_argument("--base", required=True, help="immutable 40-hex Git base SHA")
     claim.add_argument("--repository", help="repo namespace; defaults to origin URL")
+    claim.add_argument("--legacy-escalation-receipt", help=(
+        "explicitly attest an immutable proof-id escalation receipt predating "
+        "proof-bound receipts; does not record another failure"))
     claim.add_argument("--root", required=True, help="exact Git worktree root")
     claim.add_argument(
         "--issue", required=True,
@@ -2901,6 +2904,11 @@ def main(
     prepare.add_argument("--output-dir", required=True, help="new private packet directory")
     prepare.add_argument("--adr", action="append", default=[], help="selected accepted ADR id")
     prepare.add_argument("--declarations-file", help="unverified coordinator JSON object")
+    prepare.add_argument("--companion-repo", help="registered canonical GitHub companion repository")
+    prepare.add_argument("--companion-project", help="exact registered companion project key")
+    prepare.add_argument("--companion-pr", type=_positive_int, help="exact companion PR")
+    prepare.add_argument("--companion-head", help="immutable companion PR head SHA")
+    prepare.add_argument("--companion-base", help="immutable companion PR base SHA")
     prepare.add_argument(
         "--previous-head", help="40-hex head of the previous review round: the packet "
         "asks for a partial review through read-review --since",
@@ -3318,12 +3326,18 @@ def main(
             # A RoutingConfigError prints its cause text (below); any other exception
             # prints nothing of its own: no raw exception, input value or packet.
             try:
+                companion_values = {
+                    "repository": args.companion_repo, "project": args.companion_project,
+                    "pr": args.companion_pr, "head": args.companion_head, "base": args.companion_base,
+                }
+                companion = (companion_values if any(value is not None for value in
+                                                     companion_values.values()) else None)
                 result = prepare_review_packet(
                     issue_id=args.issue, pr_number=args.pr, root=args.root,
                     base=args.base, claim_file=args.claim_file,
                     output_dir=args.output_dir, adr_ids=args.adr,
                     declarations_file=args.declarations_file,
-                    previous_head=args.previous_head,
+                    previous_head=args.previous_head, companion=companion,
                 )
             except RoutingConfigError as exc:
                 # PAT-271: the message names a cause. It may carry a hash, the base, a
@@ -3416,6 +3430,19 @@ def main(
                     "all_pass": binding["all_pass"],
                 }
 
+            def validate_escalated_rearm(previous_diff_hash: str):
+                # Verify historical coordinates, not current PR base. The Git claim
+                # independently binds current HEAD/diff. Never reinterpret the old proof.
+                old = deduplicator.completed_proof_binding(previous_diff_hash)
+                if old is None or old["coordinates"]["root"] != coordinates["root"]:
+                    raise RoutingConfigError("preuve escaladée absente ou autre worktree.")
+                durable = deduplicator.validated_terminal_proof_binding(
+                    args.issue, previous_diff_hash, coordinates=old["coordinates"],
+                )
+                if durable is None or durable["quality"] != "blocked" or durable["all_pass"] is not False:
+                    raise RoutingConfigError("preuve escaladée non bloquante ou absente.")
+                return {**durable, "repository": repository, "diff_hash": previous_diff_hash}
+
             result = EscalationStore.for_root(
                 review_root,
             ).claim_fresh_reviewer_authorization(
@@ -3424,6 +3451,8 @@ def main(
                 validated_claim=validate_claim,
                 validated_rearm=validate_rearm,
                 validated_credited_rearm=validate_credited_rearm,
+                validated_escalated_rearm=validate_escalated_rearm,
+                legacy_escalation_receipt=args.legacy_escalation_receipt,
             )
             print(json.dumps(result.to_dict(), indent=2))
             return

@@ -119,3 +119,35 @@ output constraints, optional PR `body`, and review-pr/merge-pr caller surfaces o
 page and in those skills. Gate semantics, routing floors, reviewer host authority,
 claim recovery, and published release pages are unchanged by this command; no new
 operating decision about them is made here.
+
+### Optional exact paired QA observation (PLP-435)
+
+For the PLP-434 native paired QA protocol, an independent review packet can
+include one companion GitHub PR observation. Supply all five exact coordinates
+in addition to the ordinary local claim:
+
+```text
+routing prepare-review ... --companion-repo github.com/<owner>/<repo> \
+  --companion-project DEVHUB --companion-pr <number> \
+  --companion-head <40-hex-pr-head> --companion-base <40-hex-pr-base>
+```
+
+The companion repository must be uniquely registered (canonical identity) to
+the selected tracker project, and distinct from the reviewed checkout. This
+specific protocol expects `.github/workflows/ci.yml`, the `tracker-qa-pair` job,
+the `scripts/qa/plp434/foundry-revision.txt` pin at the exact companion SHA,
+and successful, exact shared and distinct mode markers. The tool reads the
+GitHub PR, committed workflow and pin, newest exact workflow run and attempt,
+job and associated GitHub Actions check; it rejects a stale, incomplete or
+ambiguous observation and rereads the coordinates before publishing.
+Only structured coordinates, identifiers, digests and mode outcomes are
+written to the private `companion-ci.json` in the manifest's `tool_read` list.
+The provider's raw log and source bytes, credentials and error messages do not
+enter the packet or public review. Coordinator declarations stay unverified.
+
+This is optional, read-only evidence for an independent reviewer, not a general
+cross-project CI gate or a merge authority. The ordinary local CI, claim,
+review and acceptance checks are unchanged. No companion source or job log
+needs to be readable by the reviewer itself; no new credential or write
+permission is requested. An unavailable observation fails preparation rather
+than manufacturing a proof.

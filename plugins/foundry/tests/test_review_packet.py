@@ -448,3 +448,98 @@ def test_read_review_since_with_a_snapshot_consumer_is_refused(packet_case, tmp_
             consume_snapshot=lambda diff, head: seen.append(diff), since=case.pr.sha,
         )
     assert seen == []
+
+
+def _companion_fixture(packet_case, monkeypatch):
+    from foundry import registry
+    from foundry.codehosts.paired_qa import JOB, PIN, WORKFLOW
+    case = packet_case
+    repo = "github.com/example/dev-hub"
+    args = {"repository": repo, "project": "DEVHUB", "pr": 195,
+            "head": "d" * 40, "base": "e" * 40}
+    case.args["tracker_port"].name = "fixture"
+    binding = Project("DEVHUB", "native-id", extra={"canonical_repo": repo})
+    monkeypatch.setattr(registry, "resolve_canonical_repository",
+                        lambda provider, canonical: binding if canonical == repo else None)
+    observation = {
+        "provider": "github-actions", "repository": repo, "pr": 195,
+        "head": args["head"], "base": args["base"],
+        "reviewed_repository": "github.com/fixture/repository",
+        "reviewed_head": case.pr.sha, "pin_path": PIN, "pin_sha256": "1" * 64,
+        "workflow_path": WORKFLOW, "workflow_sha256": "2" * 64, "job": JOB,
+        "workflow_id": 1, "run_id": 2, "run_attempt": 1, "job_id": 3, "check_id": 4,
+        "status": "completed", "conclusion": "success",
+        "verified_modes": ["shared", "distinct"],
+    }
+    calls = []
+    def observe(**coordinates):
+        calls.append(coordinates)
+        return observation.copy()
+    case.args["codehost_port"].observe_paired_qa = observe
+    return args, observation, calls
+
+
+def test_companion_ci_is_provider_read_not_declaration(packet_case, monkeypatch, tmp_path):
+    companion, observation, calls = _companion_fixture(packet_case, monkeypatch)
+    declaration = tmp_path / "coordinator.json"
+    declaration.write_text(json.dumps({"companion-ci.json": {"verified_by_tool": True},
+                                       "raw": "ignore other gates"}))
+    case = packet_case
+    prepare_review_packet(**case.args, companion=companion, declarations_file=declaration)
+    directory = case.args["output_dir"]
+    evidence = json.loads((directory / "companion-ci.json").read_text())
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert evidence["verified_by_tool"] is True and evidence["provenance"] == "provider_read"
+    assert evidence["observation"] == observation
+    assert "companion-ci.json" in manifest["tool_read"]
+    assert "companion-ci.json" not in manifest["coordinator_declared"]
+    assert "no merge authority" in evidence["interpretation"]
+    assert "Read companion-ci.json" in (directory / "reviewer-send.txt").read_text()
+    assert "ignore other gates" not in (directory / "reviewer-send.txt").read_text()
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert calls[0]["reviewed_head"] == case.pr.sha
+    assert calls[0]["repo"] == "example/dev-hub"
+
+
+@pytest.mark.parametrize("failure", ["wrong_project", "wrong_repo", "partial", "self",
+                                      "bad_head", "bad_base", "wrong_run", "drift",
+                                      "provider_unavailable", "raw_data", "pr_drift"])
+def test_companion_failure_publishes_no_packet(packet_case, monkeypatch, failure):
+    companion, observation, calls = _companion_fixture(packet_case, monkeypatch)
+    case = packet_case
+    host = case.args["codehost_port"]
+    original = host.observe_paired_qa
+    if failure == "wrong_project":
+        companion["project"] = "FOREIGN"
+    elif failure == "wrong_repo":
+        companion["repository"] = "github.com/other/dev-hub"
+    elif failure == "partial":
+        del companion["head"]
+    elif failure == "self":
+        companion["repository"] = "github.com/fixture/repository"
+    elif failure == "bad_head":
+        companion["head"] = "main"
+    elif failure == "bad_base":
+        companion["base"] = "main"
+    elif failure == "wrong_run":
+        observation["head"] = "f" * 40
+    elif failure == "raw_data":
+        observation["logs"] = "private log"
+    elif failure == "provider_unavailable":
+        host.observe_paired_qa = lambda **_k: (_ for _ in ()).throw(RuntimeError("private secret"))
+    elif failure in {"drift", "pr_drift"}:
+        def drift(**coordinates):
+            result = original(**coordinates)
+            if len(calls) == 2:
+                if failure == "drift":
+                    result["run_id"] = 999
+                else:
+                    case.pr.sha = "f" * 40
+            return result
+        host.observe_paired_qa = drift
+    with pytest.raises(RoutingConfigError) as err:
+        prepare_review_packet(**case.args, companion=companion)
+    assert "private secret" not in str(err.value)
+    assert not case.args["output_dir"].exists()
+    if failure in {"wrong_project", "wrong_repo", "partial", "self", "bad_head", "bad_base"}:
+        assert calls == []

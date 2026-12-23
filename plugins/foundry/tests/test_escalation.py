@@ -5279,3 +5279,169 @@ def test_coordinator_request_is_not_applied_once_the_remediation_window_is_cance
     assert after == before
     assert after["coordinator_request_audit"] == []
     assert after["halt_generation"] == before["halt_generation"]
+
+
+def _escalated_rearm_case(tmp_path, *, legacy=False):
+    issue = "FOUNDRY-435"
+    base, diff = _git_review_fixture(tmp_path)
+    store = EscalationStore.for_root(tmp_path, state_dir=tmp_path)
+    assert store.record_failure(issue, "implementer", "review_blocking_after_fix", "balanced").final_tier == "frontier"
+    assert store.record_failure(issue, "implementer", "review_blocking_after_fix", "apex").action == "technical_blocked"
+    generation = store.status(issue)["halt_generation"]
+    store.resume_technical_remediation(issue, generation, "e" * 64)
+    store.claim_technical_remediation_route(issue, "implementer", generation, "technical-435-route")
+    repository = str(tmp_path.resolve())
+    coordinates = {"root": repository, "base": base}
+    ledger = ReviewDeduplicator(repository, tmp_path)
+    old_diff = review_diff_hash(diff)
+    claim = store.claim_fresh_reviewer_authorization(
+        issue, old_diff, validated_claim=lambda: ledger.claim_git(old_diff, coordinates=coordinates, claim_attempt_token="a" * 64),
+    )
+    body = "- [ ] actual correction\n"
+    proof = AcceptanceProofStore(repository, tmp_path).create(
+        issue_id=issue, issue_body=body, reviewer_role="reviewer",
+        outcomes=[{**criterion, "verdict": "fail"} for criterion in acceptance_criteria(body)],
+        quality="blocked", diff_hash=old_diff, claim_id=claim.claim_id,
+        root=tmp_path, base=base, state_dir=tmp_path,
+    )
+    binding = {**ledger.validated_terminal_proof_binding(issue, old_diff, coordinates=coordinates),
+               "repository": repository, "diff_hash": old_diff}
+    assert binding["proof_id"] == proof["proof_id"]
+    receipt_key = proof["proof_id"]
+    assert store.record_failure(
+        issue, "implementer", "review_blocking_after_fix", "frontier",
+        idempotency_key=receipt_key, validated_blocking_proof=None if legacy else lambda: binding,
+    ).final_tier == "apex"
+    tracked = tmp_path / "reviewed.txt"
+    tracked.write_text("base\nsecond correction\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "second correction"], cwd=tmp_path, check=True)
+    new_diff = review_diff_hash(git_diff(tmp_path, base))
+    return store, ledger, issue, receipt_key, binding, coordinates, old_diff, new_diff
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_technical_blocked_review_rearm_after_authenticated_escalation(tmp_path, legacy):
+    store, ledger, issue, receipt, binding, coordinates, old_diff, new_diff = _escalated_rearm_case(tmp_path, legacy=legacy)
+    previous_receipts = store.status(issue)["failure_receipts"] if "failure_receipts" in store.status(issue) else json.loads(store._path(issue).read_text())["failure_receipts"]
+    kwargs = dict(validated_claim=lambda: ledger.claim_git(new_diff, coordinates=coordinates, claim_attempt_token="b" * 64),
+                  validated_escalated_rearm=lambda previous: binding if previous == old_diff else None)
+    if legacy:
+        before = store._path(issue).read_bytes()
+        with pytest.raises(EscalationTechnicalBlockedError):
+            store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs)
+        assert store._path(issue).read_bytes() == before
+        kwargs["legacy_escalation_receipt"] = receipt
+    claim = store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs)
+    assert claim.should_run
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
+    assert audit["repair_kind"] == "escalated_blocking_rearm"
+    assert audit["legacy_attested"] is legacy
+    assert audit["escalation_receipt"] == receipt
+    assert audit["blocking_proof"] == binding
+    assert json.loads(store._path(issue).read_text())["failure_receipts"] == previous_receipts
+    before = store._path(issue).read_bytes()
+    with pytest.raises(EscalationTechnicalBlockedError):
+        store.claim_fresh_reviewer_authorization(issue, "c" * 64, **kwargs)
+    assert store._path(issue).read_bytes() == before
+
+
+@pytest.mark.parametrize("tamper", ["proof", "diff", "role", "time", "legacy_key", "generation"])
+def test_escalated_rearm_refuses_unrelated_or_tampered_evidence(tmp_path, tamper):
+    store, ledger, issue, receipt, binding, coordinates, old_diff, new_diff = _escalated_rearm_case(
+        tmp_path, legacy=tamper == "legacy_key",
+    )
+    if tamper == "proof":
+        binding = {**binding, "proof_id": "c" * 64}
+    elif tamper == "diff":
+        binding = {**binding, "diff_hash": "c" * 64}
+    elif tamper == "generation":
+        binding = {**binding, "generation": binding["generation"] + 1}
+    elif tamper == "time":
+        binding = {**binding, "completed_at": "2099-01-01T00:00:00Z"}
+    elif tamper == "role":
+        path = store._path(issue)
+        state = json.loads(path.read_text())
+        state["failure_receipts"][receipt]["role"] = "reviewer"
+        path.write_text(json.dumps(state), encoding="utf-8")
+    before = store._path(issue).read_bytes()
+    calls = []
+    with pytest.raises((RoutingConfigError, EscalationTechnicalBlockedError)):
+        store.claim_fresh_reviewer_authorization(
+            issue, new_diff, validated_claim=lambda: calls.append(True),
+            validated_escalated_rearm=lambda _previous: binding,
+            legacy_escalation_receipt="c" * 64 if tamper == "legacy_key" else None,
+        )
+    assert calls == []
+    assert store._path(issue).read_bytes() == before
+
+
+def test_legacy_escalation_cli_rearm_validates_historical_base_and_new_head(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, receipt, binding, coordinates, old_diff, _ = _escalated_rearm_case(tmp_path, legacy=True)
+    old_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True,
+                              capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "checkout", "-qb", "new-base", coordinates["base"]], cwd=tmp_path, check=True)
+    (tmp_path / "base-advance.txt").write_text("new base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base-advance.txt"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "advanced base"], cwd=tmp_path, check=True)
+    new_base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True,
+                              capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "checkout", "--detach", old_head], cwd=tmp_path, check=True)
+    new_diff = review_diff_hash(git_diff(tmp_path, new_base))
+    args = ["claim-review", "--host", "claude", "--git-diff", "--issue", issue,
+            "--root", str(tmp_path), "--base", new_base,
+            "--repository", coordinates["root"], "--claim-attempt-token", "b" * 64]
+    before = store._path(issue).read_bytes()
+    with pytest.raises(SystemExit):
+        main(args)
+    assert store._path(issue).read_bytes() == before
+    capsys.readouterr()
+    main([*args, "--legacy-escalation-receipt", receipt])
+    claim = json.loads(capsys.readouterr().out)
+    assert claim["should_run"] is True and claim["diff_hash"] == new_diff
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
+    assert audit["blocking_proof"] == binding
+    assert ledger.validated_terminal_proof_binding(issue, old_diff, coordinates=coordinates)["proof_id"] == receipt
+    assert json.loads((ledger.directory / new_diff).read_text())["coordinates"] == {
+        "root": coordinates["root"], "base": new_base,
+    }
+
+
+def test_escalated_rearm_competing_diff_claims_reserve_at_most_one_slot(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, _, issue, _, binding, _, _, new_diff = _escalated_rearm_case(tmp_path)
+    def request(diff):
+        try:
+            return store.claim_fresh_reviewer_authorization(
+                issue, diff, validated_claim=lambda: _executable_review_claim(diff),
+                validated_escalated_rearm=lambda previous: binding,
+            ).diff_hash
+        except EscalationTechnicalBlockedError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(request, [new_diff, "c" * 64]))
+    assert sum(result is not None for result in results) == 1
+    audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"]
+    assert len(audit) == 1 and audit[0]["new_diff_hash"] in results
+
+
+@pytest.mark.parametrize("field,replacement", [
+    ("escalation_receipt", "c" * 64), ("legacy_attested", True),
+    ("terminal_proof_id", "c" * 64), ("terminal_quality", "mergeable"),
+])
+def test_escalated_rearm_persisted_audit_fails_closed_on_tamper(tmp_path, field, replacement):
+    store, _, issue, _, binding, _, _, new_diff = _escalated_rearm_case(tmp_path)
+    store.claim_fresh_reviewer_authorization(
+        issue, new_diff, validated_claim=lambda: _executable_review_claim(new_diff),
+        validated_escalated_rearm=lambda previous: binding,
+    )
+    path = store._path(issue)
+    raw = json.loads(path.read_text())
+    raw["technical_remediation_audit"][-1]["review_rearm_audit"][0][field] = replacement
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(RoutingConfigError):
+        store.status(issue)

@@ -1738,3 +1738,46 @@ context. Ensure the independent subagent exists before claiming: a later refusal
 at planning leaves the claim in place. Claims, immutable diff, independent review and
 receipt checks still apply. Remove only the pin to restore the prior routing policy;
 this rollback does not authorize an invocation of any other model.
+
+### Technical reviewer rearm after a deterministic escalation
+
+A consumed technical remediation route normally permits only one current reviewer
+claim (and the existing bounded rearm cases). A terminal blocked proof followed by
+an authenticated `review_blocking_after_fix` tier escalation can now authorize one
+replacement review of a different exact Git diff. The escalation receipt records
+the canonical blocked proof binding, including repository, historical root/base,
+diff, proof ID, claim digest, generation and completion timestamp. The reviewer
+claim verifies the old immutable proof independently of the current Git claim and
+requires the corresponding escalation to remain current for the stopped role. The
+proof must be terminal after the technical review reservation, with the escalation
+after the completion. All checks occur under the issue lock (`escalation.py::
+record_failure`, `_escalated_rearm_matches`, `claim_fresh_reviewer_authorization`).
+No new credit, route
+provider override, implementation permission, campaign restart or merge authority
+is created. A second rearm is refused; duplicate completed claims remain no-ops
+(`escalation.py::claim_fresh_reviewer_authorization`).
+
+For the historical format only, where an escalation receipt was keyed by the exact
+64-hex proof ID but did not yet store its proof binding, a maintainer may explicitly
+attest it when claiming the corrected diff:
+
+```
+foundry routing claim-review --host claude --issue <ISSUE> --git-diff \\
+  --root <WORKTREE> --base <CURRENT_BASE_SHA> --claim-attempt-token <PRIVATE_TOKEN> \\
+  --legacy-escalation-receipt <HISTORICAL_BLOCKED_PROOF_ID>
+```
+
+This is not a failure retry, an acceptance waiver or a bypass for an unknown
+receipt. The tool reads the actual historical review ledger and proof; the explicit
+receipt must have the exact proof ID, matching role, current escalation counters,
+and correct chronology. Its historical root must match the current worktree; a
+legitimate base change is checked separately. It appends an audited rearm binding
+without rewriting the old receipt or proof. If those facts cannot be verified,
+the reviewer claim fails closed and the maintainer must diagnose the blocker.
+Normal reviewer routing and merge/CI gates remain unchanged. Sources:
+`routing.py::validate_escalated_rearm`, `escalation.py::_normalize_state`,
+`escalation.py::claim_fresh_reviewer_authorization`. The procedure was exercised
+on a disposable Git fixture by `tests/test_escalation.py::
+test_legacy_escalation_cli_rearm_validates_historical_base_and_new_head`. R5:
+updated for this specific claim and receipt protocol; no changes to route floors,
+credit policy, PR approval, merge or deployment procedures.

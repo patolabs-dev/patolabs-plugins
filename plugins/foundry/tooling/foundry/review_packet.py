@@ -34,9 +34,72 @@ def _load(path):
     return json.loads(data.decode("utf-8"))
 
 
+def _companion_coordinates(companion, *, tr, repo, reviewed_head):
+    """Resolve the explicitly requested companion against an active canonical binding."""
+    from foundry import registry
+    if not isinstance(companion, dict) or set(companion) != {
+        "repository", "project", "pr", "head", "base",
+    }:
+        raise RoutingConfigError("complete companion QA coordinates required")
+    requested = companion["repository"]
+    if not isinstance(requested, str) or not re.fullmatch(
+        r"github\.com/[a-z0-9_.-]+/[a-z0-9_.-]+", requested,
+    ):
+        raise RoutingConfigError("canonical companion repository required")
+    if (not isinstance(companion["project"], str)
+            or not re.fullmatch(r"[A-Z][A-Z0-9]*", companion["project"])
+            or type(companion["pr"]) is not int or companion["pr"] < 1
+            or any(not isinstance(companion[k], str)
+                   or not re.fullmatch(r"[0-9a-f]{40}", companion[k]) for k in ("head", "base"))):
+        raise RoutingConfigError("invalid companion QA coordinates")
+    try:
+        canonical = registry.canonical_repository_identity(requested)
+        reviewed = registry.canonical_repository_identity(repo)
+        if canonical != requested or canonical == reviewed or not reviewed.startswith("github.com/"):
+            raise ValueError()
+        binding = registry.resolve_canonical_repository(tr.name, canonical)
+        if binding.key != companion["project"] or binding.extra.get("canonical_repo") != canonical:
+            raise ValueError()
+    except (Exception, SystemExit):
+        raise RoutingConfigError("companion repository not uniquely registered for project") from None
+    return dict(repo=canonical.removeprefix("github.com/"), pr_number=companion["pr"],
+                head=companion["head"], base=companion["base"],
+                reviewed_repo=reviewed.removeprefix("github.com/"), reviewed_head=reviewed_head)
+
+
+def _observe_companion(ch, coordinates):
+    """Read the fixed provider port and export only its normalized observation."""
+    from foundry.codehosts.paired_qa import JOB, MODES, PIN, WORKFLOW
+    try:
+        observation = ch.observe_paired_qa(**coordinates)
+    except (Exception, SystemExit):
+        # Do not expose private provider messages, source files, or job logs.
+        raise RoutingConfigError("verified companion QA observation unavailable") from None
+    expected = {
+        "provider": "github-actions", "repository": "github.com/" + coordinates["repo"],
+        "pr": coordinates["pr_number"], "head": coordinates["head"],
+        "base": coordinates["base"],
+        "reviewed_repository": "github.com/" + coordinates["reviewed_repo"],
+        "reviewed_head": coordinates["reviewed_head"], "pin_path": PIN,
+        "workflow_path": WORKFLOW, "job": JOB, "status": "completed",
+        "conclusion": "success", "verified_modes": list(MODES),
+    }
+    identifiers = ("workflow_id", "run_id", "run_attempt", "job_id", "check_id")
+    digests = ("pin_sha256", "workflow_sha256")
+    if (not isinstance(observation, dict)
+            or set(observation) != set(expected) | set(identifiers) | set(digests)
+            or any(observation.get(key) != value for key, value in expected.items())
+            or any(type(observation.get(key)) is not int or observation[key] < 1 for key in identifiers)
+            or any(not isinstance(observation.get(key), str)
+                   or not re.fullmatch(r"[0-9a-f]{64}", observation[key]) for key in digests)):
+        raise RoutingConfigError("invalid companion QA observation")
+    return observation
+
+
 def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
                           output_dir, adr_ids=(), declarations_file=None,
-                          previous_head=None, tracker_port=None, codehost_port=None, deduplicator=None):
+                          previous_head=None, companion=None, tracker_port=None, codehost_port=None,
+                          deduplicator=None):
     """Emit no capability until both PR observations and active Git claim agree.
 
     Caller declarations are stored as data only, never interpolated into the send
@@ -159,6 +222,12 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
         "ci_expected": ci_expected,
         "interpretation": "observations only; not a merge verdict",
     }
+    companion_observation = None
+    if companion is not None:
+        companion_coordinates = _companion_coordinates(
+            companion, tr=tr, repo=repo, reviewed_head=pr.sha,
+        )
+        companion_observation = _observe_companion(ch, companion_coordinates)
     files = {
         "issue.json": encoded(issue.to_dict()),
         "acceptance.json": encoded({"criteria": criteria, "ac_digest": acceptance_digest(criteria)}),
@@ -170,6 +239,16 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
                                                    "verified_by_tool": False,
                                                    "data": declarations}),
     }
+    if companion_observation is not None:
+        files["companion-ci.json"] = encoded({
+            "schema": "foundry.companion-ci.v1",
+            "provenance": "provider_read", "verified_by_tool": True,
+            "project": companion["project"],
+            "observed_at": datetime.datetime.now(datetime.timezone.utc)
+            .strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "observation": companion_observation,
+            "interpretation": "exact paired-QA observation only; no merge authority",
+        })
     for index, adr in enumerate(selected, 1):
         files[f"adr-{index}.json"] = encoded(adr.to_dict())
     destination = Path(output_dir).absolute()
@@ -177,6 +256,13 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
         raise RoutingConfigError("packet destination must be new")
     # Reobserve immutable PR coordinates after slow provider reads, then check the
     # current owner/HEAD/diff with the existing ledger verifier before publication.
+    if companion_observation is not None:
+        final_coordinates = _companion_coordinates(
+            companion, tr=tr, repo=repo, reviewed_head=pr.sha,
+        )
+        if (final_coordinates != companion_coordinates or
+                _observe_companion(ch, final_coordinates) != companion_observation):
+            raise RoutingConfigError("companion QA evidence changed before publication")
     final_pr = verify_pr()
     if (final_pr.url, final_pr.head, final_pr.base) != (pr.url, pr.head, pr.base):
         raise RoutingConfigError("PR identity changed")
@@ -214,6 +300,10 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
         f"Exact verifier coordinates: {_json(private_coordinates)}"
         "Read manifest.json, issue.json, acceptance.json, pr.json, ci.json and adr-index.json; "
         "load every selected_adrs file listed by the manifest.\n"
+        + ("Read companion-ci.json: provider-read observation of the exact paired QA "
+           "commits, workflow, run, job and verified modes, not a merge verdict.\n"
+           if companion_observation is not None else "")
+        +
         "Constraints:\nLoad the Foundry review-pr skill and project AGENTS.md/CLAUDE.md. "
         "Read the diff only through routing read-review with the four exact coordinates above. "
         + partial +

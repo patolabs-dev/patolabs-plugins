@@ -108,7 +108,7 @@ _LEDGER_OPTIONAL_KEYS = {
 _COORDINATOR_AUDIT_KEYS = {"at", "role", "from_tier", "to_tier", "reason"}
 _FAILURE_RECEIPT_KEYS = {"role", "kind", "current_tier", "decision"}
 # PLP-326: observed UTC time of an escalated decision; absent from older receipts.
-_FAILURE_RECEIPT_OPTIONAL_KEYS = {"decided_at"}
+_FAILURE_RECEIPT_OPTIONAL_KEYS = {"decided_at", "blocking_proof"}
 _DECISION_REQUIRED_KEYS = {
     "issue_id", "role", "action", "initial_tier", "final_tier",
     "issue_escalations", "role_escalations", "deterministic_failures",
@@ -187,6 +187,9 @@ _TECHNICAL_REVIEW_REARM_AUDIT_KEYS = (
     _LEGACY_TECHNICAL_REVIEW_REARM_AUDIT_KEYS
     | {"terminal_completed_at", "terminal_quality", "repair_kind"}
 )
+_ESCALATED_REARM_AUDIT_KEYS = _TECHNICAL_REVIEW_REARM_AUDIT_KEYS | {
+    "escalation_receipt", "blocking_proof", "legacy_attested",
+}
 _TECHNICAL_REVIEW_REARM_BINDING_KEYS = {
     "proof_id", "completed_at", "quality", "all_pass",
 }
@@ -982,9 +985,8 @@ def _normalize_blocking_proof(value: object, issue_id: str) -> dict:
         not isinstance(value, dict)
         or not _BLOCKING_PROOF_KEYS.issubset(value)
         or not set(value).issubset(_BLOCKING_PROOF_KEYS | _BLOCKING_PROOF_OPTIONAL_KEYS)
-        or _DIGEST.fullmatch(value.get("proof_id", "")) is None
-        or _DIGEST.fullmatch(value.get("diff_hash", "")) is None
-        or _DIGEST.fullmatch(value.get("claim_digest", "")) is None
+        or any(not isinstance(value.get(key), str) or _DIGEST.fullmatch(value[key]) is None
+               for key in ("proof_id", "diff_hash", "claim_digest"))
         or type(value.get("generation")) is not int or value["generation"] < 1
         or _utc_timestamp(value.get("completed_at")) is None
         or value.get("quality") != "blocked" or value.get("all_pass") is not False
@@ -1842,6 +1844,13 @@ class EscalationStore:
             }
             if "decided_at" in receipt:
                 failure_receipts[idempotency_key]["decided_at"] = decided_at
+            if "blocking_proof" in receipt:
+                proof = _normalize_blocking_proof(receipt["blocking_proof"], issue_id)
+                if (kind != "review_blocking_after_fix" or decision.action != "escalated"
+                        or decided_at is None or "repository" not in proof
+                        or _utc_timestamp(proof["completed_at"]) > _utc_timestamp(decided_at)):
+                    raise _invalid_ledger(issue_id)
+                failure_receipts[idempotency_key]["blocking_proof"] = proof
 
         campaign_receipts_raw = raw.get("campaign_review_retry_receipts", {})
         if (not isinstance(campaign_receipts_raw, dict)
@@ -2111,7 +2120,8 @@ class EscalationStore:
                 )
                 current_rearm = (
                     isinstance(rearm, dict)
-                    and set(rearm) == _TECHNICAL_REVIEW_REARM_AUDIT_KEYS
+                    and set(rearm) in (_TECHNICAL_REVIEW_REARM_AUDIT_KEYS,
+                                       _ESCALATED_REARM_AUDIT_KEYS)
                 )
                 terminal_completed_at = (
                     _utc_timestamp(rearm.get("terminal_completed_at"))
@@ -2149,6 +2159,7 @@ class EscalationStore:
                                 "mergeable_terminal_rearm",
                                 "terminal_before_binding_reconciliation",
                                 "credited_correction_blocked_rearm",
+                                "escalated_blocking_rearm",
                             }
                             or (
                                 rearm.get("code")
@@ -2174,6 +2185,29 @@ class EscalationStore:
                         )
                     )
                 ):
+                    raise _invalid_ledger(issue_id)
+                if rearm.get("repair_kind") == "escalated_blocking_rearm":
+                    if (set(rearm) != _ESCALATED_REARM_AUDIT_KEYS
+                            or type(rearm.get("legacy_attested")) is not bool):
+                        raise _invalid_ledger(issue_id)
+                    proof = _normalize_blocking_proof(rearm["blocking_proof"], issue_id)
+                    if (not isinstance(rearm["escalation_receipt"], str)
+                            or _FAILURE_IDEMPOTENCY.fullmatch(rearm["escalation_receipt"]) is None):
+                        raise _invalid_ledger(issue_id)
+                    receipt = failure_receipts.get(rearm["escalation_receipt"])
+                    if (not self._escalated_rearm_matches(
+                            receipt, event["role"], rearm["previous_diff_hash"],
+                            rearm["previous_claimed_at"], proof)
+                            or proof["proof_id"] != rearm["terminal_proof_id"]
+                            or proof["completed_at"] != rearm["terminal_completed_at"]
+                            or rearm["terminal_quality"] != "blocked"
+                            or _utc_timestamp(receipt["decided_at"]) >= _utc_timestamp(rearm["rearmed_at"])
+                            or (rearm["legacy_attested"] and (
+                                "blocking_proof" in receipt
+                                or rearm["escalation_receipt"] != proof["proof_id"]))
+                            or (not rearm["legacy_attested"] and receipt.get("blocking_proof") != proof)):
+                        raise _invalid_ledger(issue_id)
+                elif set(rearm) == _ESCALATED_REARM_AUDIT_KEYS:
                     raise _invalid_ledger(issue_id)
             if (
                 event_time is None
@@ -3786,6 +3820,32 @@ class EscalationStore:
             raise EscalationTechnicalBlockedError(f"{issue_id} {messages[result]}")
         return result
 
+    @staticmethod
+    def _escalated_rearm_matches(receipt, role, previous_diff, claimed_at, proof):
+        """Immutable receipt and historical proof must describe the same transition."""
+        if not isinstance(receipt, dict) or not isinstance(proof, dict):
+            return False
+        decision = receipt.get("decision", {})
+        started = _utc_timestamp(claimed_at)
+        completed = _utc_timestamp(proof.get("completed_at"))
+        decided = _utc_timestamp(receipt.get("decided_at"))
+        return (
+            receipt.get("role") == role
+            and receipt.get("kind") == "review_blocking_after_fix"
+            and decision.get("action") == "escalated"
+            and decision.get("role") == role
+            and decision.get("signal") == "review_blocking_after_fix"
+            and decision.get("human_required") is False
+            and decision.get("initial_tier") in LEVELS
+            and decision.get("final_tier") in LEVELS
+            and LEVELS.index(decision["final_tier"]) == LEVELS.index(decision["initial_tier"]) + 1
+            and proof.get("diff_hash") == previous_diff
+            and proof.get("quality") == "blocked" and proof.get("all_pass") is False
+            and "repository" in proof
+            and started is not None and completed is not None and decided is not None
+            and started <= completed <= decided
+        )
+
     def claim_fresh_reviewer_authorization(
         self,
         issue_id: str,
@@ -3793,6 +3853,8 @@ class EscalationStore:
         *,
         validated_claim: Callable[[], object],
         validated_rearm: Callable[[str], object | None] | None = None,
+        validated_escalated_rearm: Callable[[str], object | None] | None = None,
+        legacy_escalation_receipt: str | None = None,
         validated_credited_rearm: (
             Callable[[str, Mapping[str, object]], object | None] | None
         ) = None,
@@ -3805,7 +3867,10 @@ class EscalationStore:
         that authorization is persisted.  A rejected callback therefore cannot bind
         ``review_diff_hash``; a competing hash cannot create a review claim.  A
         distinct second diff is possible exactly once, only after a callback has
-        verified the terminal structured proof of the first claim.  The separate
+        verified the terminal structured proof of the first claim. A proof-bound
+        deterministic tier escalation may also permit that one rearm, using
+        ``validated_escalated_rearm``; old exact proof-ID receipts require the
+        explicit legacy attestation and are never rewritten. The separate
         ``validated_credited_rearm`` callback receives the exact already-claimed
         PAT-22 generation-9 blocked-proof binding; it is never used for generic
         mergeable rearm.  A
@@ -3833,9 +3898,18 @@ class EscalationStore:
             raise RoutingConfigError(
                 "réarm de correction créditée : validation atomique requise."
             )
+        if validated_escalated_rearm is not None and not callable(validated_escalated_rearm):
+            raise RoutingConfigError("réarm escaladé : validation atomique requise.")
+        if legacy_escalation_receipt is not None and (
+                not isinstance(legacy_escalation_receipt, str)
+                or _DIGEST.fullmatch(legacy_escalation_receipt) is None
+                or validated_escalated_rearm is None):
+            raise RoutingConfigError("réarm historique : preuve exacte et attestation requises.")
         try:
             os.lstat(self._path(issue_id))
         except FileNotFoundError:
+            if legacy_escalation_receipt is not None:
+                raise RoutingConfigError("réarm historique : aucun état d'escalade.")
             return validated_claim()
         except OSError as exc:
             raise RoutingConfigError(
@@ -3893,12 +3967,52 @@ class EscalationStore:
                 return "technical_reviewer_rearm_consumed", False
             previous_claimed_at = technical_event["review_claimed_at"]
             credited = self._claimed_credited_correction_source(state, technical_event)
+            # Escalation has no human remediation credit. Only one exact, current
+            # deterministic escalation receipt can authorize the replacement review.
+            # For historical receipts without proof binding, the caller must explicitly
+            # attest the proof-id receipt; the immutable terminal proof is re-read.
+            escalated_source = None
+            if validated_escalated_rearm is not None:
+                candidates = [
+                    (key, receipt) for key, receipt in state["failure_receipts"].items()
+                    if receipt.get("kind") == "review_blocking_after_fix"
+                    and receipt.get("role") == technical_event["role"]
+                    and receipt["decision"].get("action") == "escalated"
+                    and (receipt.get("blocking_proof", {}).get("diff_hash") == claimed_diff
+                         or (legacy_escalation_receipt == key and "blocking_proof" not in receipt))
+                ]
+                if candidates:
+                    proof = _normalize_blocking_proof(validated_escalated_rearm(claimed_diff), issue_id)
+                    role_state = self._role_state_view(state, technical_event["role"])
+                    matching = [
+                        (key, receipt) for key, receipt in candidates
+                        if self._escalated_rearm_matches(receipt, technical_event["role"],
+                                                       claimed_diff, previous_claimed_at, proof)
+                        and receipt["decision"]["issue_escalations"] == state["total_escalations"]
+                        and receipt["decision"]["role_escalations"] == role_state["escalations"]
+                        and receipt["decision"]["deterministic_failures"] == role_state["deterministic_failures"]
+                        and receipt["decision"]["final_tier"] == role_state["minimum_tier"]
+                        and (receipt.get("blocking_proof") == proof
+                             or ("blocking_proof" not in receipt and key == proof["proof_id"]
+                                 and key == legacy_escalation_receipt))
+                    ]
+                    if len(matching) == 1:
+                        key, receipt = matching[0]
+                        escalated_source = {"escalation_receipt": key, "blocking_proof": proof,
+                                            "legacy_attested": "blocking_proof" not in receipt}
+            if legacy_escalation_receipt is not None and (
+                    escalated_source is None or not escalated_source["legacy_attested"]
+                    or escalated_source["escalation_receipt"] != legacy_escalation_receipt):
+                return "technical_reviewer_terminal_proof_required", False
             historical_pat22 = (
                 issue_id == "PAT-22"
                 and technical_event["halt_generation"] == 9
                 and credited is not None
             )
-            if historical_pat22 and validated_credited_rearm is not None:
+            if escalated_source is not None:
+                binding = {key: escalated_source["blocking_proof"][key]
+                           for key in _TECHNICAL_REVIEW_REARM_BINDING_KEYS}
+            elif historical_pat22 and validated_credited_rearm is not None:
                 binding = validated_credited_rearm(claimed_diff, credited[1])
             elif validated_rearm is not None:
                 binding = validated_rearm(claimed_diff)
@@ -3931,12 +4045,15 @@ class EscalationStore:
                 and credited[1]["diff_hash"] == claimed_diff
                 and credited[1]["completed_at"] == binding["completed_at"]
             )
-            if not polluted and not mergeable and not credited_blocked:
+            if not polluted and not mergeable and not credited_blocked and escalated_source is None:
                 return "technical_reviewer_terminal_proof_required", False
             claim = validated_claim()
             if not claim_reserves_slot(claim):
                 return ("validated", claim), False
             rearmed_at = self._next_audit_timestamp(state)
+            if escalated_source is not None:
+                rearmed_at = _timestamp_after(rearmed_at, state["failure_receipts"][
+                    escalated_source["escalation_receipt"]]["decided_at"])
             technical_event["review_diff_hash"] = diff_hash
             technical_event["review_claimed_at"] = rearmed_at
             rearm_audit.append({
@@ -3952,8 +4069,10 @@ class EscalationStore:
                 "repair_kind": (
                     "terminal_before_binding_reconciliation"
                     if polluted else "mergeable_terminal_rearm"
-                    if mergeable else "credited_correction_blocked_rearm"
+                    if mergeable else "escalated_blocking_rearm"
+                    if escalated_source is not None else "credited_correction_blocked_rearm"
                 ),
+                **(escalated_source or {}),
                 "new_diff_hash": diff_hash,
                 "rearmed_at": rearmed_at,
             })
@@ -4392,6 +4511,7 @@ class EscalationStore:
                     ),
                 ), False
 
+            escalation_proof = None
             def remembered(decision: EscalationDecision, changed: bool):
                 if receipt_key is None:
                     return decision, changed
@@ -4404,8 +4524,13 @@ class EscalationStore:
                     "decision": decision.to_dict(),
                 }
                 if decision.action == "escalated":
-                    # Audit time only: no routing or escalation decision reads it (PLP-326).
-                    state["failure_receipts"][receipt_key]["decided_at"] = _now_utc()
+                    # PLP-326 originally introduced this as audit time; proof-bound
+                    # technical rearm now checks its chronology, never its duration.
+                    state["failure_receipts"][receipt_key]["decided_at"] = (
+                        _timestamp_after(escalation_proof["completed_at"])
+                        if escalation_proof is not None else _now_utc())
+                    if escalation_proof is not None:
+                        state["failure_receipts"][receipt_key]["blocking_proof"] = escalation_proof
                 return decision, True
 
             role_state = self._role_state_view(state, role)
@@ -4514,6 +4639,24 @@ class EscalationStore:
                 "Correction de review à nouveau bloquée."
                 if immediate else "Deux échecs déterministes atteints pour ce rôle."
             )
+            if kind == "review_blocking_after_fix" and validated_blocking_proof is not None:
+                escalation_proof = _normalize_blocking_proof(validated_blocking_proof(), issue_id)
+                if "repository" not in escalation_proof:
+                    raise RoutingConfigError("preuve bloquante escaladée : dépôt exact requis.")
+                technical = self._technical_remediation_event(state)
+                if technical is not None and (
+                        technical["role"] != role
+                        or technical["route_consumed_at"] is None
+                        or technical["review_diff_hash"] != escalation_proof["diff_hash"]
+                        or _utc_timestamp(technical["review_claimed_at"]) is None
+                        or _utc_timestamp(escalation_proof["completed_at"]) < _utc_timestamp(technical["review_claimed_at"])):
+                    raise RoutingConfigError("preuve escaladée : route technique ou diff historique différent.")
+                if any(
+                    entry.get("blocking_proof", {}).get("proof_id") == escalation_proof["proof_id"]
+                    or key == escalation_proof["proof_id"]
+                    for key, entry in state["failure_receipts"].items()
+                ):
+                    raise RoutingConfigError("preuve escaladée déjà enregistrée.")
             return remembered(self._escalate(
                 state, role, role_state, current, LEVELS[index + 1], kind, reason,
             ), True)

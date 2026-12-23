@@ -106,6 +106,14 @@ class GitHubCodeHost(CodeHost):
                            state=d.get("state", "closed" if d["merged"] else "open"),
                            body=d.get("body"))
 
+    def _paired_qa_job_log(self, repo, job_id):
+        from foundry.codehosts.paired_qa import read_job_log
+        return read_job_log(self, repo, job_id)
+
+    def observe_paired_qa(self, **coordinates):
+        from foundry.codehosts.paired_qa import observe
+        return observe(self, **coordinates)
+
     _PER_PAGE = 100
 
     def _check_run_records(self, endpoint) -> list[dict]:

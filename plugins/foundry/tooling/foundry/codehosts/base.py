@@ -53,6 +53,11 @@ class CodeHost(ABC):
         visible yet (e.g. a queued check-suite right after a push). Guards the no-CI
         waiver: --allow-no-ci must not slip through the post-push window."""
 
+    def observe_paired_qa(self, *, repo: str, pr_number: int, head: str,
+                          base: str, reviewed_repo: str, reviewed_head: str) -> dict:
+        """Read one bounded native paired-QA observation, never infer a merge verdict."""
+        raise NotImplementedError("paired QA observation unavailable")
+
     @abstractmethod
     def merge_pr(self, repo: str, number: int, method: str = "squash",
                  sha: str | None = None) -> PullRequest:

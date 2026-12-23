@@ -129,6 +129,14 @@ The provenance, bounds, file permissions and error output are documented in
 `docs/review-packet.md`. Packet generation makes no tracker or PR writes and grants no
 authority to bypass the independent review or the merge gates.
 
+For a ticket requiring the PLP-434 paired QA observation, use the five exact
+`--companion-*` coordinates documented in `docs/review-packet.md`. A successful
+packet contains private provider-read `companion-ci.json`, with both target mode
+results and exact companion/subject commits, workflow, run and job. The reviewer
+must inspect that observation when listed in the manifest, not infer paired QA
+from coordinator declarations. This evidence does not authorize merge or replace
+any existing gate.
+
 Partial review (PAT-ADR-0022; rule R9 of the repository's contract where it carries it,
 and `foundry:merge-pr`). On every pull request, the review that follows the correction of
 the non-blocking remarks of a validated round (every criterion `pass` and quality
