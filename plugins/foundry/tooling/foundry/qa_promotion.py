@@ -77,6 +77,9 @@ class QAPromotionHttpClient:
     def abandon(self, *, project, command_id, payload):
         return self._request(project, command_id, "abandon", payload)
 
+    def confirm_merge(self, *, project, command_id, payload):
+        return self._request(project, command_id, "confirm-merge", payload)
+
     def observe_merge(self, *, project, command_id, payload):
         return self._request(project, command_id, "observe-merge", payload)
 

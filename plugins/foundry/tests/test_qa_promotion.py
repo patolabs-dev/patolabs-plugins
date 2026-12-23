@@ -44,6 +44,13 @@ class FixtureAdmission:
                              "dispatch_authority": True, "deadline_ms": int(time.time() * 1000) + 60_000}
         return self.arm_response
 
+    def confirm_merge(self, **request):
+        self.events.append("confirm-merge")
+        assert request["payload"]["merge_commit_sha"] == RESULT
+        if self.mode == "disagreement":
+            return None
+        return {**self.arm_response, "dispatch_authority": False, "merge_result_sha": RESULT}
+
     def status(self, **request):
         self.events.append("status")
         assert request["reservation_id"] == self.cas["id"]
@@ -144,6 +151,11 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
         )
         recovered._codehost_coordinates = runner._codehost_coordinates
         if mode == "lost_merge":
+            promotion.mode = "disagreement"
+            with pytest.raises(CampaignRevalidationError, match="dispatch_unknown"):
+                recovered.merge_issue(envelope, engage=None)
+            assert len(journal) == 1 and events.count("arm") == 1
+            promotion.mode = "ok"
             recovered.merge_issue(envelope, engage=None)
             assert len(journal) == 1
         else:
@@ -636,6 +648,7 @@ def test_native_provider_start_and_restart_reach_parent_proof_boundary(tmp_path,
     monkeypatch.setattr(client, "reserve", admission.reserve)
     monkeypatch.setattr(client, "arm", admission.arm)
     monkeypatch.setattr(client, "status", admission.status)
+    monkeypatch.setattr(client, "confirm_merge", admission.confirm_merge)
     provider, command, authorization = native_provider(packet, monkeypatch, client)
     result = provider.launch(command, authorization, effect_id=command.id,
                              heartbeat=lambda: command, reconcile_capacity=lambda _: None)

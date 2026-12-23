@@ -166,7 +166,9 @@ proof of the unmodified remote branch.
 ### Joint native worker qualification with DEVHUB-235
 
 The historical conditional single-child run below is **superseded for the joint
-qualification** by the versioned DevHub #195 fixture `scripts/qa/plp434/`.
+qualification** by the versioned native worker in this repository
+`tooling/qa/plp434/paired_worker_native.py`, with `tests/qa_native_fixture.py` and
+`tests/test_qa_native_wave_pair.py`; DevHub #195 supplies the HTTP/PG harness.
 The maintainer clarified that only promotions on the same target must wait;
 independent targets remain parallel. The fixture runs two native Epics, each
 with two ordered waves, through `CommandWorker`, the real DevHub command HTTP
@@ -176,7 +178,7 @@ It exercises a lost child merge response, recovery of the original dispatch,
 a shared-target busy intent and a distinct-target completion while A is still
 interrupted. Every child has its exact independent target receipt, and the
 cockpit reads four verified receipts against the two completed native commands.
-The reproducible runner lives in DevHub and pins this Foundry checkout.
+The reproducible runner lives in DevHub and pins this public Foundry checkout. Its dedicated CI job executes both native target cases on fresh owned PostgreSQL databases, without forwarding CI/DB credentials into the isolated synthetic worker or observer.
 
 A native named human pause is distinct from a technical QA promotion wait.
 While the exact consumed named resume is still active, a scoped QA worker
@@ -189,11 +191,17 @@ ordinary lifecycle gates. This composition is explicitly isolated QA only;
 no provider/model, real codehost, production target or deployment is qualified.
 
 The native synthetic merge adapter is per-call rather than process-global;
-independent observation must agree with the stored exact squash result when
-available. A late observation reconciles an already-armed immutable fact,
+independent observation and the worker’s durably recorded squash result both
+must agree before the DevHub gate can release a lane. The worker confirmation is
+a dispatch-bound fact only, including after deadline; if contact is lost it can
+reconcile the same exact PR and submit the same fact, never dispatch again.
+An expired armed reservation without an independent observation is displayed as
+unknown and still holds its lane. The maintainer chose audited same-service key
+rotation recovery only for reservations with certain server-proven absence of
+dispatch, never for armed or ambiguous reservations. A late observation reconciles an already-armed immutable fact,
 never a new dispatch; the DevHub lot reports late reconciliation as partial.
 
-### Historical conditional single-child evidence
+### Historical conditional single-child evidence (archived, not current qualification)
 
 23 December 2026 CET: both final paired integration runs passed the complete
 DevHub named recipe test, including real native `provider.launch/resume`,

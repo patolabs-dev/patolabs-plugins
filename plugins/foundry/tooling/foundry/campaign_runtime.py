@@ -1465,6 +1465,17 @@ class FoundryPrimitiveRunner:
         except (CampaignRevalidationError, RoutingConfigError):
             return persist(None)
 
+    def _confirm_qa_merge_result(self, envelope, result_sha):
+        """Record worker fact durably before corroboration; never re-dispatch."""
+        self.receipts.record_qa_merge_result(envelope, result_sha, attempt_id=self.attempt_id)
+        record = self.receipts.qa_coordinate(envelope.effect_id)
+        response = self.qa_promotion.confirm_merge(project=envelope.project, command_id=envelope.command_id,
+            payload={"reservation_id": record["cas"]["id"], "dispatch_id": record["armed"]["dispatch_id"],
+                     "request_id": record["payload"]["request_id"], "merge_commit_sha": result_sha})
+        reconcile_status(response, record)
+        if response.get("merge_result_sha") != result_sha:
+            raise CampaignRevalidationError("qa_promotion_merge_consensus_unavailable")
+
     def merge_issue(
         self, envelope: EffectEnvelope, *,
         engage: Callable[[], None] | None = None,
@@ -1504,7 +1515,7 @@ class FoundryPrimitiveRunner:
                 result_sha = getattr(pr, "merge_sha", None)
                 if not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None:
                     return None
-                self.receipts.record_qa_merge_result(envelope, result_sha, attempt_id=self.attempt_id)
+                self._confirm_qa_merge_result(envelope, result_sha)
             receipt = self._receipt(
                 envelope, "completed", [envelope.effect_id, pr.number, result_sha, "reconciled"],
             )
@@ -1631,7 +1642,7 @@ class FoundryPrimitiveRunner:
                     or _SHA.fullmatch(observed_pr.merge_sha) is None):
                 return None
             result_sha = observed_pr.merge_sha
-            self.receipts.record_qa_merge_result(envelope, result_sha, attempt_id=self.attempt_id)
+            self._confirm_qa_merge_result(envelope, result_sha)
         receipt = self._receipt(
             envelope, "completed", [envelope.effect_id, pr.number, result_sha],
         )
