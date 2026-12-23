@@ -15,8 +15,10 @@ These are references to the [existing upgrade procedure](migration-1.0.0.md#offi
 | Claude Code | `/plugin marketplace update patolabs`; `/plugin update foundry@patolabs`; `/reload-plugins`; `/foundry:configure`; `/foundry:doctor` |
 | Codex | `codex plugin marketplace upgrade patolabs`; `codex plugin remove foundry@patolabs`; `codex plugin add foundry@patolabs`; `$foundry:configure`; `$foundry:doctor` |
 
+Update Claude Code and Codex together when they share the Foundry data directory. The PLP-435 state format is additive: prior ledgers remain readable without rewriting them, but older binaries that do not accept the new receipt/audit keys fail closed on a ledger containing those keys. See the [technical rearm protocol](model-routing.md#technical-reviewer-rearm-after-a-deterministic-escalation-plp-435). This compatibility restriction is derived from the documented validation; a downgrade to 2.15.1 has not been exercised.
+
 After an authorized host update, verify `2.16.0` using [loaded-version evidence](migration-1.0.0.md#verify-the-version-actually-loaded). Follow the read-only verification step in the [release skill](../skills/release/SKILL.md#9-loaded-version); live worker wake, rearm and deployment actions are not read-only verification commands.
 
 ## Return to 2.15.1
 
-Use the [rollback scope](migration-1.0.0.md#overrides-and-rollback-scope) with preserved data. Restore the prior project mapping as described in the explicit Claude 5.6 pins section if either opt-in was used. Compatibility of state written by the new rearm protocol with 2.15.1 is not established by this preparation; do not assume that downgrading the plugin rolls back authority or effects. Neither downgrade nor activation has been run here.
+Do not downgrade a host sharing a ledger that contains the new PLP-435 receipt/audit keys: 2.15.1 does not accept them and fails closed (deduced from the validation documented above). No reverse migration is provided. If the data are still compatible, consult the [rollback scope](migration-1.0.0.md#overrides-and-rollback-scope) with preserved data and restore the prior project mapping if either opt-in was used. Do not remove audit evidence or assume that downgrading the plugin rolls back authority or effects. Neither downgrade nor activation has been run here.

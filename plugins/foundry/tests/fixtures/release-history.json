@@ -6,7 +6,7 @@
       "date": "2026-12-23",
       "changelog_sha256": "8ab9e0fc2fb78e30d984afc2c4eafdb21e8ceb4186ae7a5bb0fdee3eb85a469d",
       "documents": {
-        "docs/migration-2.16.0.md": "c61502f14aff97de75710a983e0af7e874d8f5e1ad3948a279b80e3864832860",
+        "docs/migration-2.16.0.md": "0d448da540a06d22647a0faa64e75e35b59d9a52cbbcc8b95f22c0783b657d46",
         "docs/release-2.16.0.md": "728673597129352785302151da288b0def28b65bf23b280bbef5dc904c4169b7"
       }
     },
