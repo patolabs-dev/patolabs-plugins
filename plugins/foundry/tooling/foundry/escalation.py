@@ -4030,6 +4030,7 @@ class EscalationStore:
         escalated_claim_context: Mapping[str, object] | None = None,
         validated_intent_claim: Callable[[Mapping[str, object], bool], object] | None = None,
         validated_committed_claim: Callable[[Mapping[str, object], int], object] | None = None,
+        replay_reserved_claim: bool = False,
         validated_credited_rearm: (
             Callable[[str, Mapping[str, object]], object | None] | None
         ) = None,
@@ -4054,8 +4055,10 @@ class EscalationStore:
         completed claim whose public verdict has
         ``should_run=false`` is returned idempotently and never binds or replaces
         an ordinary technical review slot. An escalated intent is already bound
-        before Git publication; a committed one returns only a capability-free
-        duplicate except for read-only planning of the disclosed active capability.  An in-progress duplicate still reserves the
+        before Git publication; a committed one returns a capability-free normal
+        duplicate or the exact same active capability on explicit lost-response
+        replay, never a new publication. Read-only planning also accepts that
+        existing capability.  An in-progress duplicate still reserves the
         slot: it represents an already-active reviewer even though this caller does
         not receive another launch capability.
         """
@@ -4077,6 +4080,8 @@ class EscalationStore:
             raise RoutingConfigError(
                 "réarm de correction créditée : validation atomique requise."
             )
+        if type(replay_reserved_claim) is not bool:
+            raise RoutingConfigError("réservation reviewer : indicateur de rejeu invalide.")
         if validated_escalated_rearm is not None and not callable(validated_escalated_rearm):
             raise RoutingConfigError("réarm escaladé : validation atomique requise.")
         if legacy_escalation_receipt is not None and (
@@ -4168,9 +4173,16 @@ class EscalationStore:
                         return "technical_reviewer_intent_mismatch", False
                     if intent["state"] == "committed":
                         claim = validated_intent_claim(context, False)
-                        if (getattr(claim, "should_run", None) is not False
-                                or claim.generation != intent["claim_generation"] or claim.diff_hash != diff_hash):
-                            raise RoutingConfigError("réservation reviewer déjà consommée : capacité refusée.")
+                        # A normal duplicate remains capability-free. An explicit
+                        # lost-response replay can reconstruct only the SAME active
+                        # capability: exact attempt, digest, generation and diff.
+                        # No Git publication, new claim, launch or state write.
+                        if (getattr(claim, "should_run", None) is not replay_reserved_claim
+                                or claim.generation != intent["claim_generation"] or claim.diff_hash != diff_hash
+                                or (replay_reserved_claim and (claim.state != "in_progress"
+                                    or not isinstance(claim.claim_id, str) or _DIGEST.fullmatch(claim.claim_id) is None
+                                    or hashlib.sha256(claim.claim_id.encode("ascii")).hexdigest() != intent["claim_digest"]))):
+                            raise RoutingConfigError("réservation reviewer : rejeu de la capability d'origine refusé.")
                         return ("validated", claim), False
                     # The reservation has already been durably published. Recheck
                     # the original proof and current receipt counters before the

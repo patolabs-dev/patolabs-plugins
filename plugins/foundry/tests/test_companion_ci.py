@@ -12,7 +12,7 @@ from foundry.codehosts.paired_qa import (
 )
 
 REPO, PEER = "example/dev-hub", "example/foundry"
-HEAD, BASE, REVIEWED = "a" * 40, "b" * 40, "c" * 40
+HEAD, BASE, REVIEWED, MERGE = "a" * 40, "b" * 40, "c" * 40, "9" * 40
 PR = 195
 
 
@@ -27,7 +27,7 @@ def provider():
     host = GitHubCodeHost()
     prefix = f"repos/{REPO}"
     repo = {"full_name": REPO}
-    pr = {"number": PR, "state": "open", "merged": False,
+    pr = {"number": PR, "state": "open", "merged": False, "merge_commit_sha": MERGE,
           "head": {"sha": HEAD, "ref": "branch", "repo": repo},
           "base": {"sha": BASE, "ref": "main", "repo": repo}}
     run = {"id": 20, "run_number": 2, "run_attempt": 1,
@@ -77,6 +77,11 @@ def provider():
         f"{prefix}/actions/runs/20": run,
         f"{prefix}/actions/runs/20/attempts/1/jobs?per_page=100": {"total_count": 1, "jobs": [job]},
         f"{prefix}/check-runs/40": check,
+        f"{prefix}/git/commits/{MERGE}": {"sha": MERGE, "parents": [{"sha": BASE}, {"sha": HEAD}]},
+        f"{prefix}/contents/{WORKFLOW}?ref={MERGE}": blob(WORKFLOW, workflow_body),
+        # The base branch may differ: pull_request's merge ref, not base-ref
+        # workflow, is qualified and must equal the companion HEAD source.
+        f"{prefix}/contents/{WORKFLOW}?ref={BASE}": blob(WORKFLOW, b"different base workflow\n"),
     }
     calls = []
     def gh(command, endpoint):
@@ -101,10 +106,14 @@ def test_exact_provider_result(provider):
     assert evidence["workflow_id"] == 10 and evidence["run_id"] == 20
     assert evidence["job_id"] == 30 and evidence["check_id"] == 40
     assert "secret" not in json.dumps(evidence)
-    assert len(calls) == 10
+    assert len(calls) == 12
     assert calls[-1] == f"repos/{REPO}/pulls/{PR}"
     assert calls[-2] == f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100"
     assert evidence["head_ref"] == "branch" and evidence["base_ref"] == "main"
+    assert evidence["merge_sha"] == MERGE
+    assert f"repos/{REPO}/git/commits/{MERGE}" in calls
+    assert f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}" in calls
+    assert f"repos/{REPO}/contents/{WORKFLOW}?ref={BASE}" not in calls
 
 
 @pytest.mark.parametrize("failure", [
@@ -117,7 +126,7 @@ def test_exact_provider_result(provider):
 ])
 def test_fail_closed(provider, failure):
     host, ep, args, _ = provider
-    keys = list(ep)
+    keys = list(ep)[:8]
     pr, pin, workflow_content, workflow, runs, run, jobs, check = [ep[key] for key in keys]
     job = jobs["jobs"][0]
     if failure == "pr_moved":
@@ -209,7 +218,7 @@ def test_provider_preserves_repo_case_in_check_url(provider):
 
 
 @pytest.mark.parametrize("association", ["exact", "empty", "wrong"])
-def test_dispatch_requires_exact_branch_and_no_conflicting_association(provider, association):
+def test_dispatch_never_qualifies_exact_pr_base(provider, association):
     host, ep, args, _ = provider
     run = ep[f"repos/{REPO}/actions/runs/20"]
     run["event"] = "workflow_dispatch"
@@ -217,11 +226,8 @@ def test_dispatch_requires_exact_branch_and_no_conflicting_association(provider,
         run["pull_requests"] = []
     elif association == "wrong":
         run["pull_requests"][0]["number"] = 222
-    if association == "wrong":
-        with pytest.raises(PairedQAError):
-            host.observe_paired_qa(**args)
-    else:
-        assert host.observe_paired_qa(**args)["check_id"] == 40
+    with pytest.raises(PairedQAError, match="exact pull_request"):
+        host.observe_paired_qa(**args)
 
 
 def test_protocol_text_in_comments_does_not_replace_paired_job(provider):
@@ -230,6 +236,7 @@ def test_protocol_text_in_comments_does_not_replace_paired_job(provider):
     workflow = base64.b64decode(ep[key]["content"])
     forged = workflow.replace(b"DEVHUB_QA_PAIR_CASE=distinct", b"# DEVHUB_QA_PAIR_CASE=distinct")
     ep[key] = blob(WORKFLOW, forged)
+    ep[f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"] = blob(WORKFLOW, forged)
     with pytest.raises(PairedQAError):
         host.observe_paired_qa(**args)
 
@@ -251,6 +258,7 @@ def test_pin_step_to_actual_checkout_protocol_is_required(provider, old, new):
     workflow = base64.b64decode(ep[key]["content"])
     assert old in workflow
     ep[key] = blob(WORKFLOW, workflow.replace(old, new))
+    ep[f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"] = ep[key].copy()
     with pytest.raises(PairedQAError):
         host.observe_paired_qa(**args)
 
@@ -264,11 +272,12 @@ def test_checkout_before_pin_is_refused(provider):
     qa = workflow.index(b"      - name: ", checkout)
     ep[key] = blob(WORKFLOW, workflow[:pin_start] + workflow[checkout:qa]
                    + workflow[pin_start:checkout] + workflow[qa:])
+    ep[f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"] = ep[key].copy()
     with pytest.raises(PairedQAError, match="order invalid"):
         host.observe_paired_qa(**args)
 
 
-@pytest.mark.parametrize("changed", ["head", "base", "head_ref", "closed", "new_run"])
+@pytest.mark.parametrize("changed", ["head", "base", "head_ref", "closed", "new_run", "merge"])
 def test_observation_rejects_companion_drift_during_slow_log(provider, changed):
     host, ep, args, calls = provider
     original = host._paired_qa_job_log
@@ -279,6 +288,8 @@ def test_observation_rejects_companion_drift_during_slow_log(provider, changed):
             pr["state"] = "closed"
         elif changed == "head_ref":
             pr["head"]["ref"] = "other-branch"
+        elif changed == "merge":
+            pr["merge_commit_sha"] = "f" * 40
         elif changed == "new_run":
             listing = ep[f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100"]
             listing["workflow_runs"].append(dict(listing["workflow_runs"][0], id=21, run_number=3,
@@ -339,6 +350,7 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
     key = f"repos/{REPO}/contents/{WORKFLOW}?ref={HEAD}"
     workflow = base64.b64decode(ep[key]["content"]).replace(PEER.encode(), b"fixture/repository")
     ep[key] = blob(WORKFLOW, workflow)
+    ep[f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"] = blob(WORKFLOW, workflow)
     original_log = actual._paired_qa_job_log
     logs = []
     def paired_log(repo, job):
@@ -352,7 +364,7 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
     def local_pr(*args):
         result = original_local(*args)
         if len(logs) == 2:
-            assert len(metadata) == 20
+            assert len(metadata) == 24
             if change != "none":
                 _change_run_during_local_pr(ep, change)
         return result
@@ -368,8 +380,66 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         with pytest.raises(RoutingConfigError, match="companion QA snapshot changed"):
             prepare_review_packet(**packet_case.args, companion=companion)
         assert not packet_case.args["output_dir"].exists()
-    assert len(metadata) == 23 and len(logs) == 2  # 25 provider GETs, no third log read
-    assert metadata[-3:] == [
-        f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/actions/runs/20",
+    assert len(metadata) == 28 and len(logs) == 2  # 30 provider GETs, no third log read
+    assert metadata[-4:] == [
+        f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/git/commits/{MERGE}",
+        f"repos/{REPO}/actions/runs/20",
         f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100",
     ]
+
+
+@pytest.mark.parametrize("failure", [
+    "missing_merge", "head_as_merge", "wrong_commit_sha", "one_parent", "reversed_parents",
+    "wrong_parent", "merge_source_differs", "merge_source_unreadable", "base_path",
+    "ambiguous_path", "merge_path", "missing_association", "wrong_base_association",
+])
+def test_executed_pull_request_workflow_must_match_exact_synthetic_merge(provider, failure):
+    host, ep, args, _ = provider
+    pr = ep[f"repos/{REPO}/pulls/{PR}"]
+    commit = ep[f"repos/{REPO}/git/commits/{MERGE}"]
+    run = ep[f"repos/{REPO}/actions/runs/20"]
+    source_key = f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"
+    if failure == "missing_merge":
+        pr["merge_commit_sha"] = None
+    elif failure == "head_as_merge":
+        pr["merge_commit_sha"] = HEAD
+    elif failure == "wrong_commit_sha":
+        commit["sha"] = "f" * 40
+    elif failure == "one_parent":
+        commit["parents"] = commit["parents"][:1]
+    elif failure == "reversed_parents":
+        commit["parents"].reverse()
+    elif failure == "wrong_parent":
+        commit["parents"][0]["sha"] = "f" * 40
+    elif failure == "merge_source_differs":
+        original = base64.b64decode(ep[source_key]["content"])
+        ep[source_key] = blob(WORKFLOW, original + b"\n# different executed workflow\n")
+    elif failure == "merge_source_unreadable":
+        ep[source_key] = {}
+    elif failure == "base_path":
+        run["path"] = WORKFLOW + "@refs/heads/main"
+    elif failure == "ambiguous_path":
+        run["path"] = WORKFLOW + "@branch"
+    elif failure == "merge_path":
+        run["path"] = WORKFLOW + f"@refs/pull/{PR}/merge"
+    elif failure == "missing_association":
+        run["pull_requests"] = []
+    elif failure == "wrong_base_association":
+        run["pull_requests"][0]["base"]["sha"] = "f" * 40
+    with pytest.raises(PairedQAError):
+        host.observe_paired_qa(**args)
+
+
+@pytest.mark.parametrize("failure", ["merge_changed", "ancestry_changed"])
+def test_final_snapshot_rejects_merge_identity_drift(provider, failure):
+    host, ep, args, _ = provider
+    evidence = host.observe_paired_qa(**args)
+    if failure == "merge_changed":
+        ep[f"repos/{REPO}/pulls/{PR}"]["merge_commit_sha"] = "f" * 40
+    else:
+        ep[f"repos/{REPO}/git/commits/{MERGE}"]["parents"][0]["sha"] = "f" * 40
+    with pytest.raises(PairedQAError):
+        host.verify_paired_qa_snapshot(
+            **{key: args[key] for key in ("repo", "pr_number", "head", "base")},
+            **{key: evidence[key] for key in ("merge_sha", "workflow_id", "run_id", "run_attempt")},
+        )

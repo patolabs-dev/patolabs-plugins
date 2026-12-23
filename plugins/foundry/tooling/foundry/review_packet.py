@@ -88,7 +88,10 @@ def _observe_companion(ch, coordinates):
     digests = ("pin_sha256", "workflow_sha256")
     refs = ("head_ref", "base_ref")
     if (not isinstance(observation, dict)
-            or set(observation) != set(expected) | set(identifiers) | set(digests) | set(refs)
+            or set(observation) != set(expected) | set(identifiers) | set(digests) | set(refs) | {"merge_sha"}
+            or not isinstance(observation.get("merge_sha"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}", observation["merge_sha"])
+            or observation["merge_sha"] in {coordinates["head"], coordinates["base"]}
             or any(observation.get(key) != value for key, value in expected.items())
             or any(type(observation.get(key)) is not int or observation[key] < 1 for key in identifiers)
             or any(not isinstance(observation.get(key), str)
@@ -103,11 +106,11 @@ def _observe_companion(ch, coordinates):
 
 def _verify_final_companion_snapshot(ch, coordinates, observation):
     ids = ("workflow_id", "run_id", "run_attempt")
-    expected = (*ids, "head_ref", "base_ref", "status", "conclusion")
+    expected = (*ids, "head_ref", "base_ref", "merge_sha", "status", "conclusion")
     try:
         snapshot = ch.verify_paired_qa_snapshot(
             **{key: coordinates[key] for key in ("repo", "pr_number", "head", "base")},
-            **{key: observation[key] for key in ids},
+            **{key: observation[key] for key in (*ids, "merge_sha")},
         )
     except (Exception, SystemExit):
         raise RoutingConfigError("companion QA snapshot changed before publication") from None

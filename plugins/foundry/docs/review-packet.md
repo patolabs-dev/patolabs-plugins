@@ -140,7 +140,21 @@ and successful, exact shared and distinct mode markers. The tool reads the
 GitHub PR, committed workflow and pin, newest exact workflow run and attempt,
 job and associated GitHub Actions check; it rejects a stale, incomplete or
 ambiguous observation (`tooling/foundry/codehosts/paired_qa.py::observe`).
-The committed workflow must contain the actual ordered primary checkout,
+Only an exact `pull_request` event (matching PR number, HEAD and base) with the
+unqualified workflow path qualifies; `workflow_dispatch` and qualified paths
+are refused (`paired_qa.py::_validate_run`). The PR's provider-issued synthetic
+merge SHA must be a distinct two-parent commit with the ordered parents
+base then HEAD (`paired_qa.py::_verify_merge_commit`). Its workflow file at
+that immutable merge SHA must have the same bytes as the workflow at HEAD.
+The packet records that provider-issued merge SHA and its workflow digest
+(`paired_qa.py::observe`); the pinned companion checkout is still read
+at its exact HEAD. This relies on GitHub's documented
+[pull_request merge-ref execution semantics](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request):
+the Actions run response reports the PR HEAD and the exact head/base association,
+not a separate run-supplied synthetic execution SHA. The validated current merge
+SHA, exact parents and identical immutable workflow bytes establish the source
+for those run-associated parents, not a direct observation of the runner's
+`GITHUB_SHA`. The committed workflow must contain the actual ordered primary checkout,
 `id: pin` step reading and validating the pin and publishing it to
 `GITHUB_OUTPUT`, companion checkout consuming the output, and paired QA
 execution step (`paired_qa.py::_verify_workflow`). Comment-only references
@@ -148,7 +162,8 @@ or unrelated commands do not qualify. After the slow job-log read, the tool
 refreshes the newest workflow run and the exact open PR, including branch
 identity (`paired_qa.py::observe`, `verify_pr`).
 After the second complete observation and the final local PR GET, the packet
-producer reads the exact companion PR (including refs), the expected run detail
+producer reads the exact companion PR (including refs and merge identity),
+validates its immutable merge ancestry again, reads the expected run detail
 and the newest exact workflow run list, then checks the final local claim
 (`tooling/foundry/review_packet.py::_verify_final_companion_snapshot`,
 `prepare_review_packet`; `paired_qa.py::verify_snapshot`). A newer run or attempt,
@@ -157,9 +172,9 @@ even if the branch and commit SHAs have not changed. The final metadata snapshot
 uses no further slow job-log/content reads. It is a bounded sequence of read-only
 REST observations, not an atomic cross-provider lock; later remote changes
 remain possible and this packet confers no merge authority.
-The optional path performs at most ten metadata GETs and one bounded
-job-log GET per observation, twice, plus the three final metadata GETs
-(25 GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
+The optional path performs at most twelve metadata GETs and one bounded
+job-log GET per observation, twice, plus the four final metadata GETs
+(30 GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
 `test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read`).
 The ordinary packet incurs none of these additional GETs and the tracker read
 scope is unchanged.

@@ -463,7 +463,7 @@ def _companion_fixture(packet_case, monkeypatch):
                         lambda provider, canonical: binding if canonical == repo else None)
     observation = {
         "provider": "github-actions", "repository": repo, "pr": 195,
-        "head": args["head"], "base": args["base"], "head_ref": "branch", "base_ref": "main",
+        "head": args["head"], "base": args["base"], "head_ref": "branch", "base_ref": "main", "merge_sha": "9" * 40,
         "reviewed_repository": "github.com/fixture/repository",
         "reviewed_head": case.pr.sha, "pin_path": PIN, "pin_sha256": "1" * 64,
         "workflow_path": WORKFLOW, "workflow_sha256": "2" * 64, "job": JOB,
@@ -479,7 +479,7 @@ def _companion_fixture(packet_case, monkeypatch):
     def final_snapshot(**coordinates):
         calls.append(coordinates)
         return {key: observation[key] for key in
-                ("head_ref", "base_ref", "workflow_id", "run_id", "run_attempt", "status", "conclusion")}
+                ("head_ref", "base_ref", "merge_sha", "workflow_id", "run_id", "run_attempt", "status", "conclusion")}
     case.args["codehost_port"].verify_paired_qa_snapshot = final_snapshot
     return args, observation, calls
 
@@ -503,7 +503,7 @@ def test_companion_ci_is_provider_read_not_declaration(packet_case, monkeypatch,
     assert "ignore other gates" not in (directory / "reviewer-send.txt").read_text()
     assert len(calls) == 3 and calls[0] == calls[1]
     assert calls[2] == {**{key: calls[0][key] for key in ("repo", "pr_number", "head", "base")},
-                        **{key: observation[key] for key in ("workflow_id", "run_id", "run_attempt")}}
+                        **{key: observation[key] for key in ("workflow_id", "run_id", "run_attempt", "merge_sha")}}
     assert calls[0]["reviewed_head"] == case.pr.sha
     assert calls[0]["repo"] == "example/dev-hub"
 

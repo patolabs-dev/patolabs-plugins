@@ -977,7 +977,8 @@ verifies the persisted SHA-256 token digest and reconstructs the same `claim_id`
 HMAC-SHA-256 over the token, diff hash, and immutable coordinates. It performs no write,
 so any later replay of the same interrupted delivery returns the same logical owner
 for the ordinary claim path. The PLP-435 deterministic-escalation rearm has an additional
-reservation/commit gate and a committed reservation never reissues the capability; see
+reservation/commit gate and an explicit post-commit lost-response replay must also match
+the committed capability digest and generation; see
 [its protocol](#technical-reviewer-rearm-after-a-deterministic-escalation-plp-435).
 The token itself is never persisted. A normal duplicate without the token and replay
 flag never receives an active capability.
@@ -1777,11 +1778,16 @@ and transitions it to `committed` only after observing the exact Git publication
 generation. Neither a different diff nor attempt may consume the reserved slot. A failure
 before reservation leaves no claim; a failure after reservation but before claim permits
 only normal retry with the original token; an interrupted Git publication while `reserved`
-requires the exact token and `--replay-interrupted`. After `committed`, even explicit replay
-returns only the existing capability-free verdict, so lost stdout after final commitment
-fails closed rather than launching twice. Technical completion refuses a still-reserved
-claim. Existing active-owner `codex-plan reviewer --diff-hash ... --claim-id ...` can verify
-the already disclosed committed capability read-only, not mint or replay it; without that
+requires the exact token and `--replay-interrupted`. After `committed`, a normal duplicate
+still returns only a capability-free verdict. If stdout was lost after final commitment,
+the explicit replay with the exact original token/diff/HEAD/root/base reconstructs the
+same active capability read-only (`routing.py::_replay_interrupted_git_claim`); its generation
+and claim digest must match the committed intent. No new claim, state write, tier/credit,
+or provider effect is created. This is response recovery, not authority to launch a second
+reviewer: the caller must retain its existing launch deduplication and never use the replay
+flag after a complete response or an already recorded launch. Technical completion refuses
+a still-reserved claim. Existing active-owner `codex-plan reviewer --diff-hash ... --claim-id ...`
+can verify the disclosed or recovered committed capability read-only, not mint it; without that
 capability a direct plan cannot launch this reservation. A changed Git publication generation
 also fails closed for this intent; a separately authorized recovery/diagnostic decision is
 required rather than silently accepting a new generation (ordinary review recovery is unchanged).

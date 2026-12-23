@@ -5695,8 +5695,12 @@ def test_escalated_intent_recovers_after_real_git_publication_interruption(tmp_p
     audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
     assert audit["claim_intent"]["state"] == "committed"
     before = store._path(issue).read_bytes()
-    main([*args, "--replay-interrupted"])
+    main(args)
     assert json.loads(capsys.readouterr().out)["should_run"] is False
+    # Explicit lost-response replays are the same capability, not a second owner.
+    main([*args, "--replay-interrupted"])
+    repeated = json.loads(capsys.readouterr().out)
+    assert repeated == result
     assert store._path(issue).read_bytes() == before and marker.read_bytes() == publication
 
 
@@ -5729,9 +5733,36 @@ def test_escalated_intent_atomic_write_interruption(tmp_path, monkeypatch, capsy
         intent = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]["claim_intent"]
         assert intent["state"] == ("committed" if phase == "after_commit" else "reserved")
         assert marker.exists() == (phase == "after_commit")
-    main(args + (["--replay-interrupted"] if phase == "after_commit" else []))
-    result = json.loads(capsys.readouterr().out)
-    assert result["should_run"] == (phase != "after_commit")
+    if phase == "after_commit":
+        from foundry.routing_facades import codex_review_plan
+
+        durable_state, durable_marker = store._path(issue).read_bytes(), marker.read_bytes()
+        original_claim_id = json.loads(durable_marker)["claim"]["id"]
+        main(args)
+        assert json.loads(capsys.readouterr().out)["should_run"] is False
+        with pytest.raises(SystemExit):
+            main(_intent_cli_args(tmp_path, issue, coordinates, token="c" * 64) + ["--replay-interrupted"])
+        capsys.readouterr()
+        main([*args, "--replay-interrupted"])
+        result = json.loads(capsys.readouterr().out)
+        assert result["should_run"] is True and result["claim_id"] == original_claim_id
+        plan = codex_review_plan(_packet(), root=tmp_path, base=coordinates["base"],
+                                 state_dir=tmp_path, issue_id=issue,
+                                 recovered_diff_hash=new_diff, recovered_claim_id=original_claim_id)
+        assert plan["review_claim"]["claim_id"] == original_claim_id
+        assert plan["review_claim"]["generation"] == result["generation"] == 1
+        assert store._path(issue).read_bytes() == durable_state and marker.read_bytes() == durable_marker
+        # A genuinely different committed diff cannot be replayed as the old intent.
+        (tmp_path / "reviewed.txt").write_text("base\npost-commit different correction\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-qam", "different correction"], cwd=tmp_path, check=True)
+        different_hash = review_diff_hash(git_diff(tmp_path, coordinates["base"]))
+        with pytest.raises(SystemExit):
+            main([*args, "--replay-interrupted"])
+        assert not (ledger.directory / different_hash).exists()
+        assert store._path(issue).read_bytes() == durable_state and marker.read_bytes() == durable_marker
+    else:
+        main(args)
+        assert json.loads(capsys.readouterr().out)["should_run"] is True
 
 
 def test_escalated_intent_real_same_token_concurrency_and_committed_plan(tmp_path):
@@ -5793,3 +5824,49 @@ def test_escalated_intent_refuses_same_diff_changed_head_before_git_write(tmp_pa
         )
     assert not (ledger.directory / new_diff).exists()
     assert store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]["claim_intent"]["state"] == "reserved"
+
+
+def test_committed_escalated_replay_refuses_terminal_claim(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, _, _, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    main(args)
+    claim = json.loads(capsys.readouterr().out)
+    body = "- [ ] actual correction\n"
+    AcceptanceProofStore(coordinates["root"], tmp_path).create(
+        issue_id=issue, issue_body=body, reviewer_role="reviewer",
+        outcomes=[{**criterion, "verdict": "pass"} for criterion in acceptance_criteria(body)],
+        quality="mergeable", diff_hash=new_diff, claim_id=claim["claim_id"],
+        root=tmp_path, base=coordinates["base"], state_dir=tmp_path,
+    )
+    before_state = store._path(issue).read_bytes()
+    marker = ledger.directory / new_diff
+    before_marker = marker.read_bytes()
+    with pytest.raises(SystemExit):
+        main([*args, "--replay-interrupted"])
+    assert store._path(issue).read_bytes() == before_state and marker.read_bytes() == before_marker
+    capsys.readouterr()
+    main(args)
+    assert json.loads(capsys.readouterr().out)["should_run"] is False
+
+
+def test_committed_escalated_replay_checks_persisted_capability_digest(tmp_path, monkeypatch, capsys):
+    from foundry import registry
+
+    monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
+    store, ledger, issue, _, _, coordinates, _, new_diff = _escalated_rearm_case(tmp_path)
+    args = _intent_cli_args(tmp_path, issue, coordinates)
+    main(args)
+    capsys.readouterr()
+    path = store._path(issue)
+    state = json.loads(path.read_text())
+    state["technical_remediation_audit"][-1]["review_rearm_audit"][0]["claim_intent"]["claim_digest"] = "c" * 64
+    path.write_text(json.dumps(state), encoding="utf-8")
+    before_state = path.read_bytes()
+    marker = ledger.directory / new_diff
+    before_marker = marker.read_bytes()
+    with pytest.raises(SystemExit):
+        main([*args, "--replay-interrupted"])
+    assert path.read_bytes() == before_state and marker.read_bytes() == before_marker

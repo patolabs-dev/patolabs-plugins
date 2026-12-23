@@ -209,15 +209,31 @@ def _verified_pr(host, *, repo, pr_number, head, base):
             and isinstance(pr.get("head", {}).get("ref"), str) and pr["head"]["ref"]
             and isinstance(pr.get("base", {}).get("ref"), str) and pr["base"]["ref"]
             and pr.get("head", {}).get("repo", {}).get("full_name", "").lower() == repo
-            and pr.get("base", {}).get("repo", {}).get("full_name", "").lower() == repo,
-            "paired QA companion PR coordinates changed")
+            and pr.get("base", {}).get("repo", {}).get("full_name", "").lower() == repo
+            and isinstance(pr.get("merge_commit_sha"), str)
+            and SHA.fullmatch(pr["merge_commit_sha"]) is not None
+            and pr["merge_commit_sha"] not in {head, base},
+            "paired QA companion PR coordinates changed or merge identity unavailable")
     return pr
 
 
 def verify_pr(host, *, repo, pr_number, head, base):
     """Last lightweight provider read of the exact open PR, with branch identity."""
     pr = _verified_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
-    return {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"]}
+    return {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"],
+            "merge_sha": pr["merge_commit_sha"]}
+
+
+def _verify_merge_commit(host, *, repo, merge_sha, base, head):
+    """The provider's exact synthetic PR merge must descend from ordered base/head."""
+    require(isinstance(merge_sha, str) and SHA.fullmatch(merge_sha) is not None
+            and merge_sha not in {base, head}, "paired QA merge identity unavailable")
+    commit = _get(host, f"repos/{repo}/git/commits/{merge_sha}")
+    parents = commit.get("parents")
+    require(commit.get("sha") == merge_sha and isinstance(parents, list)
+            and len(parents) == 2 and all(isinstance(parent, dict) for parent in parents)
+            and [parent.get("sha") for parent in parents] == [base, head],
+            "paired QA synthetic merge ancestry mismatch")
 
 
 def _latest_run(host, *, repo, workflow_id, head):
@@ -233,15 +249,8 @@ def _latest_run(host, *, repo, workflow_id, head):
     return max(runs, key=lambda run: run["run_number"])
 
 def _validate_run(run, latest, *, repo, workflow_id, head, base, pr_number, pr):
-    valid_paths = {WORKFLOW}
-    for ref in (pr["head"].get("ref"), pr["base"].get("ref"),
-                f"refs/pull/{pr_number}/merge", f"refs/pull/{pr_number}/head"):
-        if isinstance(ref, str):
-            valid_paths.add(f"{WORKFLOW}@{ref}")
-            if not ref.startswith("refs/"):
-                valid_paths.add(f"{WORKFLOW}@refs/heads/{ref}")
     require(all(run.get(k) == latest.get(k) for k in ("id", "run_number", "run_attempt"))
-            and run.get("workflow_id") == workflow_id and run.get("path") in valid_paths
+            and run.get("workflow_id") == workflow_id and run.get("path") == WORKFLOW
             and run.get("head_sha") == head
             and run.get("head_branch") == pr["head"].get("ref")
             and run.get("repository", {}).get("full_name", "").lower() == repo
@@ -252,16 +261,15 @@ def _validate_run(run, latest, *, repo, workflow_id, head, base, pr_number, pr):
     assoc = run.get("pull_requests")
     require(isinstance(assoc, list) and all(isinstance(item, dict) for item in assoc),
             "paired QA invalid PR association")
-    # Workflow dispatch is a valid exact qualification only when bound to the
-    # same PR branch and SHA; a PR event additionally must name this exact PR.
+    # Only the pull_request event attests both parents of the synthetic merge.
+    # A branch/HEAD-only workflow_dispatch must not be relabelled with today's PR base.
     exact_association = (len(assoc) == 1 and assoc[0].get("number") == pr_number
                          and assoc[0].get("head", {}).get("sha") == head
                          and assoc[0].get("base", {}).get("sha") == base)
-    require((run.get("event") == "pull_request" and exact_association)
-            or (run.get("event") == "workflow_dispatch" and (not assoc or exact_association)),
-            "paired QA workflow is not associated with companion PR")
+    require(run.get("event") == "pull_request" and exact_association,
+            "paired QA workflow is not an exact pull_request event")
 
-def verify_snapshot(host, *, repo, pr_number, head, base, workflow_id, run_id, run_attempt):
+def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id, run_id, run_attempt):
     """Final short-lived metadata snapshot; no slow job-log/content reads.
 
     Check PR coordinates, the expected run detail, then the latest exact workflow
@@ -271,6 +279,8 @@ def verify_snapshot(host, *, repo, pr_number, head, base, workflow_id, run_id, r
     require(all(_posint(identifier) for identifier in (workflow_id, run_id, run_attempt)),
             "paired QA invalid snapshot coordinates")
     pr = _verified_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
+    require(pr["merge_commit_sha"] == merge_sha, "paired QA merge identity changed before publication")
+    _verify_merge_commit(host, repo=repo, merge_sha=merge_sha, base=base, head=head)
     run = _get(host, f"repos/{repo}/actions/runs/{run_id}")
     latest = _latest_run(host, repo=repo, workflow_id=workflow_id, head=head)
     require(run.get("id") == run_id and run.get("run_attempt") == run_attempt
@@ -279,7 +289,7 @@ def verify_snapshot(host, *, repo, pr_number, head, base, workflow_id, run_id, r
     _validate_run(run, latest, repo=repo, workflow_id=workflow_id, head=head,
                   base=base, pr_number=pr_number, pr=pr)
     return {
-        "head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"],
+        "head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"], "merge_sha": merge_sha,
         "workflow_id": workflow_id, "run_id": run_id, "run_attempt": run_attempt,
         "status": "completed", "conclusion": "success",
     }
@@ -292,11 +302,19 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
                                          for s in (head, base, reviewed_head)),
             "paired QA invalid coordinates")
     pr = _verified_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
-    pr_refs = {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"]}
+    merge_sha = pr["merge_commit_sha"]
+    pr_refs = {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"], "merge_sha": merge_sha}
+    _verify_merge_commit(host, repo=repo, merge_sha=merge_sha, base=base, head=head)
     pin = _content(host, repo, PIN, head)
     require(pin in {reviewed_head.encode(), (reviewed_head + "\n").encode()},
             "paired QA companion pin does not match reviewed head")
-    workflow_source = _content(host, repo, WORKFLOW, head)
+    head_workflow = _content(host, repo, WORKFLOW, head)
+    # GitHub pull_request workflows use the PR merge ref (see docs/review-packet.md).
+    # Run metadata supplies PR HEAD/base, not a separate execution SHA. Require
+    # the current provider-issued merge SHA's exact run-associated parents and
+    # equal immutable workflow bytes at merge and HEAD.
+    workflow_source = _content(host, repo, WORKFLOW, merge_sha)
+    require(workflow_source == head_workflow, "paired QA executed workflow differs from companion HEAD")
     _verify_workflow(workflow_source, reviewed_repo)
     workflow = _get(host, f"repos/{repo}/actions/workflows/ci.yml")
     workflow_id = workflow.get("id")

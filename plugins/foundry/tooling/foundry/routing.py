@@ -1551,8 +1551,9 @@ class ReviewDeduplicator:
         """Use or read the exact pre-reserved Git publication, never another owner.
 
         The escalation reservation already exists durably before allow_effect.
-        A committed reservation takes the read-only branch, including on an
-        explicit replay request; it cannot reissue an execution capability.
+        A committed reservation takes the read-only branch. A normal duplicate
+        is capability-free; an explicit interrupted-response replay reconstructs
+        the original active capability, never creates another publication.
         """
         expected_hash = self._validate_hash(expected_hash)
         coordinates = self._validate_coordinates(coordinates)
@@ -1582,6 +1583,8 @@ class ReviewDeduplicator:
                         or (claim.should_run and claim.claim_id != expected_id)):
                     raise RoutingConfigError("réservation reviewer : publication modifiée.")
                 return claim
+            if replay_interrupted:
+                return self._replay_interrupted_git_claim(expected_hash, record, coordinates, attempt_token)
             return ReviewClaim(expected_hash, False, record["state"], record["generation"])
 
     def reserved_active_git_claim(self, expected_hash: str, claim_id: str, *,
@@ -3547,6 +3550,7 @@ def main(
                 validated_escalated_rearm=validate_escalated_rearm,
                 legacy_escalation_receipt=args.legacy_escalation_receipt,
                 escalated_claim_context=claim_context, validated_intent_claim=validate_intent_claim,
+                replay_reserved_claim=args.replay_interrupted,
             )
             print(json.dumps(result.to_dict(), indent=2))
             return
