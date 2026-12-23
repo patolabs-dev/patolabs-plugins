@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 2.16.0 — 2026-12-23
+
+Minor release. Targeted command wake, offline Codex fixture qualification, native delivery evidence evaluation and technical reviewer rearm with an optional paired QA observation (PLP-413, PLP-414, PLP-415, PLP-435). See `docs/release-2.16.0.md` and `docs/migration-2.16.0.md` for the scope and host references.
+
+- PLP-435: binds a single technical reviewer rearm to a native causal attestation of deterministic escalation and its blocked proof (with an explicit, cutoff-bounded historical receipt migration), and provides an optional exact GitHub companion QA observation in the private review packet without granting merge or provider activation authority.
+- PLP-415: Add read-only delivery evidence evaluation for a running OCI image or an installed build, without changing merge or tracker Done.
+- PLP-414: Add an offline classifier for bounded, proposal-only Codex fixtures. It rejects ambiguous authorization, permissions, session identity, quota, and traces without enabling the runtime or changing the default route.
+- PLP-413: adds a targeted `command-worker --resume-command` wake for an already proven campaign effect, without transferring approval authority or skipping the DevHub projection readback.
+
 ## 2.15.1 — 2026-12-21
 
 Patch release. The canonical review readers can hold the existing ledger lock in a read-only sandbox without changing claim validation or mutating the ledger. Reservation and recovery retain the exclusive lock (PLP-429, `routing.py::claimed_review_diff`).

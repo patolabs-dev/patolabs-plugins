@@ -260,7 +260,7 @@ the tag and the host update each need the maintainer's explicit authorization, a
 are recorded on the release ticket (`skills/release/SKILL.md`, steps 6 to 9). Not
 verified: the Foundry 2.3.0 / Ship-iOS 0.3.0 pair on a host.
 
-**Release 2.15.1, patch source candidate prepared under PLP-432:** both Foundry manifests declare **2.15.1**. The changelog covers only PLP-429, the fix for the canonical review readers in a read-only sandbox. Foundry 2.15.0 is published and tagged (`foundry-v2.15.0`). The 2.15.1 tag, GitHub Release, host installation and loaded-version readback are not done or claimed here. This patch does not change model routing or project pins.
+**Release 2.16.0, minor source candidate prepared under PLP-436:** both Foundry manifests declare **2.16.0**. The changelog covers PLP-413, PLP-414, PLP-415 and PLP-435. See [`docs/release-2.16.0.md`](docs/release-2.16.0.md) and [`docs/migration-2.16.0.md`](docs/migration-2.16.0.md). Foundry 2.15.1 is published and tagged (`foundry-v2.15.1`). The 2.16.0 tag, GitHub Release, host installation and loaded-version readback are not done or claimed here. The release PR changes no routing, project pin or activation setting.
 
 ## Why
 
@@ -927,7 +927,7 @@ Which CI jobs run on a pull request is decided by `scripts/ci_plan.py` (unit-tes
   `.codex-plugin` or `.agents/plugins` directory, at any depth (so also a fixture or a
   combination such as `.codex-plugin/marketplace.json`, matched on the safe side). It is
   derived from the release pull requests of this repository (Foundry 0.9.0, 1.0.0, 1.1.0,
-  1.1.1, 1.2.0, 1.3.0, 1.4.0, 1.5.0, 2.0.0, 2.1.0, 2.1.1, 2.2.0, 2.3.0, 2.4.0, 2.5.0, 2.6.0, 2.7.0, 2.8.0, 2.8.1, 2.9.0, 2.9.1, 2.10.0, 2.11.0, 2.11.1, 2.12.0, 2.12.1, 2.13.0, 2.14.0 and 2.15.0, all published and tagged, and the prepared 2.15.1), which all changed `plugins/foundry/.claude-plugin/plugin.json`; the title or
+  1.1.1, 1.2.0, 1.3.0, 1.4.0, 1.5.0, 2.0.0, 2.1.0, 2.1.1, 2.2.0, 2.3.0, 2.4.0, 2.5.0, 2.6.0, 2.7.0, 2.8.0, 2.8.1, 2.9.0, 2.9.1, 2.10.0, 2.11.0, 2.11.1, 2.12.0, 2.12.1, 2.13.0, 2.14.0, 2.15.0 and 2.15.1, all published and tagged, and the prepared 2.16.0), which all changed `plugins/foundry/.claude-plugin/plugin.json`; the title or
   the branch name is not used. The rule is deliberately broader than "version bumped": a
   manifest edit that is not a release also runs everything (safe side).
 - Freeze rule: the pull request that publishes a version must carry its entry in

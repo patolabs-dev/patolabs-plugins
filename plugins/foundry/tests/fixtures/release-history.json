@@ -2,6 +2,14 @@
   "_contract": "Frozen evidence for every published Foundry release (FOUNDRY-136). The release-contract test asserts this file covers exactly the versioned CHANGELOG sections, that each section still hashes to its frozen digest, and that every listed document still exists byte-for-byte. Content assertions for a release are made once, at publication, and frozen here instead of being reconducted literally in the test forever.",
   "_freeze": "A failing or missing entry prints the exact JSON block to paste. Editing a digest is a deliberate act: it means a published release section or document was rewritten.",
   "releases": {
+    "2.16.0": {
+      "date": "2026-12-23",
+      "changelog_sha256": "58a4a05fdcee91d8075e434e1554dc5241e74e656e585c1c1dabef5e8d044931",
+      "documents": {
+        "docs/migration-2.16.0.md": "01470c721348ea5c74c6573537d5881857b57b86f12ba97d24d7264b7d41f94a",
+        "docs/release-2.16.0.md": "a27965da63bcff25c549d04798cd39adcfa26008238599e4036b576b6909db43"
+      }
+    },
     "2.15.1": {
       "date": "2026-12-21",
       "changelog_sha256": "7a4a4a9d37c5f5bf7ba66fcc05acc1138309e253729b26428525256820621ada",
