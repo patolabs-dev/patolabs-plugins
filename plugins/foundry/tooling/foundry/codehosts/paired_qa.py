@@ -274,25 +274,84 @@ def _one_page(payload, key):
     return rows
 
 
+def _workflow_job_bounds(workflow_source):
+    """Only recognize actual mapping boundaries in the known YAML subset.
+
+    Do not treat arbitrary text as mapping keys. Reject unsupported multiline
+    quoted/flow values, aliases, directives and scalar root/jobs headers.
+    The existing run block scalars are the only multiline values supported;
+    their indented content cannot supply a sibling job.
+    """
+    require(not any(ch in workflow_source for ch in
+                    (b"\r", b"\t", b"\xc2\x85", b"\xe2\x80\xa8", b"\xe2\x80\xa9")),
+            "paired QA unsupported workflow whitespace")
+    lines = workflow_source.split(b"\n")
+    mapping = re.compile(rb"( *)(- )?([A-Za-z0-9_-]+):(?: (.*))?")
+    nodes = []
+    scalar_indent = None
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(b" "))
+        if scalar_indent is not None and indent > scalar_indent:
+            continue
+        scalar_indent = None
+        if line.lstrip().startswith(b"#"):
+            continue
+        match = mapping.fullmatch(line)
+        require(match is not None and indent % 2 == 0,
+                "paired QA unsupported workflow mapping syntax")
+        _, sequence, key, value = match.groups()
+        value = value or b""
+        # Additional leading spaces must not hide a quoted/flow scalar start.
+        require(value == value.strip(b" "), "paired QA unsupported workflow scalar spacing")
+        nodes.append((index, indent, sequence, key, value))
+        if value == b"|":
+            require(key == b"run" and sequence is None,
+                    "paired QA unsupported workflow block scalar")
+            scalar_indent = indent
+        elif value.startswith(b'"'):
+            require(re.fullmatch(rb'"(?:[^"\\]|\\.)*"', value) is not None,
+                    "paired QA unsupported multiline workflow quote")
+        elif value.startswith(b"'"):
+            require(re.fullmatch(rb"'(?:[^']|'')*'", value) is not None,
+                    "paired QA unsupported multiline workflow quote")
+        elif value.startswith(b"["):
+            require(re.fullmatch(rb"\[[A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*\]", value) is not None,
+                    "paired QA unsupported multiline workflow flow value")
+        elif value:
+            require(value[:1] not in b"-?:,[]{}#&*!|>'\"%@`"
+                    and b": " not in value and b" #" not in value
+                    and not value.endswith(b":"),
+                    "paired QA unsupported workflow scalar")
+    roots = [node for node in nodes if node[1] == 0]
+    require(len(roots) == 4 and all(node[2] is None for node in roots)
+            and [(node[3], node[4]) for node in roots] in [
+                [(b"name", b"ci"), (b"on", b""), (b"permissions", b""), (b"jobs", b"")],
+                [(b"name", b"ci"), (b"on", b"pull_request"), (b"permissions", b""), (b"jobs", b"")],
+            ] and nodes[0] == roots[0],
+            "paired QA workflow top-level defaults or environment unsupported")
+    jobs_index = roots[-1][0]
+    children = [node for node in nodes if node[0] > jobs_index]
+    jobs = [node for node in children if node[1] == 2]
+    require(bool(jobs) and children[0] == jobs[0]
+            and all(node[2] is None and not node[4] and re.fullmatch(rb"[a-z0-9_-]+", node[3])
+                    for node in jobs)
+            and len({node[3] for node in jobs}) == len(jobs),
+            "paired QA committed workflow jobs mapping missing or ambiguous")
+    anchors = [index for index, node in enumerate(jobs) if node[3] == JOB.encode()]
+    require(len(anchors) == 1, "paired QA committed workflow job missing or ambiguous")
+    pos = anchors[0]
+    return lines, jobs[pos][0] + 1, jobs[pos + 1][0] if pos + 1 < len(jobs) else len(lines)
+
+
 def _verify_workflow(workflow_source, reviewed_repo):
     """Recognize the narrow PLP-434 pin-to-checkout protocol, not arbitrary YAML.
 
     Require each complete step rather than accepting matching lines in comments,
     unrelated run scripts, or a checkout that occurs before the pin is computed.
     """
-    lines = workflow_source.splitlines()
-    # Only the existing workflow's root mapping is supported. Inherited env or
-    # run defaults could redirect the checked commands to another working tree.
-    root_keys = [line.split(b":", 1)[0] for line in lines
-                 if line and not line.startswith((b" ", b"#", b"\t"))]
-    require(root_keys == [b"name", b"on", b"permissions", b"jobs"],
-            "paired QA workflow top-level defaults or environment unsupported")
-    anchors = [index for index, line in enumerate(lines) if line == b"  tracker-qa-pair:"]
-    require(len(anchors) == 1, "paired QA committed workflow job missing or ambiguous")
-    start = anchors[0] + 1
-    end = next((index for index in range(start, len(lines))
-                if re.match(rb"^ {2}[^ \t#]", lines[index])
-                or re.match(rb"^[^ \t#]", lines[index])), len(lines))
+    lines, start, end = _workflow_job_bounds(workflow_source)
     job = lines[start:end]
     steps = [index for index, line in enumerate(job) if line == b"    steps:"]
     require(len(steps) == 1, "paired QA committed workflow steps missing or ambiguous")

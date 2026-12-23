@@ -160,7 +160,13 @@ for those run-associated parents, not a direct observation of the runner's
 execution step (`paired_qa.py::_verify_workflow`). The fixed recipe accepts only
 the ordered manual guard, primary checkout, pin, companion checkout, Node and
 Python setup, pinned dependency installation and QA step with their recognized
-options/environment. Extra/moved steps or workflow/job working-directory,
+options/environment. The recipe is resolved only as a direct, unique plain
+mapping child of the literal root `jobs:` node. The supported YAML subset
+rejects multiline quotes/flow values, aliases, directives, non-run block
+scalars and ambiguous indentation; indented `run: |` script content cannot
+supply job keys (`paired_qa.py::_workflow_job_bounds`;
+`test_workflow_recipe_must_be_direct_child_of_true_jobs_mapping`).
+Extra/moved steps or workflow/job working-directory,
 environment and defaults overrides are refused; unrelated commands cannot qualify.
 The three runner entry/dispatch/QA source files are read at the exact companion
 HEAD. A conservative token recognizer checks the required direct dispatch links,

@@ -839,3 +839,56 @@ def test_provider_requires_positive_result_for_each_mode(provider, change):
     host._paired_qa_job_log = lambda *_a: b"".join(lines)
     with pytest.raises(PairedQAError):
         host.observe_paired_qa(**args)
+
+
+@pytest.mark.parametrize("change", ["outside_jobs", "jobs_scalar", "root_multiline_quote", "sibling_multiline_quote",
+                                    "sibling_spaced_quote", "sibling_multiline_flow",
+                                    "nested_job", "duplicate_job", "duplicate_jobs", "sibling_block"])
+def test_workflow_recipe_must_be_direct_child_of_true_jobs_mapping(provider, change):
+    host, ep, args, _ = provider
+    key = f"repos/{REPO}/contents/{WORKFLOW}?ref={HEAD}"
+    workflow = base64.b64decode(ep[key]["content"])
+    prefix, job = workflow.split(b"jobs:\n", 1)
+    assert job.startswith(b"  tracker-qa-pair:\n")
+    # GitHub's displayed job name and successful runtime results stay intact;
+    # the exact committed recipe is absent from the real jobs mapping.
+    other = b"  elsewhere:\n    name: tracker-qa-pair\n    steps:\n      - run: echo success\n"
+    if change == "outside_jobs":
+        modified = b"name: ci\non: pull_request\npermissions: |\n" + job + b"jobs:\n" + other
+    elif change == "jobs_scalar":
+        modified = prefix + b"jobs: |\n" + job
+    elif change == "root_multiline_quote":
+        modified = b'name: ci\non: pull_request\npermissions: "text\n' + job + b'  end"\njobs:\n' + other
+    elif change in {"sibling_multiline_quote", "sibling_spaced_quote", "sibling_multiline_flow"}:
+        opening = {"sibling_multiline_quote": b'    name: "text\n',
+                   "sibling_spaced_quote": b'    name:   "text\n',
+                   "sibling_multiline_flow": b'    name: [text,\n'}[change]
+        closing = b'    end]\n' if change == "sibling_multiline_flow" else b'    end"\n'
+        modified = prefix + b"jobs:\n  elsewhere:\n" + opening + job + closing
+    elif change == "nested_job":
+        modified = prefix + b"jobs:\n  elsewhere:\n" + b"".join(b"  " + line for line in job.splitlines(keepends=True))
+    elif change == "duplicate_job":
+        modified = workflow + job
+    elif change == "duplicate_jobs":
+        modified = workflow + b"jobs:\n" + other
+    else:
+        modified = prefix + b"jobs:\n  elsewhere:\n    steps:\n      - name: Other\n        run: |\n" + b"".join(
+            b"        " + line for line in job.splitlines(keepends=True))
+    ep[key] = blob(WORKFLOW, modified)
+    ep[f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"] = blob(WORKFLOW, modified)
+    with pytest.raises(PairedQAError):
+        host.observe_paired_qa(**args)
+
+
+def test_workflow_direct_pair_job_can_follow_other_real_run_block(provider):
+    host, ep, args, _ = provider
+    key = f"repos/{REPO}/contents/{WORKFLOW}?ref={HEAD}"
+    workflow = base64.b64decode(ep[key]["content"])
+    previous_job = (
+        b"jobs:\n  other:\n    steps:\n      - name: Other\n        run: |\n"
+        b"          echo 'tracker-qa-pair:'\n          echo 'not a mapping'\n"
+    )
+    modified = workflow.replace(b"jobs:\n", previous_job, 1)
+    ep[key] = blob(WORKFLOW, modified)
+    ep[f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"] = blob(WORKFLOW, modified)
+    assert host.observe_paired_qa(**args)["verified_modes"] == ["shared", "distinct"]
