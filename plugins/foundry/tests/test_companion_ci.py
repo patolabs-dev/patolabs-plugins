@@ -772,6 +772,7 @@ def test_workflow_refuses_intermediate_checkout_mutation_or_redirect(provider, c
 
 @pytest.mark.parametrize("index,old,new", [
     (2, b'||git(foundry,["status","--porcelain","--untracked-files=no"])', b''),
+    (2, b'||git(repo,["status","--porcelain","--untracked-files=no"])', b''),
     (2, b'const source=join(foundry,', b'changeCheckout();const source=join(foundry,'),
     (1, b'scripts/run-tracker-qa-pair-ci.ts', b'scripts/elsewhere.ts'),
     (2, b'import {join,resolve} from "node:path";', b''),

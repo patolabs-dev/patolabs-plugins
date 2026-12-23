@@ -170,7 +170,8 @@ Extra/moved steps or workflow/job working-directory,
 environment and defaults overrides are refused; unrelated commands cannot qualify.
 The three runner entry/dispatch/QA source files are read at the exact companion
 HEAD. A conservative token recognizer checks the required direct dispatch links,
-top-level Git identity/clean-tracked guards, source paths, mode setup, successful
+top-level Git identity and clean-tracked guards for both DevHub and pinned
+Foundry after dependency setup and before database/QA work, source paths, mode setup, successful
 test loop and final marker (`tooling/foundry/codehosts/paired_qa_source.py::verify_sources`).
 The leaf runner's direct native named imports from `node:path` (`join`,
 `resolve`), `node:fs` and `node:child_process` must be top-level, unaliased

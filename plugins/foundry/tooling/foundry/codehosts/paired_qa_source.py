@@ -187,7 +187,8 @@ def _guard(items):
     ], top=True)
     identity, identity_end = _throw_guard(body,
         'git(foundry,["rev-parse","HEAD"])!==pin||git(foundry,["status","--porcelain","--untracked-files=no"])')
-    subject, subject_end = _throw_guard(body, '!env.DEVHUB_QA_HEAD||git(repo,["rev-parse","HEAD"])!==env.DEVHUB_QA_HEAD')
+    subject, subject_end = _throw_guard(body, '!env.DEVHUB_QA_HEAD||git(repo,["rev-parse","HEAD"])!==env.DEVHUB_QA_HEAD'
+        '||git(repo,["status","--porcelain","--untracked-files=no"])')
     source = _top_at(body, 'const source=join(foundry,"plugins/foundry"),python=env.QA_PAIR_PYTHON;')
     # Only the existing bounded setup of the child environment lies between the
     # identity guard and the test loop. No additional top-level statements.

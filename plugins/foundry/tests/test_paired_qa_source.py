@@ -17,7 +17,7 @@ async function main(){
  const git=(root:string,args:string[])=>execFileSync("git",["-C",root,...args],{encoding:"utf8"}).trim();
  if(git(foundry,["rev-parse","HEAD"])!==pin||git(foundry,["status","--porcelain","--untracked-files=no"]))
    throw new Error("fixture");
- if(!env.DEVHUB_QA_HEAD||git(repo,["rev-parse","HEAD"])!==env.DEVHUB_QA_HEAD)throw new Error("fixture");
+ if(!env.DEVHUB_QA_HEAD||git(repo,["rev-parse","HEAD"])!==env.DEVHUB_QA_HEAD||git(repo,["status","--porcelain","--untracked-files=no"]))throw new Error("fixture");
  await assertFreshTrackerDatabase(env.DATABASE_URL);
  const source=join(foundry,"plugins/foundry"),python=env.QA_PAIR_PYTHON;
  if(!python||!python.startsWith("/"))throw new Error("fixture");
@@ -94,6 +94,11 @@ def test_recognized_synthetic_runner_dispatch_and_guard():
     (2, b'["rev-parse","HEAD"])!==pin', b'["rev-parse","HEAD"])===pin'),
     (2, b'||git(foundry,["status","--porcelain","--untracked-files=no"])', b''),
     (2, b'!env.DEVHUB_QA_HEAD||git(repo,["rev-parse","HEAD"])!==env.DEVHUB_QA_HEAD', b'false'),
+    (2, b'||git(repo,["status","--porcelain","--untracked-files=no"])', b''),
+    (2, b'||git(repo,["status","--porcelain","--untracked-files=no"])',
+        b'||git(foundry,["status","--porcelain","--untracked-files=no"])'),
+    (2, b'||git(repo,["status","--porcelain","--untracked-files=no"])',
+        b'||git(repo,["status","--porcelain","--untracked-files=all"])'),
     (2, b'if(git(foundry,', b'if(false&&git(foundry,'),
     (2, b'await assertFreshTrackerDatabase', b'return;await assertFreshTrackerDatabase'),
     (2, b'const source=join(foundry,', b'const source=join(repo,'),
