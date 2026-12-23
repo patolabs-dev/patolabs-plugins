@@ -1,17 +1,17 @@
 """Synthetic QA only: native runner, inherited boundary, real issue.merge."""
-import os
 import time
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
-from foundry import issue, merge_boundary, write
+from foundry import issue, write
 from foundry.campaign_coordinator import CampaignRevalidationError, EffectEnvelope, StepReceipt, _digest
 from foundry.campaign_runtime import CampaignEffectStore, FoundryPrimitiveRunner
 from foundry.devhub_recipe_consent import DevHubConsentPort
 from foundry.qa_promotion import (
-    FixtureMergeObservation, QAPromotionHttpClient, observe_stored_fixture_merge,
+    FixtureMergeObservation, QAPromotionHttpClient, SyntheticQAMergeChild,
+    observe_stored_fixture_merge,
 )
 from test_issue_merge import _valid_review_proof, _youtrack_transport
 
@@ -74,10 +74,13 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
         if mode == "lost_merge":
             raise RuntimeError("fixture transport lost after actual merge")
         return SimpleNamespace(merged=True, sha=RESULT, head=pr.head)
-    host = SimpleNamespace(name="github", resolve_repo=lambda: "acme/demo", get_pr=read_pr,
+    tracker.isolated_qa = True
+    host = SimpleNamespace(isolated_qa=True, name="github", resolve_repo=lambda: "acme/demo", get_pr=read_pr,
                            merge_pr=merge, delete_branch=lambda *_: None)
-    monkeypatch.setattr(issue.foundry, "tracker", lambda: tracker)
-    monkeypatch.setattr(issue.foundry, "codehost", lambda: host)
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("configured service or external child reached by QA")
+    monkeypatch.setattr(issue.foundry, "tracker", forbidden)
+    monkeypatch.setattr(issue.foundry, "codehost", forbidden)
     monkeypatch.setattr(write, "issue_binding", lambda *_: None)
     monkeypatch.setattr(issue, "_observe_receipt", lambda *_: None)
     monkeypatch.setattr(write, "preflight_merge_effect", lambda *_: None)
@@ -99,21 +102,15 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
             records.append(receipt)
             return receipt
     promotion = FixtureAdmission(events, mode)
+    child = SyntheticQAMergeChild(host, tracker)
     runner = FoundryPrimitiveRunner(tmp_path, worktree_directory=tmp_path / "trees", receipts=Receipts(tmp_path / "effects.sqlite3"),
                                     attempt_id="attempt-1", devhub_consent=DevHubConsentPort(lambda _: None),
-                                    qa_promotion=promotion)
+                                    qa_promotion=promotion, qa_codehost=host, qa_child=child, qa_native_lease_id="native-lease-1", runner=forbidden)
     runner.worktree = lambda *_: tmp_path
     runner._codehost_coordinates = lambda _: (tmp_path, host, "acme/demo", read_pr())
     # Authenticated receipt transport verdict; native child PR/CI/review rechecks stay real.
     runner._human_authority = lambda *_a, **_kw: "receipt-1"
     runner._read_named_authority = lambda *_a, **_kw: (int(time.time() * 1000) + 60_000, 3)
-    def child(argv, **_kwargs):
-        try:
-            merge_boundary.main([argv[-5], argv[-4], argv[-3], str(os.dup(int(argv[-2]))), argv[-1]])
-        except SystemExit as exc:
-            raise RuntimeError(str(exc)) from None
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-    runner._run = child
     envelope = EffectEnvelope("campaign-1", "command-1", "NRP", "DEMO-1", "DEMO-7", 1,
                               "merge", "effect-merge", "work-merge", "lease-1",
                               int(time.time() * 1000) + 60_000, "d" * 64, "e" * 64, "f" * 64, None, 0)
@@ -143,6 +140,7 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
             tmp_path, worktree_directory=tmp_path / "trees",
             receipts=Receipts(tmp_path / "effects.sqlite3"), attempt_id="attempt-1",
             devhub_consent=DevHubConsentPort(lambda _: None), qa_promotion=promotion,
+            qa_codehost=host, qa_child=child, qa_native_lease_id="native-lease-1", runner=forbidden,
         )
         recovered._codehost_coordinates = runner._codehost_coordinates
         if mode == "lost_merge":
@@ -167,7 +165,7 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
 
         from datetime import datetime, timezone
         from foundry.qa_promotion import observe_stored_fixture_delivery
-        observed_at = datetime.fromtimestamp((journal[0].merged_at_ms + 1) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        observed_at = datetime.fromtimestamp((journal[0].merged_at_ms + 999) // 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         contract = {"schema": "foundry-native-delivery-contract.v1", "project": "acme/demo",
                     "target": {"id": "fixture-target", "kind": "oci_runtime"},
                     "source": {"id": "fixture-source", "adapter": "oci_runtime_readonly", "version": "v1"},
@@ -197,6 +195,84 @@ def test_qa_transport_is_off_without_explicit_fixture():
     with pytest.raises(ValueError, match="isolated"):
         QAPromotionHttpClient("https://example.invalid", "x" * 32, enabled=True,
                               isolated_qa=True, projects=("NRP", "NRS"))
+
+
+@pytest.mark.parametrize("missing", ["child", "codehost", "mismatched-child"])
+def test_qa_refuses_missing_synthetic_child_before_any_external_action(tmp_path, missing):
+    host = SimpleNamespace(isolated_qa=True)
+    child = SyntheticQAMergeChild(host, SimpleNamespace(isolated_qa=True))
+    calls = []
+    options = dict(qa_promotion=object(), qa_codehost=host, qa_child=child)
+    if missing == "child":
+        options["qa_child"] = None
+    elif missing == "codehost":
+        options["qa_codehost"] = None
+    else:
+        options["qa_child"] = SyntheticQAMergeChild(SimpleNamespace(isolated_qa=True), child.tracker)
+    with pytest.raises(ValueError, match="synthetic QA child"):
+        FoundryPrimitiveRunner(tmp_path, worktree_directory=tmp_path / "trees",
+            receipts=object(), runner=lambda *_a, **_k: calls.append(True),
+            devhub_consent=DevHubConsentPort(lambda _: None), **options)
+    assert calls == []
+    assert not (tmp_path / "trees").exists()
+
+
+def test_explicit_qa_fixture_cannot_fall_back_to_any_external_child(tmp_path):
+    host = SimpleNamespace(isolated_qa=True)
+    runner = FoundryPrimitiveRunner(tmp_path, worktree_directory=tmp_path / "trees",
+        receipts=object(), devhub_consent=DevHubConsentPort(lambda _: None),
+        qa_promotion=object(), qa_codehost=host,
+        qa_child=SyntheticQAMergeChild(host, SimpleNamespace(isolated_qa=True)))
+    with pytest.raises(CampaignRevalidationError, match="external_child_forbidden"):
+        runner._run(["unused"], cwd=tmp_path, operation="merge")
+    with pytest.raises(CampaignRevalidationError, match="external_child_forbidden"):
+        runner.runner(["unused"])
+    with pytest.raises(CampaignRevalidationError, match="synthetic_worktree_required"):
+        runner.worktree("campaign-1", "NRP-2")
+    with pytest.raises(CampaignRevalidationError, match="synthetic_primitive_required"):
+        runner._issue_command(None, "start")
+
+
+@pytest.mark.parametrize("merged_ms,stamp,accepted", [
+    (1797940800900, "2026-12-22T12:00:00Z", False),
+    (1797940800900, "2026-12-22T12:00:01Z", True),
+    (1797940800000, "2026-12-22T12:00:00Z", True),
+    (1797940800000, "2026-12-22T11:59:59Z", False),
+    (1797940800900, "2026-12-22T12:00:00.900Z", False),
+    (1797940800900, None, False),
+])
+def test_stored_delivery_refuses_noncausal_target_before_receipt(monkeypatch, merged_ms, stamp, accepted):
+    from dataclasses import asdict
+    from foundry import delivery_contract
+    from foundry.qa_promotion import observe_stored_fixture_delivery
+
+    envelope = EffectEnvelope("campaign-1", "command-1", "NRP", "NRP-1", "NRP-2", 1,
+                              "merge", "effect-merge", "work-merge", "lease-1", merged_ms + 1000,
+                              "d" * 64, "e" * 64, "f" * 64, None, 0)
+    record = {"phase": "armed", "envelope": asdict(envelope), "cas": {"id": "reservation-1"},
+              "armed": {"dispatch_id": "dispatch-1", "deadline_ms": merged_ms + 1000},
+              "payload": {"pr": {"head_sha": HEAD}}}
+    calls = []
+    def receipt(*_args, **kwargs):
+        calls.append(kwargs)
+        return {"subject": {"not_before": kwargs["not_before"]}}
+    monkeypatch.setattr(delivery_contract, "observe_native_delivery", receipt)
+    client = SimpleNamespace(observe_delivery=lambda **kwargs: kwargs["payload"]["receipt"])
+    def observe():
+        return observe_stored_fixture_delivery(client, read_coordinate=lambda _: record,
+            effect_id=envelope.effect_id, read_merge_source=lambda _: FixtureMergeObservation(
+                RESULT, merged_ms, "sha256:" + "f" * 64, (envelope.issue_id,)),
+            read_target_source=lambda: {"observed_at": stamp}, contract={}, evaluated_at=stamp)
+    if accepted:
+        result = observe()
+        # Exact server-v1 subject and digest input remain rounded down, while
+        # the independent target observation satisfies the millisecond boundary.
+        assert result["subject"]["not_before"] == "2026-12-22T12:00:00Z"
+        assert len(calls) == 1
+    else:
+        with pytest.raises(ValueError, match="actual fixture merge"):
+            observe()
+        assert calls == []
 
 
 @pytest.mark.parametrize("change,expected", [
@@ -344,17 +420,20 @@ def test_invalid_or_replayed_arm_cannot_authorize(field, value):
         armed_deadline(response, cas, now_ms=100)
 
 
-@pytest.mark.parametrize("mode,approved,scoped", [
-    ("named-v2", True, True), ("local-v1", True, True),
-    ("named-v2", False, True), ("named-v2", True, False),
+@pytest.mark.parametrize("mode,approved,scoped,fallback", [
+    ("named-v2", True, True, None), ("local-v1", True, True, None),
+    ("named-v2", False, True, None), ("named-v2", True, False, None),
+    ("named-v2", True, True, "primitive"), ("named-v2", True, True, "executor"),
 ])
-def test_native_provider_composes_only_exact_named_fixture(tmp_path, monkeypatch, mode, approved, scoped):
+def test_native_provider_composes_only_exact_named_fixture(tmp_path, monkeypatch, mode, approved, scoped, fallback):
     from foundry import campaign_runtime as runtime
     from foundry.command_worker import ExecutionAuthorization, _binding_digest
     from foundry.qa_promotion import QAPromotionFixture
     from test_campaign_runtime import command, observation, FakeRouting, FakeEscalationStore
 
-    item = replace(command(), project="NRP", epic_id="NRP-1")
+    from foundry.devhub_commands import CommandLease
+    item = replace(command(), project="NRP", epic_id="NRP-1",
+                   lease=CommandLease("native-lease", "fixture-worker", 60_000, 10_000))
     authority = SimpleNamespace(observation=observation(), waves=(("NRP-2",),), blockers=(),
                                 recipe_testers=(("NRP-2", "fixture-tester"),))
     source = SimpleNamespace(load=lambda _: authority, now_ms=lambda: 10_000)
@@ -362,14 +441,18 @@ def test_native_provider_composes_only_exact_named_fixture(tmp_path, monkeypatch
                                    isolated_qa=True, projects=("NRP", "NRS"))
     assembled = []
     def fixture_primitive(*args, **kwargs):
+        if fallback == "primitive":
+            kwargs = {key: value for key, value in kwargs.items() if not key.startswith("qa_")}
         runner = FoundryPrimitiveRunner(*args, **kwargs)
         assembled.append(runner)
         return runner
+    host = SimpleNamespace(isolated_qa=True, get_pr=lambda *_: None,
+                           merge_pr=lambda *_: None, resolve_repo=lambda *_: "fixture/repo")
     fixture = QAPromotionFixture(
         client, (("NRP", item.id, _binding_digest(item) if scoped else "e" * 64),),
-        fixture_primitive, lambda *_a, **_kw: object(),
-        SimpleNamespace(isolated_qa=True, get_pr=lambda *_: None,
-                        merge_pr=lambda *_: None, resolve_repo=lambda *_: "fixture/repo"),
+        fixture_primitive, lambda *_a, **_kw: (
+            object.__new__(runtime.IsolatedClaudeIssueExecutor) if fallback == "executor" else object()),
+        host, synthetic_child=SyntheticQAMergeChild(host, SimpleNamespace(isolated_qa=True)),
         isolated_qa=True,
     )
     monkeypatch.setattr(runtime, "_load_claude_policy", lambda *_a, **_kw: FakeRouting())
@@ -392,6 +475,11 @@ def test_native_provider_composes_only_exact_named_fixture(tmp_path, monkeypatch
         with pytest.raises(CampaignRevalidationError):
             provider._composition(item, authorization, heartbeat=lambda: item, attempt_id="attempt-1")
         assert assembled == []
+    elif fallback:
+        with pytest.raises(CampaignRevalidationError, match="synthetic_.*_required"):
+            provider._composition(item, authorization, heartbeat=lambda: item, attempt_id="attempt-1")
+        with pytest.raises(CampaignRevalidationError, match="external_child_forbidden"):
+            provider.implementation_runner(["unused"])
     else:
         # start and resume share this actual provider assembly; no direct primitive injection.
         for _ in range(2):
@@ -493,3 +581,114 @@ def test_explicit_abandon_only_definitive_unarmed_fixture(tmp_path, scenario):
             abandon_stored_unarmed_fixture(client, read_coordinate=reopened.qa_coordinate, effect_id=envelope.effect_id)
     assert writes == ([{"project": "NRP", "command_id": "command-1", "payload": {**payload, "cas": cas}}]
                       if scenario in {"held", "lost_abandon"} else [])
+
+
+@pytest.mark.parametrize("mode", ["ok", "lost_merge", "busy", "lost"])
+def test_native_provider_start_and_restart_reach_parent_proof_boundary(tmp_path, monkeypatch, mode):
+    from dataclasses import asdict
+    from foundry import devhub_recipe_consent as recipe
+    from foundry.campaign_coordinator import CampaignStore
+    from foundry.devhub_commands import CommandLease
+    from foundry.command_worker import _binding_digest
+    from qa_native_fixture import native_coordinates, native_provider
+    from test_campaign_runtime import command
+
+    now = int(time.time() * 1000)
+    item = replace(command(), project="NRP", epic_id="NRP-1", state="running", max_cost_cents=500,
+                   max_concurrency=1, lease=CommandLease("lease-1", "fixture-worker", now + 60000, now))
+    actor = "human:00000000-0000-0000-0000-000000000001"
+    plan_binding = {"schema_version": recipe.PLAN_SCHEMA, "project": item.project,
+        "preview_id": item.preview_id, "preview_version": 1, "preview_digest": item.preview_digest,
+        "snapshot_digest": item.snapshot_digest, "policy_digest": item.policy_digest, "plan_digest": "f" * 64,
+        "access_epoch": 1, "governance_version": 1, "approver": actor, "expires_at": now + 60000,
+        "recipe_testers": {"NRP-2": actor}}
+    packet = {"native_command": asdict(item), "project": "NRP", "commandId": item.id,
+        "epic": item.epic_id, "issue": "NRP-2", "state_dir": str(tmp_path / "state"),
+        "merge_facts": str(tmp_path / "fake-codehost.json"), "mode": mode, "expires_at": now + 60000,
+        "pr": {"repository": "fixture/synthetic", "number": 2, "url": "https://github.com/fixture/synthetic/pull/2",
+               "base": "main", "base_sha": "d" * 40, "head_sha": HEAD},
+        "recipe_testers": {"NRP-2": actor}, "recipe_plan_digest": _digest(plan_binding),
+        "native_plan_digest": "f" * 64, "base": "http://127.0.0.1:8000", "token": "x" * 32}
+    coords = native_coordinates(packet, monkeypatch)
+    packet["pr"].update(review_digest=coords["review_digest"], ci_digest=coords["ci_digest"])
+    binding = {key: value for key, value in coords.items() if key != "merge_effect_id"}
+    binding.update(project="NRP", command_id=item.id, command_version=item.version,
+        attempt=1, issue="NRP-2", issue_version=1, pause_sequence=4, pr_url=packet["pr"]["url"], head_sha=HEAD,
+        effect_id=coords["request_id"], requested_actor=actor, expires_at=now + 60000,
+        access_epoch=1, governance_version=1)
+    def recipe_read(_self, _method, path, **_kwargs):
+        if path.endswith("/recipe-mode"):
+            return {"schema_version": recipe.MODE_SCHEMA, "project": "NRP", "command_id": item.id,
+                    "preview_id": item.preview_id, "recipe_mode": "named-v2"}
+        if "/recipe-plans/" in path:
+            return {"schema_version": recipe.PLAN_SCHEMA, "approved": {"digest": _digest(plan_binding),
+                "approval_id": "00000000-0000-0000-0000-000000000002", "approved_at": now - 1, "binding": plan_binding}}
+        if "/recipe-requests/" in path:
+            return {"schema_version": recipe.SCHEMA, "binding": binding}
+        assert "/recipe-consents/" in path
+        return {"schema_version": recipe.SCHEMA, "receipt_id": "receipt-1", "actor": actor,
+                "accepted_at": now - 1, "binding": binding}
+    monkeypatch.setattr(recipe.RecipeConsentHttpReader, "_request", recipe_read)
+    client = QAPromotionHttpClient(packet["base"], packet["token"], enabled=True,
+                                   isolated_qa=True, projects=("NRP", "NRS"))
+    events = []
+    admission = FixtureAdmission(events, mode)
+    monkeypatch.setattr(client, "reserve", admission.reserve)
+    monkeypatch.setattr(client, "arm", admission.arm)
+    monkeypatch.setattr(client, "status", admission.status)
+    provider, command, authorization = native_provider(packet, monkeypatch, client)
+    result = provider.launch(command, authorization, effect_id=command.id,
+                             heartbeat=lambda: command, reconcile_capacity=lambda _: None)
+    store = CampaignStore(tmp_path / "state" / "campaigns" / item.id / "campaign.sqlite3")
+    merge = store.effect(item.id, packet["issue"], 1, "merge")
+    assert merge is not None, store.campaign(item.id).reason
+    if mode == "busy":
+        assert (result.status, store.campaign(item.id).reason) == ("paused", "qa_promotion_busy")
+        assert store.issue(item.id, packet["issue"])["merge_dispatch_started"] is False
+        admission.mode = "ok"
+    elif mode == "lost":
+        assert result.status == "paused"
+        assert not (tmp_path / "fake-codehost.json").exists()
+        assert not store.issue(item.id, packet["issue"])["merge_dispatch_started"]
+    elif mode == "lost_merge":
+        assert result.status == "paused"
+        assert store.issue(item.id, packet["issue"])["merge_dispatch_started"] is True
+        assert merge[2] == "intent"
+    else:
+        assert (result.status, store.campaign(item.id).reason) == ("completed", None)
+    if mode != "ok":
+        # A new provider instance must recover exclusively from durable ledgers.
+        provider, command, authorization = native_provider(packet, monkeypatch, client)
+        result = provider.resume(command, provider.resolve(item.id, _binding_digest(item)), authorization,
+                                  heartbeat=lambda: command, reconcile_capacity=lambda _: None)
+    if mode == "lost":
+        assert result.status == "paused"
+        assert events.count("arm") == 1
+        assert not (tmp_path / "fake-codehost.json").exists()
+    else:
+        # The exact QA squash result now survives parent acceptance verification
+        # without replacing PR-head coordinates or weakening legacy proofs.
+        assert (result.status, store.campaign(item.id).reason) == ("completed", None)
+        assert store.effect(item.id, packet["issue"], 1, "merge")[:2] == merge[:2]
+        assert store.effect(item.id, packet["issue"], 1, "merge")[2] == "completed"
+        assert store.effect(item.id, item.epic_id, 1, "sync-parent-acceptance")[2] == "completed"
+        assert store.effect(item.id, item.epic_id, 1, "close-epic")[2] == "completed"
+        primitive = CampaignEffectStore(tmp_path / "state" / "campaigns" / item.id / "primitive-receipts.sqlite3")
+        persisted = primitive.qa_coordinate(merge[0])
+        assert persisted["merge_result_sha"] == RESULT
+        assert persisted["payload"]["pr"]["head_sha"] == HEAD
+        assert persisted["payload"]["lease_id"] == item.lease.id
+        assert persisted["payload"]["lease_id"] != persisted["envelope"]["lease_id"]
+        from foundry.campaign_coordinator import ParentAcceptanceProof, CampaignError
+        exact_receipt = primitive.coordinates(item.id, packet["issue"], 1, "merge")[0]
+        parent_proof = ParentAcceptanceProof(item.id, item.epic_id, persisted["envelope"]["binding_digest"],
+            item.snapshot_digest, 1, ((packet["issue"], merge[0], exact_receipt.proof_digest),),
+            (("ac-1", "a" * 64, packet["issue"]),))
+        primitive.verify_parent_acceptance_proof(parent_proof)
+        with pytest.raises(CampaignError, match="merge parent contradictoire"):
+            primitive.verify_parent_acceptance_proof(replace(parent_proof, children=(
+                (packet["issue"], merge[0], _digest([merge[0], packet["pr"]["number"], HEAD])),)))
+        with pytest.raises(CampaignRevalidationError, match="coordinate_changed"):
+            primitive.record_qa_merge_result(EffectEnvelope(**persisted["envelope"]),
+                                             "e" * 40, attempt_id=persisted["attempt_id"])
+        assert events.count("arm") == 1

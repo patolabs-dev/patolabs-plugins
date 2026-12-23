@@ -1,8 +1,13 @@
 # Optional isolated QA promotion bridge
 
 `FoundryPrimitiveRunner.qa_promotion` defaults to `None`; its constructor requires
-`devhub_consent` when the port is injected. No production startup composes this
-port. See `tooling/foundry/campaign_runtime.py::FoundryPrimitiveRunner.__init__`.
+`devhub_consent`, an explicit synthetic codehost and `SyntheticQAMergeChild` when
+the port is injected. QA refuses the generic child runner and worktree commands;
+its fixed in-process child binds synthetic tracker/codehost adapters before calling
+the native socket boundary. See
+`tooling/foundry/campaign_runtime.py::FoundryPrimitiveRunner.__init__`,
+`FoundryPrimitiveRunner._issue_command` and
+`tooling/foundry/qa_promotion.py::SyntheticQAMergeChild`.
 
 The native `merge_issue.before_write` callback reserves the exact named human-gate
 request and PR coordinates before `engage`. Its `final_authority` callback arms the
@@ -32,6 +37,14 @@ the native receipt. Callers supply separate scoped fixture observer clients; the
 server authenticates their distinct identities. Neither helper triggers deployment.
 See `tooling/foundry/qa_promotion.py`.
 
+`observe_stored_fixture_delivery` requires the target observation to be at or after
+the actual independently read `merged_at_ms`, rounded **up** to the next UTC second
+when fractional. Missing, malformed or earlier timestamps refuse before receipt
+construction or submission. The v1 subject retains the server's rounded-down
+`not_before` and exact digest input. See
+`tooling/foundry/qa_promotion.py::observe_stored_fixture_delivery` and
+`tests/test_qa_promotion.py::test_stored_delivery_refuses_noncausal_target_before_receipt`.
+
 `tests/test_qa_promotion.py` exercises the native runner, inherited socket bridge and
 real issue merge with synthetic tracker/codehost adapters. Its admission double is
 not qualification of the paired server, production source mapping or deployment.
@@ -42,9 +55,9 @@ The HTTP test checks the wire and credential separation with an injected transpo
 The native `CampaignCommandEffectProvider` composes the optional
 `QAPromotionFixture` only through explicitly supplied programmatic synthetic
 fixture wiring: named V2, exact project/command/binding, NRP/NRS, loopback HTTP,
-a fixture executor and fixture codehost. Start and resume reuse this same
-composition. There is no production CLI, configuration toggle or installation
-path for it. No provider is called.
+a synthetic executor, codehost and child. Launch and resume reuse this composition;
+the provider rejects a factory returning the configured implementation executor.
+See `tooling/foundry/campaign_runtime.py::CampaignCommandEffectProvider._composition`.
 
 The existing private SQLite `CampaignEffectStore` persists the exact immutable
 effect envelope, attempt, request, PR/gates, held CAS, arm intent and armed
@@ -66,8 +79,9 @@ is triggered by the bridge.
 Use a **disposable** checkout of DevHub at
 `315858f5d11f1f48af58056bddc02d087f553b3a` (DEVHUB-235), not a live service
 or your regular checkout. The adapter in `tooling/qa/plp434/` overlays its
-native integration test to run the actual Foundry provider composition with
-the durable store and independent observer subprocesses. Existing DevHub
+native integration test to call `CampaignCommandEffectProvider.launch` and
+`resume`, with `CampaignStore`, primitive receipts and independent observer
+subprocesses. Existing DevHub
 routes, session/credential checks and SQL are not replaced. Prepare a
 fresh migrated PostgreSQL database whose name begins `devhub_ci_`, a Python
 with pytest, and DevHub dependencies, following DevHub's
@@ -75,6 +89,8 @@ with pytest, and DevHub dependencies, following DevHub's
 
 ```sh
 # FOUNDRY_QA_ROOT is the absolute Foundry plugin folder, not the monorepo root.
+# Apply only to the disposable DevHub checkout, never the active PR.
+git apply "$FOUNDRY_QA_ROOT/tooling/qa/plp434/devhub_causal_fixture.patch"
 python3 "$FOUNDRY_QA_ROOT/tooling/qa/plp434/devhub_overlay.py" tests/foundry-named-recipe.integration.test.ts
 export DEVHUB_TRACKER_INTEGRATION=1 DEVHUB_NAMED_RECIPES_QUALIFICATION=1
 export QA_PAIR_TEST="$FOUNDRY_QA_ROOT/tooling/qa/plp434/paired_worker.py"
@@ -85,18 +101,20 @@ corepack pnpm exec vitest run tests/foundry-named-recipe.integration.test.ts
 QA_PAIR_DISTINCT=1 corepack pnpm exec vitest run tests/foundry-named-recipe.integration.test.ts
 ```
 
-The test seeds two whole Epics (NRP and NRS), real named-recipe consent,
-loopback native Next HTTP handlers and PostgreSQL. The fake codehost produces
-a synthetic merge with lost reply, then the native worker reopens its SQLite
-store and reconciles the exact dispatch without another merge. For one shared
-target, B remains busy before/after A's merge until the independent observer
-submits the verified exact destination proof; for distinct targets B can arm
-while A is armed. Separate fixture observer credentials and target facts
-supply an independently recomputed native receipt. The source agents,
-codehost, CI, execution, target facts and provider are synthetic: this proves
-the cross-project QA contract, not real project deployment, production target
-mapping, production authority, or end-to-end live model execution. Installation
-and activation remain OFF.
+The fixture seeds two Epic graphs (NRP and NRS), named-recipe consent, loopback
+native Next HTTP handlers and PostgreSQL. Synthetic adapters provide Git, tracker,
+implementation and codehost facts; the native CI and acceptance-proof validators
+remain in the path. The interruption occurs after the native child returns and
+before its primitive receipt is written. Another worker process reopens both
+SQLite journals and calls provider `resume`; the codehost adapter asserts the
+real coordinator dispatch marker at the sole merge call. See
+`tests/qa_native_fixture.py` and `tooling/qa/plp434/paired_worker.py`.
+
+For a shared target the overlay asserts B remains busy through recovery and every
+invalid proof until exact proof; distinct targets form a separate DevHub lane
+case, not evidence that PLP-434 AC2's unqualified second-Epic wording is satisfied.
+The refusal matrix and independent observer identities are in
+`tooling/qa/plp434/devhub_overlay.py` and `observer.py`.
 
 If another ticket reaches the merge gate but has not yet written an intent at
 campaign suspension, it has not crossed the dispatch boundary and does not
@@ -104,27 +122,81 @@ prevent revalidating the exact busy intent. Persisted intents must still be
 unengaged, match their complete effect/work identities, and carry no receipt;
 any interrupted dispatch is reconciled instead of retried.
 
-### Executed paired evidence
+### Qualification limits
 
-On 23 December 2026 (CET), both exact overlay cases passed on fresh disposable
-PostgreSQL databases, actual native Next handlers and Python provider
-composition. Test output hashes (SHA-256):
+The earlier paired evidence at `539cf057231d9e92743f7ad7b7d107cfa5b0d947`
+called `merge_issue` directly and substituted an in-memory engagement marker.
+It did not qualify full native execution or coordinator recovery; see that
+revision's `tooling/qa/plp434/paired_worker.py`.
+
+The native launch/restart fixture now persists the observed squash result in
+the exact armed synthetic coordinate before the primitive merge receipt. The
+parent acceptance verifier checks the effect, immutable binding, attempt, PR
+head/base/number and result SHA before validating the child digest. Ordinary
+non-QA receipts retain the existing PR-head digest contract. Native local
+tests complete the parent steps after normal merge, busy/unengaged resume and
+lost response/reconciliation, refuse conflicting result rewrites and a forged
+HEAD digest, and leave the lost arm case paused. A terminal command is
+resolved, never passed back to resume or dispatched again.
+
+The remote promotion reserve/arm payload uses the exact DevHub command worker
+lease, not the coordinator's independent local journal lease. The actual
+native composition binds that lease and fails closed if absent. The
+fixture's authority source retains the frozen preview's parent version;
+live tracker parent changes are independently reconciled through native gates.
+
+Observed by source inspection at the pinned DevHub revision: its
+`src/tracker/foundry-qa-fixture.ts::qaReceiptFromObservation` floors
+`merged_at_ms` and rejects only observations before that whole second;
+`src/tracker/foundry-qa-promotion.ts::observeQaPromotionDelivery` recomputes this
+same receipt. An observation at `12:00:00Z` for a merge at `12:00:00.900Z`
+therefore remains admissible to that server validator. The local stored observer
+now refuses this case before receipt construction; server validation remains
+unqualified at the actual millisecond boundary. DevHub is not modified here.
+
+An independent causal server correction was prepared and tested in a separate
+disposable DevHub checkout (315858f plus a local patch): reject
+`observed < merge.merged_at_ms`, while keeping the v1 canonical whole-second
+subject/digest unchanged. 16 local tests, native PostgreSQL integration and
+typecheck pass in that copy; the actual DevHub PR #195 was not changed because
+its interrupted review still requires human recovery. Paired qualification
+against this corrected copy is therefore conditional QA, not deployment or
+proof of the unmodified remote branch.
+
+### Executed native campaign evidence (conditional QA)
+
+23 December 2026 CET: both final paired integration runs passed the complete
+DevHub named recipe test, including real native `provider.launch/resume`,
+two complete synthetic Epic graphs and independent proof. A's native merge
+response is lost, the coordinator's durable intent and dispatch marker survive,
+a separate worker reconciles without dispatching again, and the parent
+acceptance/closure completes with the exact squash-result proof. On a shared
+target B remains unengaged and resumable through all invalid receipts until
+exact release; A and B each dispatch once. On distinct targets the independent
+DevHub lane case admits B while A remains armed. Completed replay is read-only
+and delivery receipt replay uses the identical original evaluation timestamp.
+The paired test uses actual native Next handlers, credentials and PostgreSQL on
+a disposable copy of DevHub 315858f with the included causal correction patch
+applied locally; no actual DevHub branch or production is updated. The shared
+case qualifies the explicit shared-target behavior, while the independent lane
+case remains separate pending clarification of PLP-434 AC2's wording.
+Synthetic codehost, tracker, CI, executor and target facts are used; no actual
+provider/model, merge to a real repository, activation or deployment occurred.
 
 | Case | Outcome | Duration | Log SHA-256 |
 | --- | --- | ---: | --- |
-| Shared target, lost merge response, recovery, proof then next Epic | 1/1 | 23.65 s | aee15950d8792df87562310a463bfa79bb46eb6fe07efd5c9b715a443c35e6ba |
-| Distinct targets, second while first armed, exact independent proofs | 1/1 | 23.44 s | ecff40448ac04935d7a9839e7795c4c99ec15c6abbcb1bce2a0bc7e116fe1f8a |
+| Shared target, exact full native recovery, invalid proofs and verified release | 1/1 | 31.72 s | 9bf523dab66ac5934d18c23f6c9e6eeceb91491873b36006b61dbf4bf65f3033 |
+| Distinct targets, separate lane case, exact full native recovery and receipt | 1/1 | 25.96 s | 56976ae40c62d9b8a1d61985f6f7497c7efc6a19b13fb5fa2d1fae0938ab572e |
 
-Exact source hashes for the runs:
+Sources (SHA-256):
+- DevHub causal fixture patch: 9979d7f76a45ffa60d7fb8960b6397bf2b3d3f1a5f7aab5aaf88df273812b0a7; patched server fixture validator: e3202d2a195c49caacde80ebc5b2dc20ba361df7fc570c4d945fc938a3e3cb5d
+- `campaign_runtime.py`: bc7109ad7f51770127f602dcb0921d5c65035101f1ca8d45bffe258414895ecb
+- `qa_promotion.py`: ab83e23025ee7a3ab233e82d48c6c0d88dbec9132cd3078412128d21ba9514d0
+- `qa_native_fixture.py`: 5de3e9917bf2ecccf78f987abc1de2c5f2d0561f4de461f471ee624d8bbef60d
+- `devhub_overlay.py`: 141265f81f87aa02aacf615cdd439a99a53197ee85871c99546ab9220a8a5cba
+- `observer.py`: 76e7e60b8286baff0ac036c6c867ede29fcde4e3e7cf16f516a0901baca4e788
+- `paired_worker.py`: b67f3f841a751f06e32e37ce4b30af6671995118fbe98aa30b737e30ed58081f
 
-- `campaign_runtime.py`: ef89e2d0642e3f1e910ead78a813cb7dc434d0427dc820840b7b1478d3b03291
-- `qa_promotion.py`: 3eb4fd13d62ab5e376669461c460367f81612826fb7724b54c08676db546c63e
-- `devhub_overlay.py`: 636f515f26a8ee48a6156ce45c2cc0a33175eef8607c23785ad42ce61ecc2010
-- `paired_worker.py`: 604f72846bd9f7cd8fcdb6cbb07fb5034d61831526a95b05c66548505913c3c3
-- `observer.py`: 61e4071552fce592db42095e1a6d7f4f455b537cdccc2425d8bc496e204988e6
-
-389 focused local tests passed, including campaign reconciliation, effect
-journals, native merge and explicit unarmed fixture abandon; Ruff and
-diff check passed. The unarmed abandon helper is covered by local tests
-and DevHub's native server CAS tests, not by the two merge scenarios above.
-No production endpoint, codehost effect, model or deploy was invoked.
+633 focused tests and 67 subtests passed, Ruff and diff check passed. The
+disposable integration test timeout is 90 seconds to accommodate the native
+child/observer matrix; no production lease, expiration or gate changed.

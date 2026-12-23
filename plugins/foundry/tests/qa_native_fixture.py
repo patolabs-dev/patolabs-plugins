@@ -1,0 +1,331 @@
+"""Bounded synthetic adapters for the PLP-434 native coordinator qualification."""
+from __future__ import annotations
+
+import json
+import secrets
+import time
+from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
+
+from foundry import campaign_runtime as runtime, issue, routing, write
+from foundry.campaign_coordinator import (
+    CampaignCoordinator, CampaignSpec, CampaignStore, ImplementationProposal,
+    _digest,
+)
+from foundry.command_worker import ExecutionAuthorization, RevalidationObservation, _binding_digest
+from foundry.devhub_commands import CommandLease, DevHubCommand
+from foundry.devhub_recipe_consent import DevHubConsentPort
+from foundry.models import (
+    Check, EpicClosureChild, EpicClosureOutcome, EpicClosureReceipt, Issue, Link, Project,
+)
+from foundry.qa_promotion import (
+    QAPromotionFixture, SyntheticQAMergeChild,
+)
+from test_campaign_runtime import FakeEscalationStore, FakeRouting
+
+HEAD, BASE, RESULT = "a" * 40, "d" * 40, "b" * 40
+DIFF = b"synthetic immutable native QA diff\n"
+BODY = "## Acceptance criteria\n- [x] synthetic child evidence\n"
+PARENT_BODY = "## Acceptance criteria\n- [ ] synthetic child evidence\n"
+
+
+def command_from_packet(packet):
+    values = dict(packet["native_command"])
+    values["lease"] = CommandLease(**values["lease"])
+    return DevHubCommand(**values)
+
+
+def spec_for(command, child, expires):
+    return CampaignSpec(
+        campaign_id=command.id, command_id=command.id, project=command.project,
+        epic_id=command.epic_id, preview_id=command.preview_id, approval_id=command.approval_id,
+        planning_version_id=command.planning_version_id, preview_digest=command.preview_digest,
+        snapshot_digest=command.snapshot_digest, policy_digest=command.policy_digest,
+        waves=((child,),), dependencies=(), max_concurrency=command.max_concurrency,
+        budget_cents=command.max_cost_cents, expires_at=expires, scheduled_for=None,
+        minimum_tier="frontier", max_attempts_per_issue=3, blockers=(),
+    )
+
+
+class SyntheticTracker:
+    isolated_qa = True
+    name = "devhub"
+    requires_mutation_binding = False
+    acceptance_sync_supported = True
+    epic_closure_supported = True
+
+    def __init__(self, packet):
+        self.packet = packet
+        self.path = Path(packet["state_dir"]) / "synthetic-tracker.json"
+        self.project = Project(packet["project"], "fixture-project")
+        if self.path.exists():
+            value = json.loads(self.path.read_text())
+            parent = value["parent"]
+            parent["links"] = [Link(**item) for item in parent["links"]]
+            self.parent, self.child = Issue(**parent), Issue(**value["child"])
+            self.closure = value["closure"]
+        else:
+            self.parent = Issue(packet["epic"], "Synthetic epic", state="in-progress", type="Epic",
+                version=1, ac_done=0, ac_total=1, body=PARENT_BODY,
+                links=[Link("parent-of", "inward", packet["issue"])])
+            self.child = Issue(packet["issue"], "Synthetic child", state="review", type="Task",
+                version=1, ac_done=1, ac_total=1, body=BODY, pr_url=packet["pr"]["url"])
+            self.closure = None
+            self.save()
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({"parent": asdict(self.parent), "child": asdict(self.child),
+                                         "closure": self.closure}))
+
+    def get_issue(self, name):
+        assert name in {self.parent.id, self.child.id}
+        return replace(self.parent if name == self.parent.id else self.child)
+
+    def resolve_project(self, _repo):
+        return self.project
+
+    def validate_issue_binding(self, project, *names):
+        assert project == self.project and set(names) <= {self.parent.id, self.child.id}
+
+    def set_state(self, name, state, **_kwargs):
+        assert name == self.child.id
+        self.child.state = state
+        self.save()
+
+    def sync_acceptance_body(self, name, before, after, _proof, **_kwargs):
+        assert name == self.parent.id and before == self.parent.body
+        self.parent.body, self.parent.ac_done = after, 1
+        self.parent.version += 1
+        self.save()
+        return True
+
+    def close_epic(self, project, receipt):
+        self.validate_issue_binding(project, receipt.parent_id)
+        assert self.child.state == "done" and self.parent.version == receipt.parent_version
+        self.parent.state, self.parent.version = "done", self.parent.version + 1
+        result = EpicClosureOutcome(receipt, self.parent.version, "audit:synthetic:close")
+        self.closure = asdict(result)
+        self.save()
+        return result
+
+    def get_epic_closure(self, project, parent):
+        self.validate_issue_binding(project, parent)
+        if self.closure is None:
+            return None
+        value = dict(self.closure)
+        receipt = dict(value.pop("receipt"))
+        receipt["children"] = tuple(EpicClosureChild(**child) for child in receipt["children"])
+        receipt["dependencies"] = tuple(receipt["dependencies"])
+        receipt["accepted_overrides"] = tuple(receipt["accepted_overrides"])
+        return EpicClosureOutcome(EpicClosureReceipt(**receipt), **{**value, "replayed": True})
+
+    def preflight_issue_operation(self, _operation):
+        pass
+
+    def preflight_merge_effect(self):
+        assert self.child.state == "review"
+
+
+class SyntheticCodehost:
+    isolated_qa = True
+    name = "github"
+
+    def __init__(self, packet):
+        self.packet = packet
+        self.path = Path(packet["merge_facts"])
+        self.pr = SimpleNamespace(number=packet["pr"]["number"], url=packet["pr"]["url"],
+            sha=HEAD, base_sha=BASE, head="feat/" + packet["issue"].lower(), base="main",
+            state="open", merged=False, merge_sha=None)
+
+    def resolve_repo(self, *_args):
+        return self.packet["pr"]["repository"]
+
+    def get_pr(self, repo, number):
+        assert repo == self.resolve_repo() and number == self.pr.number
+        if self.path.exists():
+            facts = json.loads(self.path.read_text())
+            self.pr.merged, self.pr.merge_sha, self.pr.state = True, facts["merge_commit_sha"], "closed"
+        return replace_namespace(self.pr)
+
+    def list_prs(self, repo, branch):
+        assert branch == self.pr.head
+        return [self.get_pr(repo, self.pr.number)]
+
+    def check_runs(self, repo, sha):
+        assert repo == self.resolve_repo() and sha == HEAD
+        return [Check("build", "completed", "success", 1, "completed")]
+
+    def commit_statuses(self, repo, sha):
+        assert repo == self.resolve_repo() and sha == HEAD
+        return []
+
+    def merge_pr(self, repo, number, *, sha):
+        assert not self.path.exists() and sha == HEAD
+        packet = self.packet
+        store = CampaignStore(Path(packet["state_dir"]) / "campaigns" / packet["commandId"] / "campaign.sqlite3")
+        assert store.issue(packet["commandId"], packet["issue"])["merge_dispatch_started"] is True
+        spec = store.campaign_spec(packet["commandId"])
+        effect, _work = CampaignCoordinator._identity(spec, packet["issue"], 1, "merge")
+        assert store.effect(packet["commandId"], packet["issue"], 1, "merge")[2] == "intent"
+        with self.path.open("x") as stream:
+            json.dump({"pr": {key: value for key, value in packet["pr"].items()
+                              if key not in {"review_digest", "ci_digest"}},
+                       "merge_commit_sha": RESULT, "merged_at_ms": int(time.time() * 1000),
+                       "artifact_id": "sha256:" + "f" * 64, "ticket_ids": [packet["issue"]],
+                       "coordinator_effect_id": effect, "coordinator_dispatch_started": True}, stream)
+        return SimpleNamespace(merged=True, sha=RESULT, head=self.pr.head)
+
+    def delete_branch(self, repo, branch):
+        assert repo == self.resolve_repo() and branch == self.pr.head
+
+
+def replace_namespace(value):
+    return SimpleNamespace(**vars(value))
+
+
+def prepare_native_fixture(packet, monkeypatch):
+    """Inject data sources, retaining native gates, bridge and durable stores."""
+    root = (Path(packet["state_dir"]) / "synthetic-checkout").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    tracker, host = SyntheticTracker(packet), SyntheticCodehost(packet)
+    monkeypatch.setattr(runtime, "_load_claude_policy", lambda *_a, **_kw: FakeRouting())
+    monkeypatch.setattr(runtime.foundry, "tracker", lambda **_: tracker)
+    def no_configured_codehost(**_kwargs):
+        raise AssertionError("configured codehost reached by synthetic QA")
+    monkeypatch.setattr(runtime.foundry, "codehost", no_configured_codehost)
+    for module in (runtime, issue, routing):
+        monkeypatch.setattr(module, "git_head", lambda *_a, **_k: HEAD)
+        monkeypatch.setattr(module, "git_diff", lambda *_a, **_k: DIFF)
+        if hasattr(module, "repository_identity"):
+            monkeypatch.setattr(module, "repository_identity", lambda *_: host.resolve_repo())
+    monkeypatch.setattr(issue, "_is_linked_worktree", lambda: True)
+    monkeypatch.setattr(routing.registry, "data_dir", lambda: packet["state_dir"])
+    proofs = routing.AcceptanceProofStore(host.resolve_repo(), packet["state_dir"])
+    try:
+        proof = proofs.valid_for_merge(issue_id=tracker.child.id, issue_body=BODY, head=HEAD, diff=DIFF, base=BASE)
+    except routing.RoutingConfigError:
+        ledger = routing.ReviewDeduplicator(host.resolve_repo(), packet["state_dir"])
+        claim = ledger.claim_git(routing.review_diff_hash(DIFF), coordinates={"root": str(root), "base": BASE},
+                                 claim_attempt_token=secrets.token_hex(32))
+        assert claim.should_run
+        proofs.create(issue_id=tracker.child.id, issue_body=BODY, reviewer_role="reviewer",
+            outcomes=[{**criterion, "verdict": "pass"} for criterion in routing.acceptance_criteria(BODY)],
+            quality="mergeable", diff_hash=claim.diff_hash, claim_id=claim.claim_id,
+            root=root, base=BASE, state_dir=packet["state_dir"])
+        proof = proofs.valid_for_merge(issue_id=tracker.child.id, issue_body=BODY, head=HEAD, diff=DIFF, base=BASE)
+    return root, tracker, host, proof
+
+
+def native_coordinates(packet, monkeypatch):
+    _root, _tracker, host, proof = prepare_native_fixture(packet, monkeypatch)
+    command = command_from_packet(packet)
+    spec = spec_for(command, packet["issue"], packet["expires_at"])
+    ids = {step: CampaignCoordinator._identity(spec, packet["issue"], 1, step)[0]
+           for step in ("human-gate", "review", "ci", "merge")}
+    gate = write.ci_gate(host, host.resolve_repo(), HEAD, named=True)
+    return {"request_id": ids["human-gate"], "binding_digest": spec.binding_digest,
+            "campaign_id": command.id, "attempt_id": runtime.CampaignCommandEffectProvider._attempt_id(command, _binding_digest(command)),
+            "ci_digest": _digest(write.ci_proof_material(ids["ci"], HEAD, gate, named=True)),
+            "review_digest": _digest([ids["review"], proof["proof_id"], "all-ac-pass"]),
+            "merge_effect_id": ids["merge"]}
+
+
+def native_provider(packet, monkeypatch, promotion, *, consent_port=None):
+    root, tracker, host, _proof = prepare_native_fixture(packet, monkeypatch)
+    command = command_from_packet(packet)
+    def clock():
+        return int(time.time() * 1000)
+    criteria = routing.acceptance_criteria(PARENT_BODY)
+    mapping = ((criteria[0]["id"], criteria[0]["digest"], packet["issue"]),)
+
+    class Source:
+        now_ms = staticmethod(clock)
+        def load(self, _command):
+            return SimpleNamespace(
+                observation=RevalidationObservation(
+                    command_id=command.id, project=command.project, preview_id=command.preview_id,
+                    approval_id=command.approval_id, approval_state="approved", epic_id=command.epic_id,
+                    epic_version=1, planning_version_id=command.planning_version_id,
+                    preview_digest=command.preview_digest, snapshot_digest=command.snapshot_digest,
+                    policy_digest=command.policy_digest, preview_expires_at=packet["expires_at"],
+                    approval_expires_at=packet["expires_at"], approved_minimum_tier="frontier",
+                    current_minimum_tier="frontier", local_max_cost_cents=command.max_cost_cents,
+                    local_max_concurrency=command.max_concurrency, budget_remaining_cents=command.max_cost_cents,
+                    active_concurrency=0, observed_at=clock(), valid_until=packet["expires_at"],
+                    host_available=True, required_gates=frozenset({"tests", "independent-review", "human-test"}),
+                    provider_invocation_ceiling_cents=100),
+                waves=((packet["issue"],),), blockers=(), acceptance_mapping=mapping,
+                recipe_testers=tuple(packet["recipe_testers"].items()),
+                recipe_plan_digest=packet["recipe_plan_digest"], native_plan_digest=packet["native_plan_digest"])
+
+    child = SyntheticQAMergeChild(host, tracker)
+    class Primitives(runtime.FoundryPrimitiveRunner):
+        def __init__(self, *args, **kwargs):
+            # Native parent-journal reconciliation also constructs this factory.
+            kwargs.update(qa_promotion=promotion, qa_codehost=host, qa_child=child)
+            kwargs.setdefault("devhub_consent", consent_port or DevHubConsentPort(lambda _: None))
+            super().__init__(*args, **kwargs)
+
+        def worktree(self, _campaign, child_id):
+            path = root / child_id
+            path.mkdir(exist_ok=True)
+            return path
+
+        def _git(self, *args, **_kwargs):
+            assert args == ("branch", "--show-current")
+            return host.pr.head
+
+        def _issue_command(self, envelope, action, *extra, **kwargs):
+            if action in {"start", "openpr"}:
+                tracker.set_state(envelope.issue_id, "review" if action == "openpr" else "in-progress")
+                return None
+            if action == "close-epic":
+                assert not extra
+                return write.close_epic(tracker, envelope.issue_id)
+            result = super()._issue_command(envelope, action, *extra, **kwargs)
+            interruption = Path(packet["state_dir"]) / "lost-child-response"
+            if packet["mode"] == "lost_merge" and not interruption.exists():
+                interruption.write_text("native child returned; primitive receipt not written\n")
+                raise OSError("synthetic child reply lost before primitive receipt")
+            return result
+
+        def open_pr(self, envelope):
+            self._issue_command(envelope, "openpr")
+            _tree, _codehost, _repo, pr = self._codehost_coordinates(envelope)
+            return self.receipts.record(envelope, self._receipt(envelope, "completed", [
+                envelope.effect_id, pr.number, pr.url, pr.sha, pr.base_sha]),
+                pr_number=pr.number, head_sha=pr.sha, base_sha=pr.base_sha, now_ms=clock())
+
+    class Executor:
+        def __init__(self, _root, primitives, *, selected_tier, cost_ceiling_cents, **_kwargs):
+            self.tier, self.ceiling = selected_tier, cost_ceiling_cents
+            self.primitives = primitives
+        def execution_profile(self, _issue, _attempt):
+            from foundry.campaign_coordinator import AttemptProfile
+            return AttemptProfile(self.tier, self.ceiling)
+        def resolve(self, _work):
+            return None
+        def execute(self, envelope):
+            path = Path(packet["state_dir"]) / "synthetic-implementation.json"
+            assert not path.exists(), "synthetic implementation dispatched twice"
+            path.write_text(json.dumps({"work_id": envelope.work_id}))
+            return ImplementationProposal(envelope.work_id, envelope.issue_id, envelope.attempt,
+                "completed", _digest([envelope.work_id, "synthetic-proposal"]), 1, self.tier)
+
+    fixture = QAPromotionFixture(promotion, ((command.project, command.id, _binding_digest(command)),),
+        Primitives, Executor, host, synthetic_child=child, isolated_qa=True)
+    client = SimpleNamespace(url=packet["base"], token=packet["token"], timeout=2,
+                             get_command=lambda _: command)
+    provider = runtime.CampaignCommandEffectProvider(Source(), root=root,
+        state_directory=packet["state_dir"], owner_id=command.lease.worker_id,
+        recipe_client=client, qa_fixture=fixture,
+        escalation_store_factory=lambda _: FakeEscalationStore())
+    if consent_port is not None:
+        monkeypatch.setattr(provider, "_recipe_port", lambda _: consent_port)
+    profile = provider.execution_profile(command, None)
+    authorization = ExecutionAuthorization(command.id, _binding_digest(command), profile.selected_tier,
+        profile.cost_ceiling_cents, profile.concurrency_units, profile.cost_ceiling_cents,
+        profile.concurrency_units, "frontier", profile.provider_invocation_ceiling_cents)
+    return provider, command, authorization

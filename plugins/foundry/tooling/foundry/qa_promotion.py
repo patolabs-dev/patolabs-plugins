@@ -117,6 +117,36 @@ class FixtureMergeObservation:
     ticket_ids: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class SyntheticQAMergeChild:
+    """Fixed in-process native boundary with explicit synthetic service adapters."""
+    codehost: object
+    tracker: object
+
+    def __post_init__(self):
+        if (getattr(self.codehost, "isolated_qa", False) is not True
+                or getattr(self.tracker, "isolated_qa", False) is not True):
+            raise ValueError("explicit synthetic child adapters required")
+
+    def merge(self, *, review_effect_id, issue_id, number, descriptor, ci_effect_id):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from foundry import issue, merge_boundary
+
+        # This child has no generic runner or configured-service fallback. Keep
+        # the inherited socket and native issue/CI/review/write checks intact.
+        with patch.object(issue.foundry, "codehost", lambda **_: self.codehost), \
+                patch.object(issue.foundry, "tracker", lambda **_: self.tracker):
+            try:
+                merge_boundary.main([
+                    review_effect_id, issue_id, number, str(os.dup(descriptor)), ci_effect_id,
+                ])
+            except SystemExit as exc:
+                raise RuntimeError(str(exc)) from None
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
 def observe_fixture_merge(client, *, read_source, project, command_id, reservation_id,
                           dispatch_id, pr):
     """Read exact fixture PR result; worker dispatch data is never source evidence."""
@@ -156,12 +186,15 @@ class QAPromotionFixture:
     primitive_runner: object
     executor_factory: object
     fixture_codehost: object
+    synthetic_child: SyntheticQAMergeChild | None = None
     isolated_qa: bool = False
 
     def __post_init__(self):
         if (self.isolated_qa is not True or type(self.client) is not QAPromotionHttpClient
                 or not self.command_bindings or not callable(self.primitive_runner)
                 or not callable(self.executor_factory)
+                or type(self.synthetic_child) is not SyntheticQAMergeChild
+                or self.synthetic_child.codehost is not self.fixture_codehost
                 or getattr(self.fixture_codehost, "isolated_qa", False) is not True
                 or any(not callable(getattr(self.fixture_codehost, method, None))
                        for method in ("get_pr", "merge_pr", "resolve_repo"))
@@ -259,9 +292,22 @@ def observe_stored_fixture_delivery(client, *, read_coordinate, effect_id,
             or merged.merged_at_ms > armed["deadline_ms"]
             or merged.ticket_ids != (envelope["issue_id"],)):
         raise ValueError("exact independent fixture merge required")
-    not_before = datetime.fromtimestamp(merged.merged_at_ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # The server's v1 subject/digest uses whole seconds rounded down. Preserve
+    # that wire subject, but require a causally valid independent target read
+    # before constructing any receipt. The earliest UTC-second observation is
+    # the next second when the actual merge timestamp has a fractional part.
+    not_before = datetime.fromtimestamp(merged.merged_at_ms // 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    earliest = datetime.fromtimestamp((merged.merged_at_ms + 999) // 1000, timezone.utc)
+    facts = read_target_source()
+    observed_at = facts.get("observed_at") if isinstance(facts, dict) else None
+    try:
+        observed = datetime.strptime(observed_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        if observed.strftime("%Y-%m-%dT%H:%M:%SZ") != observed_at or observed < earliest:
+            raise ValueError("noncausal target observation")
+    except (TypeError, ValueError):
+        raise ValueError("target observation must follow the actual fixture merge") from None
     return observe_fixture_delivery(
-        client, read_source=read_target_source, project=envelope["project"],
+        client, read_source=lambda: facts, project=envelope["project"],
         command_id=envelope["command_id"], reservation_id=record["cas"]["id"],
         dispatch_id=armed["dispatch_id"], contract=contract, commit=merged.merge_commit_sha,
         artifact_id=merged.artifact_id, ticket_ids=merged.ticket_ids,
