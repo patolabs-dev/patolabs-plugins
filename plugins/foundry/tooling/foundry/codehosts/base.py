@@ -53,6 +53,10 @@ class CodeHost(ABC):
         visible yet (e.g. a queued check-suite right after a push). Guards the no-CI
         waiver: --allow-no-ci must not slip through the post-push window."""
 
+    def paired_review_primary_reader(self):
+        """Read-only primary PR/CI port for the canonical paired-QA host."""
+        raise NotImplementedError("paired primary reader unavailable")
+
     def observe_paired_qa(self, *, repo: str, pr_number: int, head: str,
                           base: str, reviewed_repo: str, reviewed_head: str) -> dict:
         """Read one bounded native paired-QA observation, never infer a merge verdict."""

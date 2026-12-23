@@ -988,3 +988,98 @@ def test_companion_adapter_pins_github_dot_com_even_with_enterprise_default(prov
     )
     assert len(calls) == 24  # 15 metadata + 1 job log + 8 final metadata
     assert sum("--allow-escape-sequences" in command for command in calls) == 1
+
+
+@pytest.mark.parametrize("wrong_primary", [None, "enterprise", "wrong_repo", "drift"])
+def test_full_paired_packet_pins_primary_and_companion_reads(
+    packet_case, provider, monkeypatch, wrong_primary,  # noqa: F811
+):
+    """No GH_HOST dependency in any primary or companion packet REST read."""
+    from foundry.review_packet import prepare_review_packet
+    from foundry.routing import RoutingConfigError
+
+    host, ep, _, _ = provider
+    companion, _, _ = _companion_fixture(packet_case, monkeypatch)
+    companion.update(head=HEAD, base=BASE)
+    reviewed = packet_case.pr.sha
+    ep[f"repos/{REPO}/contents/{PIN}?ref={HEAD}"] = blob(PIN, (reviewed + "\n").encode())
+    key = f"repos/{REPO}/contents/{WORKFLOW}?ref={HEAD}"
+    workflow = base64.b64decode(ep[key]["content"]).replace(PEER.encode(), b"fixture/repository")
+    ep[key] = blob(WORKFLOW, workflow)
+    ep[f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"] = blob(WORKFLOW, workflow)
+    original_log = host._paired_qa_job_log
+    host._paired_qa_job_log = lambda repo, job: original_log(repo, job).replace(
+        REVIEWED.encode(), reviewed.encode(),
+    )
+    host._gh = GitHubCodeHost._gh.__get__(host)
+    host.cwd = str(packet_case.root)
+    packet_case.args["codehost_port"] = host
+    monkeypatch.setenv("GH_HOST", "enterprise.example.invalid")
+    calls = []
+    real_run = subprocess.run
+    primary_reads = 0
+
+    def fake_run(command, **kwargs):
+        nonlocal primary_reads
+        if command[0] != "gh":
+            return real_run(command, **kwargs)
+        assert os.environ["GH_HOST"] == "enterprise.example.invalid"
+        assert command[:4] == ("gh", "api", "--hostname", "github.com")
+        endpoint = command[4]
+        calls.append(endpoint)
+        if endpoint == "repos/fixture/repository/pulls/1":
+            assert command[5] == "--jq"
+            primary_reads += 1
+            url = packet_case.pr.url
+            if wrong_primary == "enterprise":
+                url = url.replace("github.com", "enterprise.example.invalid")
+            elif wrong_primary == "wrong_repo" or (wrong_primary == "drift" and primary_reads == 3):
+                url = url.replace("fixture/repository", "wrong/repository")
+            body = {
+                "number": 1, "html_url": url, "head": packet_case.pr.head,
+                "base": packet_case.pr.base, "base_sha": packet_case.pr.base_sha,
+                "sha": reviewed, "state": "open", "merged": False,
+                "merge_sha": None, "body": "Primary PR from canonical host",
+            }
+        elif endpoint.startswith(f"repos/fixture/repository/commits/{reviewed}/"):
+            assert command[5] == "--jq"
+            body = {"total": 0, "batch": []}
+        else:
+            assert len(command) == 5
+            body = ep[endpoint]
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(body), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    if wrong_primary:
+        with pytest.raises(RoutingConfigError, match="paired primary PR URL"):
+            prepare_review_packet(**packet_case.args, companion=companion)
+        assert not packet_case.args["output_dir"].exists()
+    else:
+        result = prepare_review_packet(**packet_case.args, companion=companion)
+        assert result["status"] == "prepared"
+        assert primary_reads == 3
+        assert sum(endpoint.startswith("repos/fixture/repository/commits/") for endpoint in calls) == 3
+        assert len(calls) == 44  # 6 primary reads, 38 companion metadata reads; logs separately fixture-bound
+        evidence = json.loads((packet_case.args["output_dir"] / "companion-ci.json").read_text())
+        assert evidence["observation"]["verified_modes"] == ["shared", "distinct"]
+    assert os.environ["GH_HOST"] == "enterprise.example.invalid"
+
+
+def test_ordinary_pr_read_keeps_configured_host(monkeypatch):
+    """The paired reader never changes generic Enterprise code-host behaviour."""
+    host = GitHubCodeHost()
+    monkeypatch.setenv("GH_HOST", "enterprise.example.invalid")
+    seen = []
+
+    def fake_run(command, **_kwargs):
+        seen.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({
+            "number": 1, "html_url": "https://enterprise.example.invalid/o/r/pull/1",
+            "head": "branch", "base": "main", "base_sha": BASE, "sha": HEAD,
+            "state": "open", "merged": False,
+        }), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert host.get_pr("o/r", 1).url.startswith("https://enterprise.example.invalid/")
+    assert seen[0][:3] == ("gh", "api", "repos/o/r/pulls/1")
+    assert "--hostname" not in seen[0]

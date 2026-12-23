@@ -257,6 +257,11 @@ The optional path performs at most fifteen metadata GETs and one bounded
 job-log GET per observation, twice, plus the eight final metadata GETs
 (40 companion GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
 `test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read`).
+All primary PR reads and their associated CI reads for this paired path use
+an explicit `--hostname github.com` read-only adapter. The canonical checkout
+and each returned primary PR URL must agree. Neither the caller's `GH_HOST`
+nor the ordinary non-paired code-host adapter is changed. The host binding
+adds no REST reads.
 The last reviewed PR GET adds one more read only on the companion path
 (41 additional GETs, including its 40 companion GETs). This finite sequence
 does not alternate reads until a presumed atomic cross-repository snapshot.

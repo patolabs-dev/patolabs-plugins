@@ -191,9 +191,26 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
     ch = codehost_port or foundry.codehost(cwd=str(review_root))
     repo = ch.resolve_repo(str(review_root))
     ledger = deduplicator or ReviewDeduplicator(repository_identity(review_root))
+    primary = ch
+    paired_primary_url = None
+    if companion is not None:
+        from foundry import registry
+        try:
+            canonical = registry.checkout_repository_identity(str(review_root))
+            if (not canonical.startswith("github.com/")
+                    or canonical != registry.canonical_repository_identity(repo)):
+                raise ValueError()
+            primary = ch.paired_review_primary_reader()
+            paired_primary_url = f"https://{canonical}/pull/{pr_number}"
+        except (Exception, SystemExit):
+            raise RoutingConfigError("canonical GitHub.com primary reader required for paired QA") from None
 
     def verify_pr():
-        pr = ch.get_pr(repo, pr_number)
+        pr = primary.get_pr(repo, pr_number)
+        if paired_primary_url is not None and (
+            not isinstance(pr.url, str) or pr.url.lower() != paired_primary_url
+        ):
+            raise RoutingConfigError("paired primary PR URL disagrees with canonical repository")
         if pr.number != pr_number or pr.state != "open" or pr.merged:
             raise RoutingConfigError(
                 "la PR n'est pas ouverte ou son numéro ne correspond pas ; vérifier --pr."
@@ -239,9 +256,9 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
                 )
             selected.append(matches[0])
     try:
-        check_runs = [dict(name=check.name, status=check.status, conclusion=check.conclusion) for check in ch.check_runs(repo, pr.sha)]
-        commit_statuses = [dict(name=check.name, status=check.status, conclusion=check.conclusion) for check in ch.commit_statuses(repo, pr.sha)]
-        ci_expected = ch.ci_expected(repo, pr.sha)
+        check_runs = [dict(name=check.name, status=check.status, conclusion=check.conclusion) for check in primary.check_runs(repo, pr.sha)]
+        commit_statuses = [dict(name=check.name, status=check.status, conclusion=check.conclusion) for check in primary.commit_statuses(repo, pr.sha)]
+        ci_expected = primary.ci_expected(repo, pr.sha)
     except RoutingConfigError:
         raise
     except Exception:

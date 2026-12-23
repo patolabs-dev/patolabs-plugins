@@ -459,6 +459,9 @@ def _companion_fixture(packet_case, monkeypatch):
     args = {"repository": repo, "project": "DEVHUB", "pr": 195,
             "head": "d" * 40, "base": "e" * 40}
     case.args["tracker_port"].name = "fixture"
+    case.pr.url = case.issue.pr_url = "https://github.com/fixture/repository/pull/1"
+    host = case.args["codehost_port"]
+    host.paired_review_primary_reader = lambda: host
     binding = Project("DEVHUB", "native-id", extra={"canonical_repo": repo})
     monkeypatch.setattr(registry, "resolve_canonical_repository",
                         lambda provider, canonical: binding if canonical == repo else None)
@@ -587,3 +590,12 @@ def test_final_companion_pr_read_occurs_after_slow_local_pr_and_aborts(packet_ca
     assert "private unknown" not in str(err.value)
     assert not case.args["output_dir"].exists()
     assert len(calls) == 3
+
+
+def test_paired_packet_refuses_enterprise_checkout_before_provider_calls(packet_case, monkeypatch):
+    companion, _, calls = _companion_fixture(packet_case, monkeypatch)
+    git(packet_case.root, "config", "remote.origin.url", "https://enterprise.example.invalid/fixture/repository")
+    with pytest.raises(RoutingConfigError, match="canonical GitHub.com primary reader"):
+        prepare_review_packet(**packet_case.args, companion=companion)
+    assert not calls and not packet_case.args["output_dir"].exists()
+    assert "pr" not in packet_case.calls

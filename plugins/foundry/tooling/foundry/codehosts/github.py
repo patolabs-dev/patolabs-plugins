@@ -106,6 +106,28 @@ class GitHubCodeHost(CodeHost):
                            state=d.get("state", "closed" if d["merged"] else "open"),
                            body=d.get("body"))
 
+    def paired_review_primary_reader(self):
+        """Read the primary PR and its CI on the same public host as paired QA.
+
+        Do not modify GH_HOST or the ordinary adapter. Only the bounded read
+        methods exposed here can use this transport.
+        """
+        from types import SimpleNamespace
+
+        primary = GitHubCodeHost(cwd=self.cwd)
+
+        def read(*args, check=True):
+            if (len(args) != 4 or args[0] != "api"
+                    or not args[1].startswith("repos/") or args[2] != "--jq"):
+                raise RuntimeError("paired primary reader requires a read-only REST endpoint")
+            return self._gh("api", "--hostname", "github.com", *args[1:], check=check)
+
+        primary._gh = read
+        return SimpleNamespace(
+            get_pr=primary.get_pr, check_runs=primary.check_runs,
+            commit_statuses=primary.commit_statuses, ci_expected=primary.ci_expected,
+        )
+
     def _paired_qa_job_log(self, repo, job_id):
         from foundry.codehosts.paired_qa import read_job_log
         return read_job_log(self, repo, job_id)
