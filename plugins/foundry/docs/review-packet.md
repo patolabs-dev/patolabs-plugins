@@ -197,14 +197,15 @@ verified step name, number, status, conclusion and all three UTC bounds
 After the slow job-log read, the tool refreshes the newest workflow run and
 the exact open PR, including branch identity (`paired_qa.py::observe`,
 `verify_pr`).
-After the second complete observation and the final local PR GET, the packet
+After the second complete observation and the reviewed PR GET, the packet
 producer reads the exact companion PR (including refs and merge identity),
 validates its immutable merge ancestry again, reads the expected run detail,
 revalidates the exact attempt's job and check (including successful named QA
 step and exact step bounds, including cleanup start), reads the newest exact workflow run list,
 and re-reads the exact open companion PR
 (to reject HEAD/base/ref/merge/state drift during those metadata reads),
-then checks the final local claim
+then re-reads the exact reviewed PR (including open state, HEAD/base SHAs and
+refs) and checks the final local claim
 (`tooling/foundry/review_packet.py::_verify_final_companion_snapshot`,
 `prepare_review_packet`; `paired_qa.py::verify_snapshot`). A newer run or attempt,
 or non-successful status/conclusion, invalidates the previously observed job
@@ -216,8 +217,11 @@ REST observations, not an atomic cross-provider lock; later remote changes
 remain possible and this packet confers no merge authority.
 The optional path performs at most fifteen metadata GETs and one bounded
 job-log GET per observation, twice, plus the seven final metadata GETs
-(39 GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
+(39 companion GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
 `test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read`).
+The last reviewed PR GET adds one more read only on the companion path
+(40 additional GETs, including its 39 companion GETs). This finite sequence
+does not alternate reads until a presumed atomic cross-repository snapshot.
 The ordinary packet incurs none of these additional GETs and the tracker read
 scope is unchanged.
 Only structured coordinates, identifiers, digests and mode outcomes are

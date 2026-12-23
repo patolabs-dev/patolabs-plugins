@@ -415,6 +415,12 @@ from test_review_packet import packet_case, _companion_fixture  # noqa: E402, F4
     ("companion_pr", read, field)
     for read in ("merge", "run", "jobs", "check", "listing")
     for field in ("head", "base", "head_ref", "base_ref", "merge", "state")
+] + [
+    ("reviewed_pr", read, field)
+    for read, field in (
+        ("merge", "base_sha"), ("run", "sha"), ("jobs", "head"),
+        ("check", "base"), ("listing", "state"), ("last_pr", "merged"),
+    )
 ])
 def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
     packet_case, provider, monkeypatch, change, drift_read, drift_field,  # noqa: F811
@@ -438,11 +444,14 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
     host.observe_paired_qa = actual.observe_paired_qa
     host.verify_paired_qa_snapshot = actual.verify_paired_qa_snapshot
     original_local = host.get_pr
+    remote_pr = copy.deepcopy(packet_case.pr)
+    reviewed_pr_reads = []
 
     def local_pr(*args):
-        result = original_local(*args)
-        if len(logs) == 2:
-            assert len(metadata) == 30
+        original_local(*args)
+        result = copy.deepcopy(remote_pr)
+        reviewed_pr_reads.append(len(metadata))
+        if len(logs) == 2 and len(metadata) == 30:
             check_key = f"repos/{REPO}/check-runs/40"
             jobs = ep[f"repos/{REPO}/actions/runs/20/attempts/1/jobs?per_page=100"]
             if change == "check_deleted":
@@ -471,7 +480,7 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
                 # Still a valid adjacent successful step after QA, but no
                 # longer the REST second of the observed log cleanup marker.
                 jobs["jobs"][0]["steps"][9]["started_at"] = "2026-12-23T08:18:04Z"
-            elif change not in {"none", "companion_pr"}:
+            elif change not in {"none", "companion_pr", "reviewed_pr"}:
                 _change_run_during_local_pr(ep, change)
         return result
 
@@ -484,9 +493,10 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100",
         f"repos/{REPO}/pulls/{PR}",
     ]
-    if change == "companion_pr":
+    if change in {"companion_pr", "reviewed_pr"}:
         original_transport = actual._gh
-        target_call = {"merge": 32, "run": 33, "jobs": 34, "check": 35, "listing": 36}[drift_read]
+        target_call = {"merge": 32, "run": 33, "jobs": 34, "check": 35,
+                       "listing": 36, "last_pr": 37}[drift_read]
 
         def drift_transport(command, endpoint):
             # Return the old exact immutable merge/run evidence before mutating
@@ -495,7 +505,12 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
             if len(metadata) == target_call:
                 assert endpoint == final_reads[target_call - 31]
                 pr = ep[final_reads[0]]
-                if drift_field in {"head", "base"}:
+                if change == "reviewed_pr":
+                    value = ("d" * 40 if drift_field in {"base_sha", "sha"} else
+                             "closed" if drift_field == "state" else
+                             True if drift_field == "merged" else "changed")
+                    setattr(remote_pr, drift_field, value)
+                elif drift_field in {"head", "base"}:
                     pr[drift_field]["sha"] = "d" * 40
                 elif drift_field in {"head_ref", "base_ref"}:
                     pr[drift_field.split("_")[0]]["ref"] = "changed"
@@ -514,13 +529,14 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         packet = packet_case.args["output_dir"] / "companion-ci.json"
         assert json.loads(packet.read_text())["observation"]["run_id"] == 20
     else:
-        with pytest.raises(RoutingConfigError, match="companion QA snapshot changed"):
+        error = "PR|base" if change == "reviewed_pr" else "companion QA snapshot changed"
+        with pytest.raises(RoutingConfigError, match=error):
             prepare_review_packet(**packet_case.args, companion=companion)
         assert not packet_case.args["output_dir"].exists()
     # Up to 39 provider GETs, no third job log. A failing read may stop
     # earlier, but only the exact ordered final metadata prefix is allowed.
     counts = {
-        "none": 7, "companion_pr": 7, "step_time": 7, "cleanup_time": 7,
+        "none": 7, "companion_pr": 7, "reviewed_pr": 7, "step_time": 7, "cleanup_time": 7,
         "rerun_pending": 3, "rerun_failure": 3, "rerun_success": 3,
         "job_deleted": 4, "job_red": 4, "job_wrong_attempt": 4,
         "check_deleted": 5, "check_red": 5, "check_wrong_id": 5,
@@ -529,6 +545,9 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
     count = counts.get(change, 6)
     assert len(metadata) == 30 + count and len(logs) == 2
     assert metadata[-count:] == final_reads[:count]
+    # The extra reviewed PR read is after the complete successful companion
+    # snapshot, and never requires a further companion refresh.
+    assert reviewed_pr_reads[-1] == (37 if change in {"none", "reviewed_pr"} else 30)
 
 
 @pytest.mark.parametrize("failure", [

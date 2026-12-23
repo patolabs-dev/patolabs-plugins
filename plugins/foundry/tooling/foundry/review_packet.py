@@ -216,6 +216,7 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
         return pr
 
     pr = verify_pr()
+    pr_identity = (pr.url, pr.head, pr.base, pr.sha, pr.base_sha)
     with _read_scope(tr):
         project = tr.resolve_checkout_project(str(review_root))
         issue = tr.observe_issue(issue_id)
@@ -298,14 +299,19 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
         if (final_coordinates != companion_coordinates or
                 _observe_companion(ch, final_coordinates) != companion_observation):
             raise RoutingConfigError("companion QA evidence changed before publication")
-    final_pr = verify_pr()
-    if (final_pr.url, final_pr.head, final_pr.base) != (pr.url, pr.head, pr.base):
-        raise RoutingConfigError("PR identity changed")
-    # The local PR read can itself take time; revalidate the companion's open PR
-    # AND latest exact run/attempt after every slow read, immediately before the
-    # final local claim check. This is a bounded observation, not a remote lock.
+    def verify_pr_identity():
+        current = verify_pr()
+        if (current.url, current.head, current.base, current.sha, current.base_sha) != pr_identity:
+            raise RoutingConfigError("PR identity changed")
+
+    verify_pr_identity()
+    # The reviewed PR read can itself take time. Revalidate the companion's
+    # exact PR/CI snapshot, then re-read the reviewed PR once more because its
+    # base or head may have moved during those reads. This bounded sequence
+    # does not promise atomicity across providers.
     if companion_observation is not None:
         _verify_final_companion_snapshot(ch, companion_coordinates, companion_observation)
+        verify_pr_identity()
     active = ledger.active_git_claim(diff_hash, claim_id, coordinates=coordinates)
     if type(claim.get("generation")) is not int or active.generation != claim["generation"]:
         raise RoutingConfigError("claim generation is stale")
