@@ -213,7 +213,9 @@ raw mode marker alone are insufficient: each mode must have the exact single
 native integration test's positive Vitest file result and the two summaries
 `Test Files 1 passed (1)` and `Tests 1 passed (1)`, timestamped in order
 between its preceding mode boundary and its own marker. Missing, skipped,
-duplicate, wrong-file or cross-mode results fail closed
+duplicate, wrong-file or cross-mode results fail closed. No result-shaped
+line may appear in the step's command preamble or after the distinct marker
+before cleanup; output from other steps is not attributed to this QA step
 (`paired_qa.py::_positive_mode_result`, `_verify_markers`; tests
 `test_provider_requires_positive_result_for_each_mode`,
 `test_named_successful_rest_step_is_required` and

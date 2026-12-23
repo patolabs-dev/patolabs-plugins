@@ -153,6 +153,22 @@ def _verified_step(job, number):
     }
 
 
+def _mode_result_line(body):
+    """Classify only the Vitest file/results syntax of the paired protocol."""
+    plain = re.sub(rb"\x1b\[[0-9;]*m", b"", body).strip()
+    if plain.startswith(b"Test Files"):
+        return "files", plain
+    if plain.startswith(b"Tests"):
+        return "tests", plain
+    target = b"tests/foundry-named-recipe.integration.test.ts"
+    glyphs = (b"\xe2\x9c\x93", b"\xe2\x9c\x97", b"\xe2\x86\x93",
+              b"\xc3\x97", b"\xe2\x9d\xaf")
+    if (target in plain and (plain.startswith(glyphs) or b"(1 test" in plain)
+            or plain.startswith(glyphs) and re.search(rb"\.(?:test|spec)\.[A-Za-z0-9]+(?:[ \t]|$)", plain)):
+        return "file", plain
+    return None, plain
+
+
 def _positive_mode_result(lines, *, start, end, previous_time, marker_time):
     """Require the existing single native integration test's positive result.
 
@@ -167,20 +183,15 @@ def _positive_mode_result(lines, *, start, end, previous_time, marker_time):
     outcomes = []
     last_time = previous_time
     for second, fractional, body in lines:
-        plain = re.sub(rb"\x1b\[[0-9;]*m", b"", body).strip()
-        if b"tests/foundry-named-recipe.integration.test.ts" in plain and (
-                plain.startswith((b"\xe2\x9c\x93", b"\xe2\x9c\x97", b"\xe2\x86\x93"))
-                or b"(1 test" in plain):
+        outcome, plain = _mode_result_line(body)
+        if outcome == "file":
             require(expected_file.fullmatch(plain) is not None, "paired QA test file not positively executed")
-            outcome = "file"
-        elif plain.startswith(b"Test Files"):
+        elif outcome == "files":
             require(re.fullmatch(rb"Test Files[ \t]+1 passed \(1\)", plain) is not None,
                     "paired QA test files not positively executed")
-            outcome = "files"
-        elif plain.startswith(b"Tests"):
+        elif outcome == "tests":
             require(re.fullmatch(rb"Tests[ \t]+1 passed \(1\)", plain) is not None,
                     "paired QA tests not positively executed")
-            outcome = "tests"
         else:
             continue
         require(second is not None and start <= second <= end
@@ -236,6 +247,8 @@ def _verify_markers(log, companion_head, reviewed_head, *, start, end, post_star
             command_time = (second, fractional)
         require(not body.startswith(b"##[group]"), "paired QA runner command group ambiguous")
     require(tuple(commands) == QA_COMMANDS, "paired QA exact runner command preamble missing")
+    require(not any(_mode_result_line(body)[0] is not None for _, _, body in lines[begin + 1:close]),
+            "paired QA test result outside either mode interval")
     post = next((index for index in range(close + 1, len(lines))
                  if lines[index][2] == b"Post job cleanup."), None)
     require(post is not None and lines[post][0] == post_start,
@@ -262,6 +275,10 @@ def _verify_markers(log, companion_head, reviewed_head, *, start, end, post_star
             modes.append(mode)
             last_time, previous_index = marker_time, index
     require(tuple(modes) == MODES, "paired QA both target modes not verified")
+    # Together with the preamble check and the two disjoint per-mode slices,
+    # this covers the whole actual QA step. A later cleanup/step is outside it.
+    require(not any(_mode_result_line(body)[0] is not None for _, _, body in lines[previous_index + 1:post]),
+            "paired QA test result outside either mode interval")
     return list(MODES)
 
 

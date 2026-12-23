@@ -899,3 +899,36 @@ def test_workflow_direct_pair_job_can_follow_other_real_run_block(provider):
     ep[key] = blob(WORKFLOW, modified)
     ep[f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"] = blob(WORKFLOW, modified)
     assert host.observe_paired_qa(**args)["verified_modes"] == ["shared", "distinct"]
+
+
+@pytest.mark.parametrize("where", ["preamble", "after_distinct"])
+@pytest.mark.parametrize("result", [
+    "Test Files  1 passed (1)",
+    "Tests  1 skipped (1)",
+    "✓ tests/foundry-named-recipe.integration.test.ts (1 test) 12ms",
+    "↓ tests/foundry-named-recipe.integration.test.ts (1 test | 1 skipped)",
+    "× tests/other.test.ts (1 test | 1 failed)",
+])
+def test_provider_refuses_extra_test_results_outside_mode_intervals(provider, where, result):
+    host, _, args, _ = provider
+    original = host._paired_qa_job_log(REPO, 30)
+    lines = original.splitlines(keepends=True)
+    label = b"##[endgroup]" if where == "preamble" else b"Post job cleanup."
+    insert = next(i for i, line in enumerate(lines) if label in line)
+    timestamp = "2026-12-23T08:18:00.0121000Z" if where == "preamble" else "2026-12-23T08:18:03.7200000Z"
+    lines.insert(insert, f"{timestamp} {result}\n".encode())
+    host._paired_qa_job_log = lambda *_a: b"".join(lines)
+    with pytest.raises(PairedQAError, match="test result outside either mode interval"):
+        host.observe_paired_qa(**args)
+
+
+def test_provider_ignores_test_results_in_unrelated_steps_outside_qa_step(provider):
+    host, _, args, _ = provider
+    original = host._paired_qa_job_log(REPO, 30)
+    before = b"2026-12-23T08:17:59.5000000Z Tests  1 passed (1)\n"
+    cleanup = b"2026-12-23T08:18:03.7200000Z normal process cleanup output\n"
+    after = b"2026-12-23T08:18:04.0000000Z Tests  1 skipped (1)\n"
+    original = original.replace(b"2026-12-23T08:18:03.7341102Z Post job cleanup.", cleanup +
+                                b"2026-12-23T08:18:03.7341102Z Post job cleanup.")
+    host._paired_qa_job_log = lambda *_a: before + original + after
+    assert host.observe_paired_qa(**args)["verified_modes"] == ["shared", "distinct"]
