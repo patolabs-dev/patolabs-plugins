@@ -241,7 +241,7 @@ def test_only_read_only_query_and_review_packet_paths_open_a_read_scope():
     # surface, not just absence of a few familiar mutation names: a newly introduced
     # or renamed direct provider method must be reviewed before joining it.
     packet = ast.parse((root / "review_packet.py").read_text(encoding="utf-8"))
-    provider_calls = {provider: set() for provider in ("tr", "ch")}
+    provider_calls = {provider: set() for provider in ("tr", "ch", "primary")}
     for node in ast.walk(packet):
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                 and isinstance(node.func.value, ast.Name)
@@ -252,8 +252,11 @@ def test_only_read_only_query_and_review_packet_paths_open_a_read_scope():
         # PLP-435: optional companion capability is provider read-only, bounded
         # to exact coordinates and observed twice with a final PR/run snapshot verification;
         # no extra tracker reads.
-        "ch": {"resolve_repo", "get_pr", "check_runs", "commit_statuses", "ci_expected",
+        "ch": {"resolve_repo", "paired_review_primary_reader",
                "observe_paired_qa", "verify_paired_qa_snapshot"},
+        # The paired path uses a host-bound read-only adapter for the same
+        # four primary observations; the ordinary path still uses ch itself.
+        "primary": {"get_pr", "check_runs", "commit_statuses", "ci_expected"},
     }
     scopes = [node for node in ast.walk(packet) if isinstance(node, ast.With)
               and any(isinstance(item.context_expr, ast.Call)
