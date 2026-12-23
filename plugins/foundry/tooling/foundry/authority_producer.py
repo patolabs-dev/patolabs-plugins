@@ -549,12 +549,12 @@ class AuthorityProducer:
                 os.fsync(stream.fileno())
                 pending = os.fstat(stream.fileno())
             self._assert_configured_directory(directory_fd)
-            publication_started = time.monotonic()
-            publication_now, publication_head = read(lambda: (self.now_ms(), self.current_head()))
+            publication_started = time.monotonic_ns()
+            publication_sample, publication_head = read(lambda: (self.now_ms(), self.current_head()))
             # Conservative upper bound includes read/IPC/reaping time before rename.
-            if type(publication_now) is not int:
+            if type(publication_sample) is not int:
                 raise CommandWorkerError("invalid authority publication clock")
-            publication_now += int((time.monotonic() - publication_started) * 1000) + 1
+            publication_now = publication_sample + (time.monotonic_ns() - publication_started + 999_999) // 1_000_000
             if binding != _binding_digest(command) or lease != _lease(command):
                 raise CommandWorkerError("authority command changed during production")
             unwrap_snapshot(envelope, command, publication_now, lambda: publication_head)
@@ -585,7 +585,11 @@ class AuthorityProducer:
                     raise CommandWorkerError("published authority generation changed")
                 if binding != _binding_digest(command) or lease != _lease(command):
                     raise CommandWorkerError("authority command changed during production")
-                confirmed_now += (time.monotonic_ns() - confirmed_started + 999_999) // 1_000_000
+                checked = time.monotonic_ns()
+                confirmed_now = max(
+                    confirmed_now + (checked - confirmed_started + 999_999) // 1_000_000,
+                    publication_sample + (checked - publication_started + 999_999) // 1_000_000,
+                )
                 unwrap_snapshot(envelope, command, confirmed_now, lambda: confirmed_head)
             except (OSError, CommandWorkerError):
                 # Any post-rename failure revokes only the name in our locked

@@ -385,3 +385,29 @@ are in the two receipts.
 
 All input sources and effects remain synthetic; no production host, quota,
 provider, rollout, deployment or campaign mutation was qualified.
+
+## G13: continuous monotonic expiry across publication
+
+G12's independent review found a wall-clock rollback during rename/fsync
+could mask expiry if the later sample was still above the initial production
+clock. G13 takes the maximum of the conservative elapsed monotonic time from
+both the pre-rename and post-fsync clock samples through the final configured
+filename witness. A later rolled-back sample cannot extend expiry. A
+regression rolls the wall clock back during a slow fsync, while keeping it
+above the initial sample; the monotonic deadline expires and the owned
+publication is revoked. 245 focused tests passed, with three existing Python
+fork warnings.
+
+Both G13 receipts match the exact sources and merged DevHub
+50a82a3b1d7787ddb5e3705ec0d4e059554ada28; actual QEMU shutdown and SSH/QMP
+unavailability, consent persisted outside the VM, natural old lease expiry,
+same disk/different boot identities, automatic systemd recovery, zero refusal
+appends and one running event under the replacement lease.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,772 | 12,668 | 12,475 | 0 | 1 |
+| Revoked approval | 41,475 | 12,404 | 12,185 | 0 | 1 |
+
+All input sources and effects remain synthetic; no production host, quota,
+provider, rollout, deployment or campaign mutation was qualified.

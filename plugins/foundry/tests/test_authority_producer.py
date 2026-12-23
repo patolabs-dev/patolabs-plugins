@@ -1429,3 +1429,26 @@ def test_slow_or_changed_publication_is_revoked_before_success(tmp_path, monkeyp
     with pytest.raises(CommandWorkerError, match="expired|HEAD mismatch"):
         producer.publish(command)
     assert renamed and not target.exists()
+
+def test_publication_clock_rollback_cannot_extend_monotonic_expiry(tmp_path, monkeypatch):
+    import time
+
+    command, producer, _, clock, _ = setup_producer(tmp_path)
+    name = f"{command.id}.json"
+    target, pending = tmp_path / name, tmp_path / f".{name}.pending"
+    actual_fsync = os.fsync
+    def clock_read():
+        if pending.exists():
+            return 14_900
+        return clock[0]
+    producer.now_ms = clock_read
+    def delayed_fsync(fd):
+        result = actual_fsync(fd)
+        if target.exists():
+            time.sleep(0.13)
+            clock[0] = 10_500  # still above initial sample, but rolls back past rename
+        return result
+    monkeypatch.setattr(os, "fsync", delayed_fsync)
+    with pytest.raises(CommandWorkerError, match="expired"):
+        producer.publish(command)
+    assert not target.exists() and not pending.exists()
