@@ -180,7 +180,9 @@ regex form, and nested/ambiguous template interpolations are refused.
 These lexical fences are not a general JavaScript/TypeScript parser or
 semantic proof (`paired_qa_source.py::verify_sources`).
 The three worker/observer/import path bindings must be unique direct properties
-of the exact environment object passed to the test process. Only its initial
+of the exact environment object passed to the test process. The two native
+qualification flags `DEVHUB_NAMED_RECIPES_QUALIFICATION=1` and
+`QA_PAIR_NATIVE_WORKER=1` are mandatory. Only its initial
 inherited environment spread and the known protocol flags are allowed; nested,
 computed, duplicate, overriding spread and path reassignments are refused
 (`paired_qa_source.py::_safe_env_properties`, `_guard`).
@@ -200,8 +202,14 @@ group inside that step. Only timestamped mode markers after the preamble's
 for the next post step qualify. Whole-second REST bounds, timestamp fractions
 and log order distinguish a final QA marker from following cleanup within
 the same second. Missing, ambiguous or intervening group boundaries and
-markers outside the successful step fail closed
-(`paired_qa.py::_verify_markers`; tests
+markers outside the successful step fail closed. Exit zero and the existing
+raw mode marker alone are insufficient: each mode must have the exact single
+native integration test's positive Vitest file result and the two summaries
+`Test Files 1 passed (1)` and `Tests 1 passed (1)`, timestamped in order
+between its preceding mode boundary and its own marker. Missing, skipped,
+duplicate, wrong-file or cross-mode results fail closed
+(`paired_qa.py::_positive_mode_result`, `_verify_markers`; tests
+`test_provider_requires_positive_result_for_each_mode`,
 `test_named_successful_rest_step_is_required` and
 `test_markers_are_bound_to_actual_qa_runner_step`). The packet carries the
 verified step name, number, status, conclusion and all three UTC bounds
@@ -215,7 +223,8 @@ producer reads the exact companion PR (including refs and merge identity),
 validates its immutable merge ancestry again, reads the expected run detail,
 revalidates the exact attempt's job and check (including successful named QA
 step and exact step bounds, including cleanup start), reads the newest exact workflow run list,
-and re-reads the exact open companion PR
+revalidates the workflow's exact ID/path and active state, and re-reads the exact
+open companion PR
 (to reject HEAD/base/ref/merge/state drift during those metadata reads),
 then re-reads the exact reviewed PR (including open state, HEAD/base SHAs and
 refs) and checks the final local claim
@@ -224,16 +233,17 @@ refs) and checks the final local claim
 or non-successful status/conclusion, invalidates the previously observed job
 even if the branch and commit SHAs have not changed. Missing or changed job/check
 identity, status/conclusion, or named step evidence also invalidate it, even when
-the run summary stays green. The final metadata snapshot
+the run summary stays green. A disabled or changed workflow also fails closed.
+The final metadata snapshot
 uses no further slow job-log/content reads. It is a bounded sequence of read-only
 REST observations, not an atomic cross-provider lock; later remote changes
 remain possible and this packet confers no merge authority.
 The optional path performs at most fifteen metadata GETs and one bounded
-job-log GET per observation, twice, plus the seven final metadata GETs
-(39 companion GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
+job-log GET per observation, twice, plus the eight final metadata GETs
+(40 companion GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
 `test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read`).
 The last reviewed PR GET adds one more read only on the companion path
-(40 additional GETs, including its 39 companion GETs). This finite sequence
+(41 additional GETs, including its 40 companion GETs). This finite sequence
 does not alternate reads until a presumed atomic cross-repository snapshot.
 The ordinary packet incurs none of these additional GETs and the tracker read
 scope is unchanged.

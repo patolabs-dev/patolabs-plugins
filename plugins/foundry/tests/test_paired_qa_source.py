@@ -22,7 +22,7 @@ async function main(){
  const source=join(foundry,"plugins/foundry"),python=env.QA_PAIR_PYTHON;
  if(!python||!python.startsWith("/"))throw new Error("fixture");
  const safeEnv:NodeJS.ProcessEnv={...env,QA_PAIR_TEST:join(source,"tooling/qa/plp434/paired_worker_native.py"),
-   QA_PAIR_OBSERVER:join(source,"tooling/qa/plp434/observer.py"),PYTHONPATH:[join(source,"tooling"),join(source,"tests")].join(":")};
+   QA_PAIR_OBSERVER:join(source,"tooling/qa/plp434/observer.py"),DEVHUB_NAMED_RECIPES_QUALIFICATION:"1",QA_PAIR_NATIVE_WORKER:"1",PYTHONPATH:[join(source,"tooling"),join(source,"tests")].join(":")};
  delete safeEnv.QA_PAIR_DISTINCT;
  if(mode==="distinct")safeEnv.QA_PAIR_DISTINCT="1";
  for(const args of [["pnpm","db:migrate"],["pnpm","exec","vitest","run","--no-file-parallelism","tests/foundry-named-recipe.integration.test.ts"]]){
@@ -196,7 +196,6 @@ def test_known_protocol_fields_may_coexist_with_exact_direct_path_properties():
     sources[path] = sources[path].replace(
         anchor,
         b'{...env,SESSION_SECRET:randomBytes(32).toString("hex"),'
-        b'DEVHUB_NAMED_RECIPES_QUALIFICATION:"1",QA_PAIR_NATIVE_WORKER:"1",'
         b'PYTHONDONTWRITEBYTECODE:"1",QA_PAIR_TEST:', 1,
     )
     protocol.verify_sources(sources)
@@ -419,3 +418,15 @@ def test_ambiguous_lexical_constructs_are_refused(injection):
     sources[path] = sources[path].replace(anchor, injection + anchor, 1)
     with pytest.raises(ValueError):
         protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("flag", [b'DEVHUB_NAMED_RECIPES_QUALIFICATION:"1",', b'QA_PAIR_NATIVE_WORKER:"1",'])
+def test_native_qualification_flags_are_mandatory(flag):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    assert flag in sources[path]
+    for replacement in (b"", flag.replace(b'"1"', b'"0"')):
+        changed = dict(sources)
+        changed[path] = sources[path].replace(flag, replacement, 1)
+        with pytest.raises(ValueError):
+            protocol.verify_sources(changed)

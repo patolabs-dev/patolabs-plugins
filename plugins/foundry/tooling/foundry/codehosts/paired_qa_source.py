@@ -148,11 +148,11 @@ def _safe_env_properties(body):
         "QA_PAIR_TEST": tokens('join(source,"tooling/qa/plp434/paired_worker_native.py")'),
         "QA_PAIR_OBSERVER": tokens('join(source,"tooling/qa/plp434/observer.py")'),
         "PYTHONPATH": tokens('[join(source,"tooling"),join(source,"tests")].join(":")'),
+        "DEVHUB_NAMED_RECIPES_QUALIFICATION": tokens('"1"'),
+        "QA_PAIR_NATIVE_WORKER": tokens('"1"'),
     }
     optional = {
         "SESSION_SECRET": tokens('randomBytes(32).toString("hex")'),
-        "DEVHUB_NAMED_RECIPES_QUALIFICATION": tokens('"1"'),
-        "QA_PAIR_NATIVE_WORKER": tokens('"1"'),
         "PYTHONDONTWRITEBYTECODE": tokens('"1"'),
     }
     expected = required | optional

@@ -153,6 +153,44 @@ def _verified_step(job, number):
     }
 
 
+def _positive_mode_result(lines, *, start, end, previous_time, marker_time):
+    """Require the existing single native integration test's positive result.
+
+    Exit zero alone is insufficient (Vitest can skip an entire suite). Bind
+    the exact file and both summaries to one mode's timestamped output
+    interval, before its corresponding marker. No raw lines leave the reader.
+    """
+    expected_file = re.compile(
+        rb"\xe2\x9c\x93 tests/foundry-named-recipe\.integration\.test\.ts "
+        rb"\(1 test\) [1-9][0-9]*ms"
+    )
+    outcomes = []
+    last_time = previous_time
+    for second, fractional, body in lines:
+        plain = re.sub(rb"\x1b\[[0-9;]*m", b"", body).strip()
+        if b"tests/foundry-named-recipe.integration.test.ts" in plain and (
+                plain.startswith((b"\xe2\x9c\x93", b"\xe2\x9c\x97", b"\xe2\x86\x93"))
+                or b"(1 test" in plain):
+            require(expected_file.fullmatch(plain) is not None, "paired QA test file not positively executed")
+            outcome = "file"
+        elif plain.startswith(b"Test Files"):
+            require(re.fullmatch(rb"Test Files[ \t]+1 passed \(1\)", plain) is not None,
+                    "paired QA test files not positively executed")
+            outcome = "files"
+        elif plain.startswith(b"Tests"):
+            require(re.fullmatch(rb"Tests[ \t]+1 passed \(1\)", plain) is not None,
+                    "paired QA tests not positively executed")
+            outcome = "tests"
+        else:
+            continue
+        require(second is not None and start <= second <= end
+                and last_time <= (second, fractional) < marker_time,
+                "paired QA test result outside its mode interval")
+        outcomes.append(outcome)
+        last_time = (second, fractional)
+    require(outcomes == ["file", "files", "tests"], "paired QA positive per-mode test result missing or ambiguous")
+
+
 def _verify_markers(log, companion_head, reviewed_head, *, start, end, post_start):
     require(isinstance(log, bytes) and len(log) <= MAX_LOG, "paired QA log outside bound")
     # GitHub's raw step output uses timestamped lines, and the runner frames each
@@ -207,6 +245,7 @@ def _verify_markers(log, companion_head, reviewed_head, *, start, end, post_star
             "paired QA intervening runner step or ambiguous group boundary")
     modes, last_time = [], (lines[close][0], lines[close][1])
     post_time = (lines[post][0], lines[post][1])
+    previous_index = close
     for index, (second, fractional, body) in enumerate(lines):
         if re.match(rb"^QA_PAIR_VERIFIED(?: |$)", body):
             match = marker.fullmatch(body)
@@ -217,8 +256,11 @@ def _verify_markers(log, companion_head, reviewed_head, *, start, end, post_star
             mode, head, peer = (value.decode("ascii") for value in match.groups())
             require(head == companion_head and peer == reviewed_head and mode not in modes,
                     "paired QA conflicting marker")
+            marker_time = (second, fractional)
+            _positive_mode_result(lines[previous_index + 1:index], start=start, end=end,
+                                  previous_time=last_time, marker_time=marker_time)
             modes.append(mode)
-            last_time = (second, fractional)
+            last_time, previous_index = marker_time, index
     require(tuple(modes) == MODES, "paired QA both target modes not verified")
     return list(MODES)
 
@@ -436,6 +478,16 @@ def _verified_job_check(host, *, repo, run, head, qa_step_number):
     return job, int(check_id), step
 
 
+def _active_workflow(host, repo, expected_id=None):
+    workflow = _get(host, f"repos/{repo}/actions/workflows/ci.yml")
+    workflow_id = workflow.get("id")
+    require(_posint(workflow_id) and workflow.get("path") == WORKFLOW
+            and workflow.get("state") == "active"
+            and (expected_id is None or workflow_id == expected_id),
+            "paired QA workflow not active or identity changed")
+    return workflow_id
+
+
 def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id, run_id, run_attempt,
                     job_id, check_id, step_number):
     """Final short-lived metadata snapshot; no slow job-log/content reads.
@@ -463,6 +515,7 @@ def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id
             "paired QA latest run changed before publication")
     _validate_run(run, latest, repo=repo, workflow_id=workflow_id, head=head,
                   base=base, pr_number=pr_number, pr=pr)
+    _active_workflow(host, repo, expected_id=workflow_id)
     refs = {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"], "merge_sha": merge_sha}
     final_refs = verify_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
     require(final_refs == refs, "paired QA companion PR changed during final snapshot")
@@ -503,11 +556,7 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
         raise PairedQAError("paired QA immutable runner source protocol not verified") from None
     runner_source_digests = {path: hashlib.sha256(source).hexdigest()
                              for path, source in runner_sources.items()}
-    workflow = _get(host, f"repos/{repo}/actions/workflows/ci.yml")
-    workflow_id = workflow.get("id")
-    require(_posint(workflow_id) and workflow.get("path") == WORKFLOW
-            and workflow.get("state") == "active",
-            "paired QA workflow not active")
+    workflow_id = _active_workflow(host, repo)
     latest = _latest_run(host, repo=repo, workflow_id=workflow_id, head=head)
     run = _get(host, f"repos/{repo}/actions/runs/{latest['id']}")
     _validate_run(run, latest, repo=repo, workflow_id=workflow_id, head=head,

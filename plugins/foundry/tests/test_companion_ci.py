@@ -151,7 +151,13 @@ jobs:
         b"2026-12-23T08:18:00.0110000Z \x1b[36;1m" + QA_COMMANDS[0] + b"\x1b[0m\n"
         b"2026-12-23T08:18:00.0120000Z \x1b[36;1m" + QA_COMMANDS[1] + b"\x1b[0m\n"
         b"2026-12-23T08:18:00.0130000Z ##[endgroup]\n"
-        + (f"2026-12-23T08:18:00.1234008Z QA_PAIR_VERIFIED mode=shared devhub={HEAD} foundry={REVIEWED}\n"
+        + ("2026-12-23T08:18:00.1100000Z \x1b[32m✓ tests/foundry-named-recipe.integration.test.ts (1 test) 37474ms\x1b[0m\n"
+           "2026-12-23T08:18:00.1110000Z  Test Files  \x1b[32m1 passed\x1b[0m (1)\n"
+           "2026-12-23T08:18:00.1120000Z       Tests  1 passed (1)\n"
+           f"2026-12-23T08:18:00.1234008Z QA_PAIR_VERIFIED mode=shared devhub={HEAD} foundry={REVIEWED}\n"
+           "2026-12-23T08:18:03.6800000Z ✓ tests/foundry-named-recipe.integration.test.ts (1 test) 36446ms\n"
+           "2026-12-23T08:18:03.6810000Z  Test Files  1 passed (1)\n"
+           "2026-12-23T08:18:03.6820000Z       Tests  1 passed (1)\n"
            f"2026-12-23T08:18:03.7043169Z QA_PAIR_VERIFIED mode=distinct devhub={HEAD} foundry={REVIEWED}\n").encode()
         + b"2026-12-23T08:18:03.7341102Z Post job cleanup.\n"
     )
@@ -410,10 +416,11 @@ from test_review_packet import packet_case, _companion_fixture  # noqa: E402, F4
         "rerun_pending", "rerun_failure", "rerun_success", "detail_red", "listing_red",
         "check_deleted", "check_red", "check_wrong_id", "check_wrong_app", "check_wrong_suite",
         "job_deleted", "job_red", "job_wrong_id", "job_wrong_attempt", "step_red", "step_time", "cleanup_time",
+        "workflow_disabled", "workflow_wrong_id", "workflow_wrong_path",
     )
 ] + [
     ("companion_pr", read, field)
-    for read in ("merge", "run", "jobs", "check", "listing")
+    for read in ("merge", "run", "jobs", "check", "listing", "workflow")
     for field in ("head", "base", "head_ref", "base_ref", "merge", "state")
 ] + [
     ("reviewed_pr", read, field)
@@ -454,7 +461,13 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         if len(logs) == 2 and len(metadata) == 30:
             check_key = f"repos/{REPO}/check-runs/40"
             jobs = ep[f"repos/{REPO}/actions/runs/20/attempts/1/jobs?per_page=100"]
-            if change == "check_deleted":
+            if change == "workflow_disabled":
+                ep[f"repos/{REPO}/actions/workflows/ci.yml"]["state"] = "disabled_manually"
+            elif change == "workflow_wrong_id":
+                ep[f"repos/{REPO}/actions/workflows/ci.yml"]["id"] = 99
+            elif change == "workflow_wrong_path":
+                ep[f"repos/{REPO}/actions/workflows/ci.yml"]["path"] = ".github/workflows/other.yml"
+            elif change == "check_deleted":
                 del ep[check_key]
             elif change == "check_red":
                 ep[check_key]["conclusion"] = "failure"
@@ -491,16 +504,17 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         f"repos/{REPO}/actions/runs/20/attempts/1/jobs?per_page=100",
         f"repos/{REPO}/check-runs/40",
         f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100",
+        f"repos/{REPO}/actions/workflows/ci.yml",
         f"repos/{REPO}/pulls/{PR}",
     ]
     if change in {"companion_pr", "reviewed_pr"}:
         original_transport = actual._gh
         target_call = {"merge": 32, "run": 33, "jobs": 34, "check": 35,
-                       "listing": 36, "last_pr": 37}[drift_read]
+                       "listing": 36, "workflow": 37, "last_pr": 38}[drift_read]
 
         def drift_transport(command, endpoint):
             # Return the old exact immutable merge/run evidence before mutating
-            # the current PR, during each of the five enclosed final GETs.
+            # the current PR, during each of the six enclosed final GETs.
             response = original_transport(command, endpoint)
             if len(metadata) == target_call:
                 assert endpoint == final_reads[target_call - 31]
@@ -533,10 +547,11 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         with pytest.raises(RoutingConfigError, match=error):
             prepare_review_packet(**packet_case.args, companion=companion)
         assert not packet_case.args["output_dir"].exists()
-    # Up to 39 provider GETs, no third job log. A failing read may stop
+    # Up to 40 provider GETs, no third job log. A failing read may stop
     # earlier, but only the exact ordered final metadata prefix is allowed.
     counts = {
-        "none": 7, "companion_pr": 7, "reviewed_pr": 7, "step_time": 7, "cleanup_time": 7,
+        "none": 8, "companion_pr": 8, "reviewed_pr": 8, "step_time": 8, "cleanup_time": 8,
+        "workflow_disabled": 7, "workflow_wrong_id": 7, "workflow_wrong_path": 7,
         "rerun_pending": 3, "rerun_failure": 3, "rerun_success": 3,
         "job_deleted": 4, "job_red": 4, "job_wrong_attempt": 4,
         "check_deleted": 5, "check_red": 5, "check_wrong_id": 5,
@@ -547,7 +562,7 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
     assert metadata[-count:] == final_reads[:count]
     # The extra reviewed PR read is after the complete successful companion
     # snapshot, and never requires a further companion refresh.
-    assert reviewed_pr_reads[-1] == (37 if change in {"none", "reviewed_pr"} else 30)
+    assert reviewed_pr_reads[-1] == (38 if change in {"none", "reviewed_pr"} else 30)
 
 
 @pytest.mark.parametrize("failure", [
@@ -666,8 +681,10 @@ def test_markers_are_bound_to_actual_qa_runner_step(provider, failure):
     host, _, args, _ = provider
     original = host._paired_qa_job_log(REPO, 30)
     lines = original.splitlines(keepends=True)
-    # lines: unrelated, group, shared command, distinct command, endgroup,
-    # shared marker, distinct marker, post cleanup boundary.
+    # Existing group preamble indices stay fixed; find marker/cleanup by label.
+    shared = next(i for i, line in enumerate(lines) if b"QA_PAIR_VERIFIED mode=shared" in line)
+    distinct = next(i for i, line in enumerate(lines) if b"QA_PAIR_VERIFIED mode=distinct" in line)
+    post = next(i for i, line in enumerate(lines) if b"Post job cleanup." in line)
     if failure == "no_group":
         del lines[1]
     elif failure == "wrong_heading":
@@ -683,27 +700,27 @@ def test_markers_are_bound_to_actual_qa_runner_step(provider, failure):
     elif failure == "missing_endgroup":
         del lines[4]
     elif failure == "no_post":
-        del lines[7]
+        del lines[post]
     elif failure == "wrong_post_time":
-        lines[7] = lines[7].replace(b"T08:18:03.", b"T08:18:04.")
+        lines[post] = lines[post].replace(b"T08:18:03.", b"T08:18:04.")
     elif failure == "before_preamble":
-        lines.insert(1, lines.pop(5))
+        lines.insert(1, lines.pop(shared))
     elif failure == "after_post_same_second":
-        lines.append(lines.pop(6))
+        lines.append(lines.pop(distinct))
     elif failure == "early_timestamp":
-        lines[5] = lines[5].replace(b"T08:18:00.", b"T08:17:59.")
+        lines[shared] = lines[shared].replace(b"T08:18:00.", b"T08:17:59.")
     elif failure == "late_timestamp":
-        lines[6] = lines[6].replace(b"T08:18:03.", b"T08:18:04.")
+        lines[distinct] = lines[distinct].replace(b"T08:18:03.", b"T08:18:04.")
     elif failure == "fraction_after_boundary":
-        lines[6] = lines[6].replace(b".7043169Z", b".8000000Z")
+        lines[distinct] = lines[distinct].replace(b".7043169Z", b".8000000Z")
     elif failure == "intervening_step":
-        lines.insert(6, b"2026-12-23T08:18:02.0000000Z ##[group]Run other-step\n")
+        lines.insert(distinct, b"2026-12-23T08:18:02.0000000Z ##[group]Run other-step\n")
     elif failure == "intervening_group":
-        lines.insert(6, b"2026-12-23T08:18:02.0000000Z ##[endgroup]\n")
+        lines.insert(distinct, b"2026-12-23T08:18:02.0000000Z ##[endgroup]\n")
     elif failure == "untimestamped_command":
         lines[2] = lines[2].split(b" ", 1)[1]
     else:
-        lines[6] = lines[6].split(b" ", 1)[1]
+        lines[distinct] = lines[distinct].split(b" ", 1)[1]
     host._paired_qa_job_log = lambda *_a: b"".join(lines)
     with pytest.raises(PairedQAError):
         host.observe_paired_qa(**args)
@@ -781,4 +798,44 @@ def test_provider_runner_source_refuses_paths_nested_outside_child_environment(p
     assert changed != source
     ep[key] = blob(path, changed)
     with pytest.raises(PairedQAError, match="immutable runner source protocol not verified"):
+        host.observe_paired_qa(**args)
+
+
+@pytest.mark.parametrize("change", ["marker_only", "all_skipped", "shared_skipped", "distinct_skipped",
+                                    "missing_file", "missing_summary", "duplicate_summary",
+                                    "summary_after_marker", "summary_outside_mode", "untimestamped_result", "wrong_file"])
+def test_provider_requires_positive_result_for_each_mode(provider, change):
+    host, _, args, _ = provider
+    original = host._paired_qa_job_log(REPO, 30)
+    lines = original.splitlines(keepends=True)
+    shared = next(i for i, line in enumerate(lines) if b"QA_PAIR_VERIFIED mode=shared" in line)
+    distinct = next(i for i, line in enumerate(lines) if b"QA_PAIR_VERIFIED mode=distinct" in line)
+    if change == "marker_only":
+        del lines[distinct-3:distinct]
+        del lines[shared-3:shared]
+    elif change in {"all_skipped", "shared_skipped", "distinct_skipped"}:
+        # Keep job/run/check and both markers successful despite skipped tests.
+        for marker in ([shared, distinct] if change == "all_skipped" else
+                       [shared] if change == "shared_skipped" else [distinct]):
+            lines[marker-3] = (lines[marker-3].split(b" ", 1)[0]
+                               + " ↓ tests/foundry-named-recipe.integration.test.ts (1 test | 1 skipped)\n".encode())
+            lines[marker-2] = lines[marker-2].split(b" ", 1)[0] + b" Test Files 1 skipped (1)\n"
+            lines[marker-1] = lines[marker-1].split(b" ", 1)[0] + b" Tests 1 skipped (1)\n"
+    elif change == "missing_file":
+        del lines[shared-3]
+    elif change == "missing_summary":
+        del lines[distinct-1]
+    elif change == "duplicate_summary":
+        lines.insert(distinct-1, lines[distinct-1])
+    elif change == "summary_after_marker":
+        lines.insert(shared+1, lines.pop(shared-1))
+    elif change == "summary_outside_mode":
+        lines[distinct-1] = lines[distinct-1].replace(b"T08:18:03.", b"T08:18:00.")
+        lines[distinct-1] = lines[distinct-1].replace(b".6820000Z", b".0120000Z")
+    elif change == "untimestamped_result":
+        lines[shared-1] = lines[shared-1].split(b" ", 1)[1]
+    else:
+        lines[shared-3] = lines[shared-3].replace(b"foundry-named-recipe.integration.test.ts", b"other.test.ts")
+    host._paired_qa_job_log = lambda *_a: b"".join(lines)
+    with pytest.raises(PairedQAError):
         host.observe_paired_qa(**args)
