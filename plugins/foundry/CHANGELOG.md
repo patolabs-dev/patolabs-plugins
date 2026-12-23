@@ -4,7 +4,7 @@
 
 ## 2.16.0 — 2026-12-23
 
-Minor release. Targeted command wake, offline Codex fixture qualification, native delivery evidence evaluation, technical reviewer rearm with an optional paired QA observation, and explicit Claude Sonnet 5.6 and Opus 5.6 profiles (PLP-413, PLP-414, PLP-415, PLP-435, PLP-440). See `docs/release-2.16.0.md` and `docs/migration-2.16.0.md` for the scope and host references.
+Minor release. Targeted command wake, offline Codex fixture qualification, native delivery evidence evaluation, technical reviewer rearm with an optional paired QA observation, and explicit Claude Sonnet 5.6 and Opus 5.6 profiles (PLP-413, PLP-414, PLP-415, PLP-435, PLP-440). Before operating the new command worker, publish and verify a compatible DevHub first with nominative V2 OFF; an unknown recipe mode blocks the worker without fallback. See `docs/release-2.16.0.md` and `docs/migration-2.16.0.md` for the scope and host references.
 
 - PLP-440: declare exact opt-in Claude Sonnet 5.6 and Opus 5.6 pins, generated worker/read-only profiles and telemetry identities without changing default routes or cache policy.
 - PLP-435: binds a single technical reviewer rearm to a native causal attestation of deterministic escalation and its blocked proof (with an explicit, cutoff-bounded historical receipt migration), and provides an optional exact GitHub companion QA observation in the private review packet without granting merge or provider activation authority.
