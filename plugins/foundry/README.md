@@ -260,7 +260,7 @@ the tag and the host update each need the maintainer's explicit authorization, a
 are recorded on the release ticket (`skills/release/SKILL.md`, steps 6 to 9). Not
 verified: the Foundry 2.3.0 / Ship-iOS 0.3.0 pair on a host.
 
-**Release 2.16.0, minor source candidate prepared under PLP-436:** both Foundry manifests declare **2.16.0**. The changelog covers PLP-413, PLP-414, PLP-415 and PLP-435. See [`docs/release-2.16.0.md`](docs/release-2.16.0.md) and [`docs/migration-2.16.0.md`](docs/migration-2.16.0.md). Foundry 2.15.1 is published and tagged (`foundry-v2.15.1`). The 2.16.0 tag, GitHub Release, host installation and loaded-version readback are not done or claimed here. The release PR changes no routing, project pin or activation setting.
+**Release 2.16.0, minor source candidate prepared under PLP-436:** both Foundry manifests declare **2.16.0**. The changelog covers PLP-413, PLP-414, PLP-415, PLP-435 and PLP-440. See [`docs/release-2.16.0.md`](docs/release-2.16.0.md) and [`docs/migration-2.16.0.md`](docs/migration-2.16.0.md). Foundry 2.15.1 is published and tagged (`foundry-v2.15.1`). The 2.16.0 tag, GitHub Release, host installation and loaded-version readback are not done or claimed here. The release PR changes no routing, project pin or activation setting.
 
 ## Why
 

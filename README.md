@@ -305,7 +305,7 @@ no gain. Statuses:
 - **Not verified:** the Foundry 2.3.0 / Ship-iOS 0.3.0 pair on a host, and the return to
   2.2.0 through an official manager (not tried, PAT-162).
 
-**Release 2.16.0, minor source candidate prepared under PLP-436:** both Foundry manifests declare **2.16.0**. The changelog covers PLP-413, PLP-414, PLP-415 and PLP-435. See `plugins/foundry/docs/release-2.16.0.md` and `plugins/foundry/docs/migration-2.16.0.md`. Foundry 2.15.1 is published and tagged (`foundry-v2.15.1`). The 2.16.0 tag, GitHub Release, host installation and loaded-version readback are not done or claimed here. The release PR changes no routing, project pin or activation setting.
+**Release 2.16.0, minor source candidate prepared under PLP-436:** both Foundry manifests declare **2.16.0**. The changelog covers PLP-413, PLP-414, PLP-415, PLP-435 and PLP-440. See `plugins/foundry/docs/release-2.16.0.md` and `plugins/foundry/docs/migration-2.16.0.md`. Foundry 2.15.1 is published and tagged (`foundry-v2.15.1`). The 2.16.0 tag, GitHub Release, host installation and loaded-version readback are not done or claimed here. The release PR changes no routing, project pin or activation setting.
 
 ## Public scope
 

@@ -4,7 +4,7 @@
 
 ## Before an authorized update
 
-Preserve `~/.config/foundry` (or the explicit `FOUNDRY_DATA`) under the [data and rollback rules](migration-1.0.0.md#overrides-and-rollback-scope). Preserve project routing files and the existing native review evidence. Consult the [technical rearm protocol](model-routing.md#technical-reviewer-rearm-after-a-deterministic-escalation-plp-435) for existing blocked proofs and the explicitly bounded historical receipt migration. Packaging the release does not authorize a receipt migration, claim, runtime activation or merge.
+Preserve `~/.config/foundry` (or the explicit `FOUNDRY_DATA`) under the [data and rollback rules](migration-1.0.0.md#overrides-and-rollback-scope). Preserve project routing files and the existing native review evidence. Consult the [technical rearm protocol](model-routing.md#technical-reviewer-rearm-after-a-deterministic-escalation-plp-435) for existing blocked proofs and the explicitly bounded historical receipt migration. Packaging the release does not authorize a receipt migration, claim, runtime activation or merge. The [explicit Claude 5.6 pins](model-routing.md#claude-sonnet-56-and-opus-56-explicit-pins-plp-440) are opt-in project settings; the release does not select them as defaults.
 
 ## Official host procedure references
 
@@ -19,4 +19,4 @@ After an authorized host update, verify `2.16.0` using [loaded-version evidence]
 
 ## Return to 2.15.1
 
-Use the [rollback scope](migration-1.0.0.md#overrides-and-rollback-scope) with preserved data. Compatibility of state written by the new rearm protocol with 2.15.1 is not established by this preparation; do not assume that downgrading the plugin rolls back authority or effects. Neither downgrade nor activation has been run here.
+Use the [rollback scope](migration-1.0.0.md#overrides-and-rollback-scope) with preserved data. Restore the prior project mapping as described in the explicit Claude 5.6 pins section if either opt-in was used. Compatibility of state written by the new rearm protocol with 2.15.1 is not established by this preparation; do not assume that downgrading the plugin rolls back authority or effects. Neither downgrade nor activation has been run here.

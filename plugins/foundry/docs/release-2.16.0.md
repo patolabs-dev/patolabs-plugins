@@ -9,4 +9,6 @@
 - **PLP-415:** [native delivery evidence evaluator](delivery-contract.md#native-delivery-evidence-evaluator), including its limits on collection, persistence and tracker state. It is not a deployment mechanism.
 - **PLP-435:** [technical reviewer rearm](model-routing.md#technical-reviewer-rearm-after-a-deterministic-escalation-plp-435) and [optional exact paired QA observation](review-packet.md#optional-exact-paired-qa-observation-plp-435), with their authority boundaries. The rearm does not itself constitute approval to merge or activate a provider.
 
-The [changelog](../CHANGELOG.md) contains the four merged changes. The release PR does not change model routing, project pins or activation settings. Qualification of the remaining host and multi-project integration and any real pilot are outside this release's scope.
+- **PLP-440:** [explicit Claude 5.6 pins](model-routing.md#claude-sonnet-56-and-opus-56-explicit-pins-plp-440) and [bounded native compatibility smoke](qualification/plp-440-native-smoke.md). The two observed coordinates are Opus 5.6/high readonly and Sonnet 5.6/medium worker on Claude Code 2.1.353. No promotion or default route change.
+
+The [changelog](../CHANGELOG.md) contains the five merged changes. The release PR does not change model routing, project pins or activation settings. Qualification of the remaining host and multi-project integration and any real pilot are outside this release's scope.
