@@ -69,7 +69,9 @@ def _companion_coordinates(companion, *, tr, repo, reviewed_head):
 
 def _observe_companion(ch, coordinates):
     """Read the fixed provider port and export only its normalized observation."""
-    from foundry.codehosts.paired_qa import JOB, MODES, PIN, QA_STEP, WORKFLOW
+    from foundry.codehosts.paired_qa import (
+        JOB, MODES, PIN, QA_STEP, SNAPSHOT_IDENTIFIERS, STEP_TIME_FIELDS, WORKFLOW,
+    )
     from foundry.codehosts.paired_qa_source import RUNNER_PATHS
     try:
         observation = ch.observe_paired_qa(**coordinates)
@@ -86,10 +88,10 @@ def _observe_companion(ch, coordinates):
         "conclusion": "success", "step": QA_STEP, "step_status": "completed",
         "step_conclusion": "success", "verified_modes": list(MODES),
     }
-    identifiers = ("workflow_id", "run_id", "run_attempt", "job_id", "check_id", "step_number")
+    identifiers = SNAPSHOT_IDENTIFIERS
     digests = ("pin_sha256", "workflow_sha256")
     refs = ("head_ref", "base_ref")
-    times = ("step_started_at", "step_completed_at")
+    times = STEP_TIME_FIELDS
     if (not isinstance(observation, dict)
             or set(observation) != (set(expected) | set(identifiers) | set(digests) | set(refs) | set(times)
                                      | {"merge_sha", "runner_source_digests"})
@@ -105,7 +107,7 @@ def _observe_companion(ch, coordinates):
             or any(not isinstance(observation.get(key), str)
                    or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", observation[key])
                    for key in times)
-            or observation["step_started_at"] > observation["step_completed_at"]
+            or not observation["step_started_at"] <= observation["step_completed_at"] <= observation["cleanup_started_at"]
             or any(not isinstance(observation.get(key), str)
                    or not re.fullmatch(r"[0-9a-f]{64}", observation[key]) for key in digests)
             or any(not isinstance(observation.get(key), str) or not observation[key]
@@ -117,17 +119,15 @@ def _observe_companion(ch, coordinates):
 
 
 def _verify_final_companion_snapshot(ch, coordinates, observation):
-    ids = ("workflow_id", "run_id", "run_attempt", "job_id", "check_id", "step_number")
-    expected = (*ids, "head_ref", "base_ref", "merge_sha", "status", "conclusion",
-                "job", "step", "step_status", "step_conclusion", "step_started_at", "step_completed_at")
+    from foundry.codehosts.paired_qa import SNAPSHOT_FIELDS, SNAPSHOT_IDENTIFIERS
     try:
         snapshot = ch.verify_paired_qa_snapshot(
             **{key: coordinates[key] for key in ("repo", "pr_number", "head", "base")},
-            **{key: observation[key] for key in (*ids, "merge_sha")},
+            **{key: observation[key] for key in (*SNAPSHOT_IDENTIFIERS, "merge_sha")},
         )
     except (Exception, SystemExit):
         raise RoutingConfigError("companion QA snapshot changed before publication") from None
-    if snapshot != {key: observation[key] for key in expected}:
+    if snapshot != {key: observation[key] for key in SNAPSHOT_FIELDS}:
         raise RoutingConfigError("companion QA snapshot changed before publication")
 
 

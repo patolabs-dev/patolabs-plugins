@@ -452,7 +452,7 @@ def test_read_review_since_with_a_snapshot_consumer_is_refused(packet_case, tmp_
 
 def _companion_fixture(packet_case, monkeypatch):
     from foundry import registry
-    from foundry.codehosts.paired_qa import JOB, PIN, QA_STEP, WORKFLOW
+    from foundry.codehosts.paired_qa import JOB, PIN, QA_STEP, SNAPSHOT_FIELDS, WORKFLOW
     from foundry.codehosts.paired_qa_source import RUNNER_PATHS
     case = packet_case
     repo = "github.com/example/dev-hub"
@@ -473,6 +473,7 @@ def _companion_fixture(packet_case, monkeypatch):
         "status": "completed", "conclusion": "success",
         "step": QA_STEP, "step_number": 5, "step_status": "completed", "step_conclusion": "success",
         "step_started_at": "2026-12-23T08:18:00Z", "step_completed_at": "2026-12-23T08:18:03Z",
+        "cleanup_started_at": "2026-12-23T08:18:03Z",
         "verified_modes": ["shared", "distinct"],
     }
     calls = []
@@ -482,10 +483,7 @@ def _companion_fixture(packet_case, monkeypatch):
     case.args["codehost_port"].observe_paired_qa = observe
     def final_snapshot(**coordinates):
         calls.append(coordinates)
-        return {key: observation[key] for key in
-                ("head_ref", "base_ref", "merge_sha", "workflow_id", "run_id", "run_attempt", "status", "conclusion",
-                 "job", "job_id", "check_id", "step", "step_number", "step_status", "step_conclusion",
-                 "step_started_at", "step_completed_at")}
+        return {key: observation[key] for key in SNAPSHOT_FIELDS}
     case.args["codehost_port"].verify_paired_qa_snapshot = final_snapshot
     return args, observation, calls
 
@@ -517,7 +515,7 @@ def test_companion_ci_is_provider_read_not_declaration(packet_case, monkeypatch,
 
 @pytest.mark.parametrize("failure", ["wrong_project", "wrong_repo", "partial", "self",
                                       "bad_head", "bad_base", "wrong_run", "drift",
-                                      "provider_unavailable", "raw_data", "pr_drift"])
+                                      "provider_unavailable", "raw_data", "pr_drift", "cleanup_missing", "cleanup_early"])
 def test_companion_failure_publishes_no_packet(packet_case, monkeypatch, failure):
     companion, observation, calls = _companion_fixture(packet_case, monkeypatch)
     case = packet_case
@@ -539,6 +537,10 @@ def test_companion_failure_publishes_no_packet(packet_case, monkeypatch, failure
         observation["head"] = "f" * 40
     elif failure == "raw_data":
         observation["logs"] = "private log"
+    elif failure == "cleanup_missing":
+        del observation["cleanup_started_at"]
+    elif failure == "cleanup_early":
+        observation["cleanup_started_at"] = "2026-12-23T08:18:02Z"
     elif failure == "provider_unavailable":
         host.observe_paired_qa = lambda **_k: (_ for _ in ()).throw(RuntimeError("private secret"))
     elif failure in {"drift", "pr_drift"}:

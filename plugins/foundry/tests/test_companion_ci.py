@@ -168,6 +168,7 @@ def test_exact_provider_result(provider):
     assert evidence["step"] == QA_STEP and evidence["step_number"] == 9
     assert evidence["step_status"] == "completed" and evidence["step_conclusion"] == "success"
     assert evidence["step_started_at"] == START and evidence["step_completed_at"] == END
+    assert evidence["cleanup_started_at"] == END
     assert evidence["workflow_id"] == 10 and evidence["run_id"] == 20
     assert evidence["job_id"] == 30 and evidence["check_id"] == 40
     assert "secret" not in json.dumps(evidence)
@@ -408,7 +409,7 @@ from test_review_packet import packet_case, _companion_fixture  # noqa: E402, F4
         "none", "new_pending", "new_failure", "new_success",
         "rerun_pending", "rerun_failure", "rerun_success", "detail_red", "listing_red",
         "check_deleted", "check_red", "check_wrong_id", "check_wrong_app", "check_wrong_suite",
-        "job_deleted", "job_red", "job_wrong_id", "job_wrong_attempt", "step_red", "step_time",
+        "job_deleted", "job_red", "job_wrong_id", "job_wrong_attempt", "step_red", "step_time", "cleanup_time",
     )
 ] + [
     ("companion_pr", read, field)
@@ -466,6 +467,10 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
                 jobs["jobs"][0]["steps"][8]["conclusion"] = "failure"
             elif change == "step_time":
                 jobs["jobs"][0]["steps"][8]["completed_at"] = "2026-12-23T08:18:02Z"
+            elif change == "cleanup_time":
+                # Still a valid adjacent successful step after QA, but no
+                # longer the REST second of the observed log cleanup marker.
+                jobs["jobs"][0]["steps"][9]["started_at"] = "2026-12-23T08:18:04Z"
             elif change not in {"none", "companion_pr"}:
                 _change_run_during_local_pr(ep, change)
         return result
@@ -515,7 +520,7 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
     # Up to 39 provider GETs, no third job log. A failing read may stop
     # earlier, but only the exact ordered final metadata prefix is allowed.
     counts = {
-        "none": 7, "companion_pr": 7, "step_time": 7,
+        "none": 7, "companion_pr": 7, "step_time": 7, "cleanup_time": 7,
         "rerun_pending": 3, "rerun_failure": 3, "rerun_success": 3,
         "job_deleted": 4, "job_red": 4, "job_wrong_attempt": 4,
         "check_deleted": 5, "check_red": 5, "check_wrong_id": 5,

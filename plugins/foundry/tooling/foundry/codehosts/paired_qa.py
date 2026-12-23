@@ -20,6 +20,12 @@ QA_COMMANDS = (
 )
 PIN = "scripts/qa/plp434/foundry-revision.txt"
 MODES = ("shared", "distinct")
+# These exact REST bounds drive marker attribution and must also survive the
+# final metadata snapshot comparison. Do not retain a separate transient bound.
+STEP_TIME_FIELDS = ("step_started_at", "step_completed_at", "cleanup_started_at")
+SNAPSHOT_IDENTIFIERS = ("workflow_id", "run_id", "run_attempt", "job_id", "check_id", "step_number")
+SNAPSHOT_FIELDS = (*SNAPSHOT_IDENTIFIERS, "head_ref", "base_ref", "merge_sha", "status", "conclusion",
+                   "job", "step", "step_status", "step_conclusion", *STEP_TIME_FIELDS)
 SHA = re.compile(r"[0-9a-f]{40}")
 REPO = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
 MAX_SOURCE = 256 * 1024
@@ -143,8 +149,8 @@ def _verified_step(job, number):
     return {
         "step": QA_STEP, "step_number": number, "step_started_at": step["started_at"],
         "step_completed_at": step["completed_at"], "step_status": "completed",
-        "step_conclusion": "success",
-    }, start, end, post_start
+        "step_conclusion": "success", "cleanup_started_at": post["started_at"],
+    }
 
 
 def _verify_markers(log, companion_head, reviewed_head, *, start, end, post_start):
@@ -426,8 +432,8 @@ def _verified_job_check(host, *, repo, run, head, qa_step_number):
             and check.get("check_suite", {}).get("id") == run.get("check_suite_id")
             and _posint(run.get("check_suite_id")),
             "paired QA check identity or conclusion mismatch")
-    step, start, end, post_start = _verified_step(job, qa_step_number)
-    return job, int(check_id), step, start, end, post_start
+    step = _verified_step(job, qa_step_number)
+    return job, int(check_id), step
 
 
 def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id, run_id, run_attempt,
@@ -447,7 +453,7 @@ def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id
     run = _get(host, f"repos/{repo}/actions/runs/{run_id}")
     require(run.get("id") == run_id and run.get("run_attempt") == run_attempt,
             "paired QA run detail changed before publication")
-    job, observed_check, step, _, _, _ = _verified_job_check(
+    job, observed_check, step = _verified_job_check(
         host, repo=repo, run=run, head=head, qa_step_number=step_number,
     )
     require(job["id"] == job_id and observed_check == check_id,
@@ -506,9 +512,10 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
     run = _get(host, f"repos/{repo}/actions/runs/{latest['id']}")
     _validate_run(run, latest, repo=repo, workflow_id=workflow_id, head=head,
                   base=base, pr_number=pr_number, pr=pr)
-    job, check_id, step, start, end, post_start = _verified_job_check(
+    job, check_id, step = _verified_job_check(
         host, repo=repo, run=run, head=head, qa_step_number=qa_step_number,
     )
+    start, end, post_start = (_second(step[field]) for field in STEP_TIME_FIELDS)
     modes = _verify_markers(host._paired_qa_job_log(repo, job["id"]), head, reviewed_head,
                             start=start, end=end, post_start=post_start)
     # The log read can be slow. Reject a rerun / newer run that appeared during it,

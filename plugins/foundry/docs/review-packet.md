@@ -191,7 +191,8 @@ markers outside the successful step fail closed
 (`paired_qa.py::_verify_markers`; tests
 `test_named_successful_rest_step_is_required` and
 `test_markers_are_bound_to_actual_qa_runner_step`). The packet carries the
-verified step name, number, status, conclusion and UTC bounds
+verified step name, number, status, conclusion and all three UTC bounds
+(QA start, QA completion, and next cleanup start)
 (`paired_qa.py::observe`), not the raw preamble or log.
 After the slow job-log read, the tool refreshes the newest workflow run and
 the exact open PR, including branch identity (`paired_qa.py::observe`,
@@ -200,7 +201,7 @@ After the second complete observation and the final local PR GET, the packet
 producer reads the exact companion PR (including refs and merge identity),
 validates its immutable merge ancestry again, reads the expected run detail,
 revalidates the exact attempt's job and check (including successful named QA
-step and exact step bounds), reads the newest exact workflow run list,
+step and exact step bounds, including cleanup start), reads the newest exact workflow run list,
 and re-reads the exact open companion PR
 (to reject HEAD/base/ref/merge/state drift during those metadata reads),
 then checks the final local claim
