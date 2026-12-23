@@ -43,7 +43,7 @@ def provider():
            "workflow_id": 10, "path": WORKFLOW, "head_sha": HEAD,
            "head_branch": "branch", "repository": repo, "head_repository": repo,
            "status": "completed", "conclusion": "success", "event": "pull_request",
-           "pull_requests": [{"number": PR, "head": {"sha": HEAD}, "base": {"sha": BASE}}],
+           "pull_requests": [{"number": PR, "head": {"sha": HEAD}, "base": {"sha": BASE, "ref": "main"}}],
            "check_suite_id": 90}
     job = {"id": 30, "run_id": 20, "run_attempt": 1, "head_sha": HEAD, "name": JOB,
            "status": "completed", "conclusion": "success",
@@ -569,6 +569,7 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
     "missing_merge", "head_as_merge", "wrong_commit_sha", "one_parent", "reversed_parents",
     "wrong_parent", "merge_source_differs", "merge_source_unreadable", "base_path",
     "ambiguous_path", "merge_path", "missing_association", "wrong_base_association",
+    "same_sha_base_retarget", "missing_base_ref_association",
 ])
 def test_executed_pull_request_workflow_must_match_exact_synthetic_merge(provider, failure):
     host, ep, args, _ = provider
@@ -603,6 +604,12 @@ def test_executed_pull_request_workflow_must_match_exact_synthetic_merge(provide
         run["pull_requests"] = []
     elif failure == "wrong_base_association":
         run["pull_requests"][0]["base"]["sha"] = "f" * 40
+    elif failure == "same_sha_base_retarget":
+        # Current PR and historical run have exactly the same base SHA, but
+        # the PR has been retargeted to a different branch since that run.
+        pr["base"]["ref"] = "other-branch"
+    elif failure == "missing_base_ref_association":
+        del run["pull_requests"][0]["base"]["ref"]
     with pytest.raises(PairedQAError):
         host.observe_paired_qa(**args)
 

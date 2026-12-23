@@ -500,9 +500,12 @@ def _validate_run(run, latest, *, repo, workflow_id, head, base, pr_number, pr):
             "paired QA invalid PR association")
     # Only the pull_request event attests both parents of the synthetic merge.
     # A branch/HEAD-only workflow_dispatch must not be relabelled with today's PR base.
+    # A pull_request run also cannot inherit today's base ref after retargeting
+    # to another branch at exactly the same base SHA.
     exact_association = (len(assoc) == 1 and assoc[0].get("number") == pr_number
                          and assoc[0].get("head", {}).get("sha") == head
-                         and assoc[0].get("base", {}).get("sha") == base)
+                         and assoc[0].get("base", {}).get("sha") == base
+                         and assoc[0].get("base", {}).get("ref") == pr["base"]["ref"])
     require(run.get("event") == "pull_request" and exact_association,
             "paired QA workflow is not an exact pull_request event")
 
