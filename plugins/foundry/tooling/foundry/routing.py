@@ -2860,8 +2860,8 @@ def main(
     claim.add_argument("--base", required=True, help="immutable 40-hex Git base SHA")
     claim.add_argument("--repository", help="repo namespace; defaults to origin URL")
     claim.add_argument("--legacy-escalation-receipt", help=(
-        "explicitly attest an immutable proof-id escalation receipt predating "
-        "proof-bound receipts; does not record another failure"))
+        "explicit bounded migration of the exact historical proof-id receipt; "
+        "requires verified old proof and ordered receipt audit"))
     claim.add_argument("--root", required=True, help="exact Git worktree root")
     claim.add_argument(
         "--issue", required=True,

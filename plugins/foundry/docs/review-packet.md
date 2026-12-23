@@ -139,10 +139,24 @@ the `scripts/qa/plp434/foundry-revision.txt` pin at the exact companion SHA,
 and successful, exact shared and distinct mode markers. The tool reads the
 GitHub PR, committed workflow and pin, newest exact workflow run and attempt,
 job and associated GitHub Actions check; it rejects a stale, incomplete or
-ambiguous observation and rereads the coordinates before publishing.
-The optional companion path performs at most eight GitHub metadata GETs and
-one bounded job-log GET per observation, twice (18 GETs total); the ordinary
-packet incurs none of them and the tracker read scope is unchanged.
+ambiguous observation (`tooling/foundry/codehosts/paired_qa.py::observe`).
+The committed workflow must contain the actual ordered primary checkout,
+`id: pin` step reading and validating the pin and publishing it to
+`GITHUB_OUTPUT`, companion checkout consuming the output, and paired QA
+execution step (`paired_qa.py::_verify_workflow`). Comment-only references
+or unrelated commands do not qualify. After the slow job-log read, the tool
+refreshes the newest workflow run and the exact open PR, including branch
+identity (`paired_qa.py::observe`, `verify_pr`).
+After the second complete observation and the final local PR GET, the packet
+producer performs another companion PR GET before its final local claim
+check (`tooling/foundry/review_packet.py::_verify_final_companion_pr`,
+`prepare_review_packet`).
+The optional path performs at most ten metadata GETs and one bounded
+job-log GET per observation, twice, plus the final companion PR GET
+(23 GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
+`tests/test_review_packet.py::test_companion_ci_is_provider_read_not_declaration`).
+The ordinary packet incurs none of these additional GETs and the tracker read
+scope is unchanged.
 Only structured coordinates, identifiers, digests and mode outcomes are
 written to the private `companion-ci.json` in the manifest's `tool_read` list.
 The provider's raw log and source bytes, credentials and error messages do not

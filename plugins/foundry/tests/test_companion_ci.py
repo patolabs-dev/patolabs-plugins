@@ -48,13 +48,22 @@ def provider():
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - run: |
+          persist-credentials: false
+      - id: pin
+        run: |
           sha=$(cat PIN_VALUE)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          printf 'sha=%s\\n' "$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: PEER_VALUE
           ref: ${{ steps.pin.outputs.sha }}
-      - run: |
+          path: .qa-foundry
+          persist-credentials: false
+      - name: Native joint QA on common and distinct targets
+        env:
+          DEVHUB_QA_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
           DEVHUB_QA_PAIR_CASE=shared pnpm exec tsx scripts/run-tracker-ci.ts
           DEVHUB_QA_PAIR_CASE=distinct pnpm exec tsx scripts/run-tracker-ci.ts
 """.replace("PIN_VALUE", PIN).replace("PEER_VALUE", PEER).encode()
@@ -92,7 +101,10 @@ def test_exact_provider_result(provider):
     assert evidence["workflow_id"] == 10 and evidence["run_id"] == 20
     assert evidence["job_id"] == 30 and evidence["check_id"] == 40
     assert "secret" not in json.dumps(evidence)
-    assert len(calls) == 8
+    assert len(calls) == 10
+    assert calls[-1] == f"repos/{REPO}/pulls/{PR}"
+    assert calls[-2] == f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100"
+    assert evidence["head_ref"] == "branch" and evidence["base_ref"] == "main"
 
 
 @pytest.mark.parametrize("failure", [
@@ -220,3 +232,63 @@ def test_protocol_text_in_comments_does_not_replace_paired_job(provider):
     ep[key] = blob(WORKFLOW, forged)
     with pytest.raises(PairedQAError):
         host.observe_paired_qa(**args)
+
+
+@pytest.mark.parametrize("old,new", [
+    (b"- id: pin", b"- id: other"),
+    (b'sha=$(cat scripts/qa/plp434/foundry-revision.txt)', b'sha=$(cat alternate)'),
+    (b'[[ "$sha" =~ ^[0-9a-f]{40}$ ]]', b"true"),
+    (b'>> "$GITHUB_OUTPUT"', b'>> "$GITHUB_ENV"'),
+    (b'>> "$GITHUB_OUTPUT"', b'>> "/tmp/irrelevant"'),
+    (b"ref: ${{ steps.pin.outputs.sha }}", b"ref: main"),
+    (b"path: .qa-foundry", b"path: alternate"),
+    (b"- id: pin\n        run:", b"- id: pin\n        if: false\n        run:"),
+    (b"ref: ${{ github.event.pull_request.head.sha || github.sha }}", b"ref: main"),
+])
+def test_pin_step_to_actual_checkout_protocol_is_required(provider, old, new):
+    host, ep, args, _ = provider
+    key = f"repos/{REPO}/contents/{WORKFLOW}?ref={HEAD}"
+    workflow = base64.b64decode(ep[key]["content"])
+    assert old in workflow
+    ep[key] = blob(WORKFLOW, workflow.replace(old, new))
+    with pytest.raises(PairedQAError):
+        host.observe_paired_qa(**args)
+
+
+def test_checkout_before_pin_is_refused(provider):
+    host, ep, args, _ = provider
+    key = f"repos/{REPO}/contents/{WORKFLOW}?ref={HEAD}"
+    workflow = base64.b64decode(ep[key]["content"])
+    pin_start = workflow.index(b"      - id: pin")
+    checkout = workflow.index(b"      - uses: actions/checkout@v4", pin_start)
+    qa = workflow.index(b"      - name: ", checkout)
+    ep[key] = blob(WORKFLOW, workflow[:pin_start] + workflow[checkout:qa]
+                   + workflow[pin_start:checkout] + workflow[qa:])
+    with pytest.raises(PairedQAError, match="order invalid"):
+        host.observe_paired_qa(**args)
+
+
+@pytest.mark.parametrize("changed", ["head", "base", "head_ref", "closed", "new_run"])
+def test_observation_rejects_companion_drift_during_slow_log(provider, changed):
+    host, ep, args, calls = provider
+    original = host._paired_qa_job_log
+    pr = ep[f"repos/{REPO}/pulls/{PR}"]
+    def log(repo, job):
+        raw = original(repo, job)
+        if changed == "closed":
+            pr["state"] = "closed"
+        elif changed == "head_ref":
+            pr["head"]["ref"] = "other-branch"
+        elif changed == "new_run":
+            listing = ep[f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100"]
+            listing["workflow_runs"].append(dict(listing["workflow_runs"][0], id=21, run_number=3,
+                                                 status="queued", conclusion=None))
+            listing["total_count"] = 2
+        else:
+            pr[changed]["sha"] = "f" * 40
+        return raw
+    host._paired_qa_job_log = log
+    with pytest.raises(PairedQAError):
+        host.observe_paired_qa(**args)
+    if changed != "new_run":
+        assert calls[-1] == f"repos/{REPO}/pulls/{PR}"

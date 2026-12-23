@@ -1739,48 +1739,73 @@ at planning leaves the claim in place. Claims, immutable diff, independent revie
 receipt checks still apply. Remove only the pin to restore the prior routing policy;
 this rollback does not authorize an invocation of any other model.
 
-### Technical reviewer rearm after a deterministic escalation
+### Technical reviewer rearm after a deterministic escalation (PLP-435)
 
 A consumed technical remediation route normally permits only one current reviewer
 claim (and the existing bounded rearm cases). A terminal blocked proof followed by
-an authenticated `review_blocking_after_fix` tier escalation can now authorize one
+an authenticated `review_blocking_after_fix` tier escalation can authorize one
 replacement review of a different exact Git diff. The escalation receipt records
 the canonical blocked proof binding, including repository, historical root/base,
-diff, proof ID, claim digest, generation and completion timestamp. The reviewer
-claim verifies the old immutable proof independently of the current Git claim and
-requires the corresponding escalation to remain current for the stopped role. The
-proof must be terminal after the technical review reservation. The modern escalation
-records that validated terminal proof under the issue lock before granting a tier
-change. The KPI receipt's `decided_at` stays audit-only; authorization relies on
-the canonical proof binding, not that wall clock. All checks occur under the issue lock (`escalation.py::
-record_failure`, `_escalated_rearm_matches`, `claim_fresh_reviewer_authorization`).
-No new credit, route
+diff, proof ID, claim digest, generation and completion timestamp. Under the issue
+lock, `record_failure` observes that terminal proof **before** calling `_escalate`;
+it persists a separate `review_escalation_attestation` with the proof and technical
+reservation coordinates, halt generation and ordered logical observation/decision
+instants. This modern authority does not use the KPI receipt's `decided_at`
+(`escalation.py::record_failure`, `_valid_escalation_attestation`,
+`_escalated_rearm_matches`; `tests/test_kpi_export.py::
+test_no_decision_path_reads_decided_at_except_explicit_historical_attestation`).
+
+`routing claim-review` validates the immutable old proof through its own historical
+coordinates, then binds the new claim independently to current root/base/HEAD/diff.
+A legitimate base change does not reinterpret the old proof. The corresponding
+escalation must remain current for the stopped role; the ordered attestation must
+match its exact native receipt and technical generation. No new credit, route
 provider override, implementation permission, campaign restart or merge authority
 is created. A second rearm is refused; duplicate completed claims remain no-ops
-(`escalation.py::claim_fresh_reviewer_authorization`).
+(`routing.py::validate_escalated_rearm`, `escalation.py::claim_fresh_reviewer_authorization`).
 
-For the historical format only, where an escalation receipt was keyed by the exact
-64-hex proof ID but did not yet store its proof binding, a maintainer may explicitly
-attest it when claiming the corrected diff:
+**Historical migration (maintainer arbitration, 2026-12-23 10:59:19 CET).** The
+observed older failure mode has an exact proof-ID-keyed escalation receipt but no
+original proof binding or contemporaneous attestation; a key alone cannot establish
+order. The explicit `claim-review` option below is the sole PLP-435 exception to
+PLP-326's audit-only `decided_at` rule: it corroborates chronology only for this
+historical migration, never computes or changes a tier, quota, route, credit or merge
+decision (`escalation.py::_legacy_escalation_receipt_audit`,
+`_valid_legacy_escalation_attestation`, `claim_fresh_reviewer_authorization`).
 
-```
-foundry routing claim-review --host claude --issue <ISSUE> --git-diff \\
-  --root <WORKTREE> --base <CURRENT_BASE_SHA> --claim-attempt-token <PRIVATE_TOKEN> \\
+```text
+routing claim-review --host claude --issue <ISSUE> --git-diff \
+  --root <WORKTREE> --base <CURRENT_BASE_SHA> --claim-attempt-token <PRIVATE_TOKEN> \
   --legacy-escalation-receipt <HISTORICAL_BLOCKED_PROOF_ID>
 ```
 
-This is not a failure retry, an acceptance waiver or a bypass for an unknown
-receipt. The tool reads the actual historical review ledger and proof; the explicit
-receipt must have the exact proof ID (digest of the canonical issue, claim and diff),
-matching role, current escalation counters, and proof completion after the technical
-claim. Its historical root must match the current worktree; a
-legitimate base change is checked separately. It appends an audited rearm binding
-without rewriting the old receipt or proof. If those facts cannot be verified,
-the reviewer claim fails closed and the maintainer must diagnose the blocker.
-Normal reviewer routing and merge/CI gates remain unchanged. Sources:
-`routing.py::validate_escalated_rearm`, `escalation.py::_normalize_state`,
-`escalation.py::claim_fresh_reviewer_authorization`. The procedure was exercised
-on a disposable Git fixture by `tests/test_escalation.py::
-test_legacy_escalation_cli_rearm_validates_historical_base_and_new_head`. R5:
-updated for this specific claim and receipt protocol; no changes to route floors,
-credit policy, PR approval, merge or deployment procedures.
+The independently validated immutable terminal blocked proof must match its exact
+repository, historic worktree/base/head/diff/claim/generation and current issue,
+with the stopped role, original halt generation and current escalation counters
+matching the receipt. The exact proof-ID receipt must have a valid audit stamp and
+`review_claimed_at < proof.completed_at <= receipt_audit_at <= current wall clock`;
+the receipt audit must also strictly predate 2026-12-23 09:59:19 UTC (the arbitration
+cutoff). Missing, contradictory, future, ambiguous or mismatched evidence is refused. The
+separate historical attestation records the original audit time, receipt digest and
+exact proof/technical reservation under the issue lock in the **one** replacement-review
+audit, without mutating the old receipt or proof or recounting the failure. It is not
+a retroactive modern proof observation, waiver, or general route override. New receipts
+require the modern attestation; a missing modern witness cannot use the migration
+path. The state format is additive: prior ledgers remain readable and require no
+rewrite, while older binaries that do not accept the new receipt/audit keys fail
+closed on a ledger containing them; don't downgrade a host sharing that ledger
+(`escalation.py::_normalize_state`, `_FAILURE_RECEIPT_CAUSAL_KEYS`,
+`_ESCALATED_REARM_AUDIT_KEYS`). Normal KPI export and all tier decisions remain unchanged. Sources:
+`routing.py::validate_escalated_rearm`, `escalation.py::_legacy_escalation_receipt_audit`,
+`_valid_legacy_escalation_attestation`, `_escalated_rearm_matches`, `_normalize_state`.
+The structural test enumerates this one reader explicitly; the focused tests refuse
+missing/early/future audit, altered receipt, wrong repository/role/key, ambiguous
+receipt and a second or competing claim (`tests/test_escalation.py`).
+
+Both normal and explicit historical claim procedures with the current exact base were
+exercised on disposable Git fixtures with a changed base and immutable prior proof in
+`tests/test_escalation.py::test_escalation_cli_rearm_validates_historical_base_and_new_head`.
+The causal order, missing witness, stale/tampered proof, one-shot concurrent claim,
+KPI timestamp independence and persistence checks are covered by the PLP-435 tests
+in `tests/test_escalation.py`. R5: updated for this specific claim and receipt protocol;
+no changes to route floors, credit policy, PR approval, merge or deployment procedures.

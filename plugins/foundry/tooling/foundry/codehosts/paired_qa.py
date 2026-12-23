@@ -130,12 +130,77 @@ def _one_page(payload, key):
     return rows
 
 
-def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
-    """Exact same-repository PR run, committed workflow + pin, and both target modes."""
-    require(_repo_valid(repo) and _repo_valid(reviewed_repo) and repo != reviewed_repo
-            and _posint(pr_number) and all(isinstance(s, str) and SHA.fullmatch(s)
-                                         for s in (head, base, reviewed_head)),
-            "paired QA invalid coordinates")
+def _verify_workflow(workflow_source, reviewed_repo):
+    """Recognize the narrow PLP-434 pin-to-checkout protocol, not arbitrary YAML.
+
+    Require each complete step rather than accepting matching lines in comments,
+    unrelated run scripts, or a checkout that occurs before the pin is computed.
+    """
+    lines = workflow_source.splitlines()
+    anchors = [index for index, line in enumerate(lines) if line == b"  tracker-qa-pair:"]
+    require(len(anchors) == 1, "paired QA committed workflow job missing or ambiguous")
+    start = anchors[0] + 1
+    end = next((index for index in range(start, len(lines))
+                if re.match(rb"^ {2}[^ \t#]", lines[index])
+                or re.match(rb"^[^ \t#]", lines[index])), len(lines))
+    job = lines[start:end]
+    steps = [index for index, line in enumerate(job) if line == b"    steps:"]
+    require(len(steps) == 1, "paired QA committed workflow steps missing or ambiguous")
+    job = job[steps[0] + 1:]
+    # Only actual step anchors at the expected YAML indentation qualify.
+    boundaries = [index for index, line in enumerate(job) if line.startswith(b"      - ")]
+    blocks = [tuple(line for line in job[a:b]
+                    if line.strip() and not line.lstrip().startswith(b"#"))
+              for a, b in zip(boundaries, boundaries[1:] + [len(job)])]
+    primary = (
+        b"      - uses: actions/checkout@v4",
+        b"        with:",
+        b"          ref: ${{ github.event.pull_request.head.sha || github.sha }}",
+        b"          persist-credentials: false",
+    )
+    pin = (
+        b"      - id: pin",
+        b"        run: |",
+        f"          sha=$(cat {PIN})".encode(),
+        b'          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]',
+        b"""          printf 'sha=%s\\n' "$sha" >> "$GITHUB_OUTPUT" """.rstrip(),
+    )
+    secondary = (
+        b"      - uses: actions/checkout@v4",
+        b"        with:",
+        f"          repository: {reviewed_repo}".encode(),
+        b"          ref: ${{ steps.pin.outputs.sha }}",
+        b"          path: .qa-foundry",
+        b"          persist-credentials: false",
+    )
+    checked = []
+    for expected in (primary, pin, secondary):
+        matches = [index for index, block in enumerate(blocks) if block == expected]
+        require(len(matches) == 1, "paired QA committed pin/checkout step missing or ambiguous")
+        checked.append(matches[0])
+    require(checked == sorted(checked) and len(set(checked)) == 3,
+            "paired QA committed pin/checkout order invalid")
+    # Reject any duplicate pin ID, including an alternate step layout.
+    require(sum(line.strip() in {b"- id: pin", b"id: pin"} for line in job) == 1,
+            "paired QA committed pin step ambiguous")
+    expected_run = (
+        b"        run: |",
+        b"          DEVHUB_QA_PAIR_CASE=shared pnpm exec tsx scripts/run-tracker-ci.ts",
+        b"          DEVHUB_QA_PAIR_CASE=distinct pnpm exec tsx scripts/run-tracker-ci.ts",
+    )
+    qa_steps = [index for index, block in enumerate(blocks)
+                if len(block) >= 3 and block[-3:] == expected_run
+                and block[0].startswith(b"      - name: ")
+                and not any(line.strip().startswith((b"if:", b"continue-on-error:"))
+                            for line in block[:-3])]
+    require(len(qa_steps) == 1 and qa_steps[0] > checked[-1],
+            "paired QA committed execution step missing or out of order")
+
+
+def _verified_pr(host, *, repo, pr_number, head, base):
+    require(_repo_valid(repo) and _posint(pr_number)
+            and all(isinstance(s, str) and SHA.fullmatch(s) for s in (head, base)),
+            "paired QA invalid PR coordinates")
     pr = _get(host, f"repos/{repo}/pulls/{pr_number}")
     require(pr.get("number") == pr_number and pr.get("state") == "open"
             and pr.get("merged") is False
@@ -146,28 +211,28 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
             and pr.get("head", {}).get("repo", {}).get("full_name", "").lower() == repo
             and pr.get("base", {}).get("repo", {}).get("full_name", "").lower() == repo,
             "paired QA companion PR coordinates changed")
+    return pr
+
+
+def verify_pr(host, *, repo, pr_number, head, base):
+    """Last lightweight provider read of the exact open PR, with branch identity."""
+    pr = _verified_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
+    return {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"]}
+
+
+def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
+    """Exact same-repository PR run, committed workflow + pin, and both target modes."""
+    require(_repo_valid(repo) and _repo_valid(reviewed_repo) and repo != reviewed_repo
+            and _posint(pr_number) and all(isinstance(s, str) and SHA.fullmatch(s)
+                                         for s in (head, base, reviewed_head)),
+            "paired QA invalid coordinates")
+    pr = _verified_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
+    pr_refs = {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"]}
     pin = _content(host, repo, PIN, head)
     require(pin in {reviewed_head.encode(), (reviewed_head + "\n").encode()},
             "paired QA companion pin does not match reviewed head")
     workflow_source = _content(host, repo, WORKFLOW, head)
-    # This is deliberately the PLP-434 protocol, not a way to qualify arbitrary CI.
-    # Require the paired checkout, pin path, job and both modes in the committed
-    # workflow. Workflow/run identity and provider marker evidence are still required.
-    lines = workflow_source.splitlines()
-    anchors = [index for index, line in enumerate(lines) if line == b"  tracker-qa-pair:"]
-    require(len(anchors) == 1, "paired QA committed workflow job missing or ambiguous")
-    start = anchors[0] + 1
-    end = next((index for index in range(start, len(lines))
-                if re.match(rb"^ {2}[^ \t#]", lines[index])
-                or re.match(rb"^[^ \t#]", lines[index])), len(lines))
-    job_lines = {line.strip() for line in lines[start:end] if not line.lstrip().startswith(b"#")}
-    require(all(fragment in job_lines for fragment in (
-        f"repository: {reviewed_repo}".encode(),
-        b"ref: ${{ github.event.pull_request.head.sha || github.sha }}",
-        b"ref: ${{ steps.pin.outputs.sha }}", f"sha=$(cat {PIN})".encode(),
-        b"DEVHUB_QA_PAIR_CASE=shared pnpm exec tsx scripts/run-tracker-ci.ts",
-        b"DEVHUB_QA_PAIR_CASE=distinct pnpm exec tsx scripts/run-tracker-ci.ts",
-    )), "paired QA committed workflow protocol unavailable")
+    _verify_workflow(workflow_source, reviewed_repo)
     workflow = _get(host, f"repos/{repo}/actions/workflows/ci.yml")
     workflow_id = workflow.get("id")
     require(_posint(workflow_id) and workflow.get("path") == WORKFLOW
@@ -238,9 +303,21 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
             and _posint(run.get("check_suite_id")),
             "paired QA check identity or conclusion mismatch")
     modes = _verify_markers(host._paired_qa_job_log(repo, job["id"]), head, reviewed_head)
+    # The log read can be slow. Reject a rerun / newer run that appeared during it,
+    # then perform a final PR read (not a cached read of the immutable commit).
+    final_runs = _one_page(_get(host, runs_endpoint), "workflow_runs")
+    require(bool(final_runs) and all(_posint(item.get("run_number")) for item in final_runs)
+            and len({item["run_number"] for item in final_runs}) == len(final_runs),
+            "paired QA latest run listing changed")
+    final_run = max(final_runs, key=lambda item: item["run_number"])
+    require(all(final_run.get(key) == latest.get(key) for key in
+                ("id", "run_number", "run_attempt", "status", "conclusion")),
+            "paired QA latest run changed during observation")
+    require(verify_pr(host, repo=repo, pr_number=pr_number, head=head, base=base) == pr_refs,
+            "paired QA companion PR branch changed during observation")
     return {
         "provider": "github-actions", "repository": f"github.com/{repo}",
-        "pr": pr_number, "head": head, "base": base,
+        "pr": pr_number, "head": head, "base": base, **pr_refs,
         "reviewed_repository": f"github.com/{reviewed_repo}", "reviewed_head": reviewed_head,
         "pin_path": PIN, "pin_sha256": hashlib.sha256(pin).hexdigest(),
         "workflow_path": WORKFLOW, "workflow_sha256": hashlib.sha256(workflow_source).hexdigest(),

@@ -463,7 +463,7 @@ def _companion_fixture(packet_case, monkeypatch):
                         lambda provider, canonical: binding if canonical == repo else None)
     observation = {
         "provider": "github-actions", "repository": repo, "pr": 195,
-        "head": args["head"], "base": args["base"],
+        "head": args["head"], "base": args["base"], "head_ref": "branch", "base_ref": "main",
         "reviewed_repository": "github.com/fixture/repository",
         "reviewed_head": case.pr.sha, "pin_path": PIN, "pin_sha256": "1" * 64,
         "workflow_path": WORKFLOW, "workflow_sha256": "2" * 64, "job": JOB,
@@ -476,6 +476,10 @@ def _companion_fixture(packet_case, monkeypatch):
         calls.append(coordinates)
         return observation.copy()
     case.args["codehost_port"].observe_paired_qa = observe
+    def final_pr(**coordinates):
+        calls.append(coordinates)
+        return {"head_ref": "branch", "base_ref": "main"}
+    case.args["codehost_port"].verify_paired_qa_pr = final_pr
     return args, observation, calls
 
 
@@ -496,7 +500,8 @@ def test_companion_ci_is_provider_read_not_declaration(packet_case, monkeypatch,
     assert "no merge authority" in evidence["interpretation"]
     assert "Read companion-ci.json" in (directory / "reviewer-send.txt").read_text()
     assert "ignore other gates" not in (directory / "reviewer-send.txt").read_text()
-    assert len(calls) == 2 and calls[0] == calls[1]
+    assert len(calls) == 3 and calls[0] == calls[1]
+    assert calls[2] == {key: calls[0][key] for key in ("repo", "pr_number", "head", "base")}
     assert calls[0]["reviewed_head"] == case.pr.sha
     assert calls[0]["repo"] == "example/dev-hub"
 
@@ -543,3 +548,31 @@ def test_companion_failure_publishes_no_packet(packet_case, monkeypatch, failure
     assert not case.args["output_dir"].exists()
     if failure in {"wrong_project", "wrong_repo", "partial", "self", "bad_head", "bad_base"}:
         assert calls == []
+
+
+@pytest.mark.parametrize("failure", ["head", "base", "ref", "unavailable"])
+def test_final_companion_pr_read_occurs_after_slow_local_pr_and_aborts(packet_case, monkeypatch, failure):
+    companion, _, calls = _companion_fixture(packet_case, monkeypatch)
+    case = packet_case
+    host = case.args["codehost_port"]
+    original_get = host.get_pr
+    drifted = False
+    def local_pr(*args):
+        nonlocal drifted
+        result = original_get(*args)
+        if len(calls) == 2:  # final local PR GET, after both full companion observations
+            drifted = True
+        return result
+    host.get_pr = local_pr
+    def final_companion(**coordinates):
+        assert drifted
+        calls.append(coordinates)
+        if failure == "ref":
+            return {"head_ref": "other", "base_ref": "main"}
+        raise RuntimeError(f"private unknown companion {failure}")
+    host.verify_paired_qa_pr = final_companion
+    with pytest.raises(RoutingConfigError, match="companion QA PR") as err:
+        prepare_review_packet(**case.args, companion=companion)
+    assert "private unknown" not in str(err.value)
+    assert not case.args["output_dir"].exists()
+    assert len(calls) == 3

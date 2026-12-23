@@ -86,14 +86,29 @@ def _observe_companion(ch, coordinates):
     }
     identifiers = ("workflow_id", "run_id", "run_attempt", "job_id", "check_id")
     digests = ("pin_sha256", "workflow_sha256")
+    refs = ("head_ref", "base_ref")
     if (not isinstance(observation, dict)
-            or set(observation) != set(expected) | set(identifiers) | set(digests)
+            or set(observation) != set(expected) | set(identifiers) | set(digests) | set(refs)
             or any(observation.get(key) != value for key, value in expected.items())
             or any(type(observation.get(key)) is not int or observation[key] < 1 for key in identifiers)
             or any(not isinstance(observation.get(key), str)
-                   or not re.fullmatch(r"[0-9a-f]{64}", observation[key]) for key in digests)):
+                   or not re.fullmatch(r"[0-9a-f]{64}", observation[key]) for key in digests)
+            or any(not isinstance(observation.get(key), str) or not observation[key]
+                   or len(observation[key]) > 1024
+                   or any(ord(char) < 33 or ord(char) == 127 for char in observation[key])
+                   for key in refs)):
         raise RoutingConfigError("invalid companion QA observation")
     return observation
+
+
+def _verify_final_companion_pr(ch, coordinates, observation):
+    try:
+        refs = ch.verify_paired_qa_pr(**{key: coordinates[key] for key in
+                                       ("repo", "pr_number", "head", "base")})
+    except (Exception, SystemExit):
+        raise RoutingConfigError("companion QA PR changed before publication") from None
+    if refs != {key: observation[key] for key in ("head_ref", "base_ref")}:
+        raise RoutingConfigError("companion QA PR branch changed before publication")
 
 
 def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
@@ -266,6 +281,10 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
     final_pr = verify_pr()
     if (final_pr.url, final_pr.head, final_pr.base) != (pr.url, pr.head, pr.base):
         raise RoutingConfigError("PR identity changed")
+    # The local PR read can itself take time; revalidate the companion again after
+    # every slow provider read, immediately before the final local claim check.
+    if companion_observation is not None:
+        _verify_final_companion_pr(ch, companion_coordinates, companion_observation)
     active = ledger.active_git_claim(diff_hash, claim_id, coordinates=coordinates)
     if type(claim.get("generation")) is not int or active.generation != claim["generation"]:
         raise RoutingConfigError("claim generation is stale")

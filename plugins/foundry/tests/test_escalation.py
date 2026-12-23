@@ -5282,6 +5282,23 @@ def test_coordinator_request_is_not_applied_once_the_remediation_window_is_cance
 
 
 def _escalated_rearm_case(tmp_path, *, legacy=False):
+    if legacy:
+        # Historic fixture is produced before the explicit migration cutoff,
+        # not by stripping fields from a modern proof receipt.
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+
+        instant = datetime(2026, 12, 22, tzinfo=timezone.utc)
+        def now():
+            nonlocal instant
+            instant += timedelta(seconds=1)
+            return instant.isoformat().replace("+00:00", "Z")
+        with patch("foundry.escalation._now_utc", now), patch("foundry.routing._utc_now", now):
+            return _escalated_rearm_case_impl(tmp_path, legacy=True)
+    return _escalated_rearm_case_impl(tmp_path, legacy=False)
+
+
+def _escalated_rearm_case_impl(tmp_path, *, legacy):
     issue = "FOUNDRY-435"
     base, diff = _git_review_fixture(tmp_path)
     store = EscalationStore.for_root(tmp_path, state_dir=tmp_path)
@@ -5330,12 +5347,20 @@ def test_technical_blocked_review_rearm_after_authenticated_escalation(tmp_path,
         with pytest.raises(EscalationTechnicalBlockedError):
             store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs)
         assert store._path(issue).read_bytes() == before
+        assert json.loads(store._path(issue).read_text())["failure_receipts"] == previous_receipts
         kwargs["legacy_escalation_receipt"] = receipt
     claim = store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs)
     assert claim.should_run
     audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
     assert audit["repair_kind"] == "escalated_blocking_rearm"
-    assert audit["legacy_attested"] is legacy
+    attestation = audit["review_escalation_attestation"]
+    if legacy:
+        assert attestation["code"] == "historical_blocked_proof_receipt_attested"
+        assert attestation["review_claimed_at"] < binding["completed_at"] <= attestation["receipt_audit_at"] < attestation["attested_at"]
+        assert "review_escalation_attestation" not in previous_receipts[receipt]
+    else:
+        assert attestation == previous_receipts[receipt]["review_escalation_attestation"]
+        assert binding["completed_at"] < attestation["proof_observed_at"] < attestation["escalation_recorded_at"]
     assert audit["escalation_receipt"] == receipt
     assert audit["blocking_proof"] == binding
     assert json.loads(store._path(issue).read_text())["failure_receipts"] == previous_receipts
@@ -5347,7 +5372,7 @@ def test_technical_blocked_review_rearm_after_authenticated_escalation(tmp_path,
 
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("audit_time", [None, "2000-01-01T00:00:00Z"])
-def test_escalated_rearm_does_not_depend_on_kpi_receipt_time(tmp_path, legacy, audit_time):
+def test_modern_rearm_independent_of_kpi_legacy_refuses_missing_or_early_audit(tmp_path, legacy, audit_time):
     store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path, legacy=legacy)
     path = store._path(issue)
     raw = json.loads(path.read_text())
@@ -5357,12 +5382,14 @@ def test_escalated_rearm_does_not_depend_on_kpi_receipt_time(tmp_path, legacy, a
     else:
         stored["decided_at"] = audit_time
     path.write_text(json.dumps(raw), encoding="utf-8")
-    claim = store.claim_fresh_reviewer_authorization(
-        issue, new_diff, validated_claim=lambda: _executable_review_claim(new_diff),
-        validated_escalated_rearm=lambda _: binding,
-        legacy_escalation_receipt=receipt if legacy else None,
-    )
-    assert claim.should_run
+    kwargs = dict(validated_claim=lambda: _executable_review_claim(new_diff),
+                  validated_escalated_rearm=lambda _: binding)
+    if legacy:
+        with pytest.raises(EscalationTechnicalBlockedError):
+            store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs,
+                                                       legacy_escalation_receipt=receipt)
+    else:
+        assert store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs).should_run
     assert json.loads(path.read_text())["failure_receipts"][receipt] == stored
 
 
@@ -5396,11 +5423,12 @@ def test_escalated_rearm_refuses_unrelated_or_tampered_evidence(tmp_path, tamper
     assert store._path(issue).read_bytes() == before
 
 
-def test_legacy_escalation_cli_rearm_validates_historical_base_and_new_head(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_escalation_cli_rearm_validates_historical_base_and_new_head(tmp_path, monkeypatch, capsys, legacy):
     from foundry import registry
 
     monkeypatch.setattr(registry, "data_dir", lambda: tmp_path)
-    store, ledger, issue, receipt, binding, coordinates, old_diff, _ = _escalated_rearm_case(tmp_path, legacy=True)
+    store, ledger, issue, receipt, binding, coordinates, old_diff, _ = _escalated_rearm_case(tmp_path, legacy=legacy)
     old_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True,
                               capture_output=True, text=True).stdout.strip()
     subprocess.run(["git", "checkout", "-qb", "new-base", coordinates["base"]], cwd=tmp_path, check=True)
@@ -5414,12 +5442,12 @@ def test_legacy_escalation_cli_rearm_validates_historical_base_and_new_head(tmp_
     args = ["claim-review", "--host", "claude", "--git-diff", "--issue", issue,
             "--root", str(tmp_path), "--base", new_base,
             "--repository", coordinates["root"], "--claim-attempt-token", "b" * 64]
-    before = store._path(issue).read_bytes()
-    with pytest.raises(SystemExit):
-        main(args)
-    assert store._path(issue).read_bytes() == before
-    capsys.readouterr()
-    main([*args, "--legacy-escalation-receipt", receipt])
+    if legacy:
+        with pytest.raises(SystemExit):
+            main(args)
+        capsys.readouterr()
+        args += ["--legacy-escalation-receipt", receipt]
+    main(args)
     claim = json.loads(capsys.readouterr().out)
     assert claim["should_run"] is True and claim["diff_hash"] == new_diff
     audit = store.status(issue)["technical_remediation_audit"][-1]["review_rearm_audit"][0]
@@ -5451,7 +5479,7 @@ def test_escalated_rearm_competing_diff_claims_reserve_at_most_one_slot(tmp_path
 
 
 @pytest.mark.parametrize("field,replacement", [
-    ("escalation_receipt", "c" * 64), ("legacy_attested", True),
+    ("escalation_receipt", "c" * 64), ("review_escalation_attestation", {}),
     ("terminal_proof_id", "c" * 64), ("terminal_quality", "mergeable"),
 ])
 def test_escalated_rearm_persisted_audit_fails_closed_on_tamper(tmp_path, field, replacement):
@@ -5466,3 +5494,121 @@ def test_escalated_rearm_persisted_audit_fails_closed_on_tamper(tmp_path, field,
     path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(RoutingConfigError):
         store.status(issue)
+
+
+@pytest.mark.parametrize("tamper", ["missing", "late_proof", "wrong_generation", "equal_times", "different_claim"])
+def test_escalated_rearm_requires_native_causal_attestation(tmp_path, tamper):
+    store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path)
+    path = store._path(issue)
+    raw = json.loads(path.read_text())
+    stored = raw["failure_receipts"][receipt]
+    attestation = stored["review_escalation_attestation"]
+    if tamper == "missing":
+        stored.pop("review_escalation_attestation")
+    elif tamper == "late_proof":
+        attestation["proof_observed_at"] = "2000-01-01T00:00:00Z"
+    elif tamper == "equal_times":
+        attestation["escalation_recorded_at"] = attestation["proof_observed_at"]
+    elif tamper == "wrong_generation":
+        attestation["halt_generation"] += 1
+    else:
+        attestation["review_claimed_at"] = "2000-01-01T00:00:00Z"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    before = path.read_bytes()
+    calls = []
+    with pytest.raises((RoutingConfigError, EscalationTechnicalBlockedError)):
+        store.claim_fresh_reviewer_authorization(
+            issue, new_diff, validated_claim=lambda: calls.append(True),
+            validated_escalated_rearm=lambda _: binding,
+        )
+    assert calls == [] and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("problem", ["future_audit", "post_cutoff", "future_proof", "wrong_repository", "ambiguous_receipt", "wrong_role", "wrong_key"])
+def test_explicit_historical_attestation_refuses_incoherent_or_future_evidence(tmp_path, problem):
+    store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path, legacy=True)
+    path = store._path(issue)
+    raw = json.loads(path.read_text())
+    stored = raw["failure_receipts"][receipt]
+    if problem == "future_audit":
+        stored["decided_at"] = "2099-01-01T00:00:00Z"
+    elif problem == "post_cutoff":
+        stored["decided_at"] = "2026-12-23T09:59:19Z"
+    elif problem == "future_proof":
+        binding = {**binding, "completed_at": "2099-01-01T00:00:00Z"}
+    elif problem == "wrong_repository":
+        binding = {**binding, "repository": "owner/other"}
+    elif problem == "ambiguous_receipt":
+        raw["failure_receipts"]["c" * 64] = {**stored, "blocking_proof": binding}
+    elif problem == "wrong_role":
+        stored["role"] = "reviewer"
+    elif problem == "wrong_key":
+        raw["failure_receipts"]["c" * 64] = raw["failure_receipts"].pop(receipt)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    before = path.read_bytes()
+    calls = []
+    with pytest.raises((RoutingConfigError, EscalationTechnicalBlockedError)):
+        store.claim_fresh_reviewer_authorization(
+            issue, new_diff, validated_claim=lambda: calls.append(True),
+            validated_escalated_rearm=lambda _: binding,
+            legacy_escalation_receipt="c" * 64 if problem == "wrong_key" else receipt,
+        )
+    assert calls == [] and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("field,replacement", [
+    ("decided_at", "2000-01-01T00:00:00Z"), ("current_tier", "balanced"),
+])
+def test_attested_historical_receipt_is_not_rewritten_and_tamper_fails_closed(tmp_path, field, replacement):
+    store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path, legacy=True)
+    path = store._path(issue)
+    original = json.loads(path.read_text())["failure_receipts"][receipt]
+    kwargs = dict(validated_claim=lambda: _executable_review_claim(new_diff),
+                  validated_escalated_rearm=lambda _: binding, legacy_escalation_receipt=receipt)
+    assert store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs).should_run
+    raw = json.loads(path.read_text())
+    assert raw["failure_receipts"][receipt] == original
+    raw["failure_receipts"][receipt][field] = replacement
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(RoutingConfigError):
+        store.status(issue)
+
+
+def test_historical_attestation_is_one_shot_duplicate_claim_idempotent(tmp_path):
+    store, ledger, issue, receipt, binding, coordinates, _, new_diff = _escalated_rearm_case(tmp_path, legacy=True)
+    kwargs = dict(validated_claim=lambda: ledger.claim_git(new_diff, coordinates=coordinates, claim_attempt_token="b" * 64),
+                  validated_escalated_rearm=lambda _: binding, legacy_escalation_receipt=receipt)
+    assert store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs).should_run
+    before = store._path(issue).read_bytes()
+    assert not store.claim_fresh_reviewer_authorization(issue, new_diff, **kwargs).should_run
+    assert store._path(issue).read_bytes() == before
+    with pytest.raises(EscalationTechnicalBlockedError):
+        store.claim_fresh_reviewer_authorization(issue, "c" * 64, **kwargs)
+    assert store._path(issue).read_bytes() == before
+
+
+def test_modern_receipt_stripped_of_attestation_is_not_historical(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+
+    instant = datetime(2026, 12, 23, 10, tzinfo=timezone.utc)
+    def now():
+        nonlocal instant
+        instant += timedelta(seconds=1)
+        return instant.isoformat().replace("+00:00", "Z")
+    with patch("foundry.escalation._now_utc", now), patch("foundry.routing._utc_now", now):
+        store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path)
+        path = store._path(issue)
+        raw = json.loads(path.read_text())
+        modern = raw["failure_receipts"][receipt]
+        del modern["blocking_proof"]
+        del modern["review_escalation_attestation"]
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        before = path.read_bytes()
+        calls = []
+        with pytest.raises(EscalationTechnicalBlockedError):
+            store.claim_fresh_reviewer_authorization(
+                issue, new_diff, validated_claim=lambda: calls.append(True),
+                validated_escalated_rearm=lambda _: binding, legacy_escalation_receipt=receipt,
+            )
+        assert calls == [] and path.read_bytes() == before

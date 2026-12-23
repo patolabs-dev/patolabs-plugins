@@ -407,11 +407,12 @@ def test_ledger_with_a_misplaced_or_malformed_decided_at_is_invalid(tmp_path, ac
         store._normalize_state(ledger, "PLP-1")
 
 
-def test_no_decision_path_reads_decided_at():
+def test_no_decision_path_reads_decided_at_except_explicit_historical_attestation():
     root = PLUGIN_ROOT / "tooling" / "foundry"
     readers = {p.name for p in root.rglob("*.py") if "decided_at" in p.read_text()}
     assert readers == {"escalation.py", "kpi_export.py"}
-    # in escalation.py the field is only validated on load, copied by the normalizer and written by the recorder
+    # PLP-326: load/copy/write only, except PLP-435 maintainer-approved historical
+    # attestation of the exact old proof-id receipt. No model/tier/quota decision reads it.
     uses = [line.strip() for line in (root / "escalation.py").read_text().splitlines() if "decided_at" in line]
     assert uses == [
         '_FAILURE_RECEIPT_OPTIONAL_KEYS = {"decided_at", "blocking_proof"}',
@@ -420,8 +421,16 @@ def test_no_decision_path_reads_decided_at():
         'decision.action != "escalated" or _utc_timestamp(decided_at) is None',
         'if "decided_at" in receipt:',
         'failure_receipts[idempotency_key]["decided_at"] = decided_at',
+        'audit_at = receipt.get("decided_at")',
         'state["failure_receipts"][receipt_key]["decided_at"] = _now_utc()',
     ]
+    import ast
+    tree = ast.parse((root / "escalation.py").read_text())
+    historical_readers = [node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                          and any(isinstance(child, ast.Name) and child.id == "audit_at"
+                                  for child in ast.walk(node))]
+    # The method itself (rather than the tier code/claim validator) owns the only exception.
+    assert historical_readers == ["_legacy_escalation_receipt_audit"]
     # kpi_export reads it in one function only
     assert "decided_at" not in (root / "kpi_export.py").read_text().split("def _escalations")[0]
 

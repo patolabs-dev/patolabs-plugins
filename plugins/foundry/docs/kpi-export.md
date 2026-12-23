@@ -375,8 +375,13 @@ Limits: a receipt exists only for a failure recorded with an idempotency key, an
 (`RISK_FLOORS`) or explicit request leaves no per-event receipt (observed: ledgers with `total_escalations` above zero
 and no receipt), so those are not exported. A failure receipt of an `escalated` decision written since PLP-326 carries
 `decided_at`, the UTC time read from the clock (`_now_utc`, `escalation.py`) when the receipt was written; it is an
-audit field that no routing or escalation decision reads
-(`tests/test_kpi_export.py::test_no_decision_path_reads_decided_at`). Older receipts have none and stay readable. The
+audit field; ordinary routing, tier, quota and escalation decisions never read it. PLP-435 introduces one explicitly
+maintainer-authorized, cutoff-bounded historical attestation of an exact old proof-ID-keyed review escalation receipt;
+the audit time is used only to corroborate order with the canonical blocked proof, not for computing the KPI or changing
+any tier decision (see [historical migration](model-routing.md#technical-reviewer-rearm-after-a-deterministic-escalation-plp-435),
+`escalation.py::_legacy_escalation_receipt_audit`, `tests/test_kpi_export.py::
+test_no_decision_path_reads_decided_at_except_explicit_historical_attestation`). Older receipts without this stamp stay
+readable, but cannot use that historical attestation. KPI export remains unchanged. The
 reverse does not hold. The check `set(receipt) != _FAILURE_RECEIPT_KEYS` (the four keys `role`, `kind`, `current_tier`,
 `decision`), which makes `_normalize_state` raise the invalid-ledger error, was read in `escalation.py` of each of the
 eight tags `foundry-v2.0.0`, `2.1.0`, `2.1.1`, `2.2.0`, `2.3.0`, `2.4.0`, `2.5.0` and `2.6.0` (`git show <tag>:...`); no

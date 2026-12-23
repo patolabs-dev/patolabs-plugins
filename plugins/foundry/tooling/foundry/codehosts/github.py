@@ -114,6 +114,10 @@ class GitHubCodeHost(CodeHost):
         from foundry.codehosts.paired_qa import observe
         return observe(self, **coordinates)
 
+    def verify_paired_qa_pr(self, **coordinates):
+        from foundry.codehosts.paired_qa import verify_pr
+        return verify_pr(self, **coordinates)
+
     _PER_PAGE = 100
 
     def _check_run_records(self, endpoint) -> list[dict]:

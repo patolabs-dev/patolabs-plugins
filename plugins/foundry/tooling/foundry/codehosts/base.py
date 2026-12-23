@@ -58,6 +58,11 @@ class CodeHost(ABC):
         """Read one bounded native paired-QA observation, never infer a merge verdict."""
         raise NotImplementedError("paired QA observation unavailable")
 
+    def verify_paired_qa_pr(self, *, repo: str, pr_number: int, head: str,
+                            base: str) -> dict:
+        """Revalidate the open companion PR after all slower observations."""
+        raise NotImplementedError("paired QA PR verification unavailable")
+
     @abstractmethod
     def merge_pr(self, repo: str, number: int, method: str = "squash",
                  sha: str | None = None) -> PullRequest:
