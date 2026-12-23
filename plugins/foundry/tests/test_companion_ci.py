@@ -753,6 +753,9 @@ def test_workflow_refuses_intermediate_checkout_mutation_or_redirect(provider, c
     (2, b'const repo=resolve', b'const resolve=fake; const repo=resolve'),
     (2, b'const repo=resolve', rb'const j\u006fin=fake; const repo=resolve'),
     (2, b'const repo=resolve', rb'const res\u{6f}lve=fake; const repo=resolve'),
+    (2, b'const repo=resolve', b'// hidden\rchangeCheckout();\nconst repo=resolve'),
+    (2, b'const repo=resolve', "// hidden\u2028changeCheckout();\nconst repo=resolve".encode()),
+    (2, b'const repo=resolve', "// hidden\u2029changeCheckout();\nconst repo=resolve".encode()),
 ])
 def test_provider_source_guard_control_flow_must_be_recognized(provider, index, old, new):
     from foundry.codehosts.paired_qa_source import RUNNER_PATHS

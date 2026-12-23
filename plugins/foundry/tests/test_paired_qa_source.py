@@ -385,3 +385,37 @@ def test_escape_policy_covers_all_runner_sources(index, anchor, replacement):
     sources[path] = sources[path].replace(anchor, replacement, 1)
     with pytest.raises(ValueError):
         protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("separator", ["\r", "\r\n", "\u2028", "\u2029"])
+@pytest.mark.parametrize("index,anchor", [
+    (0, b"await runTrackerVpsCi({environment});"),
+    (1, b'const child=spawn'),
+    (2, b"const repo=resolve"),
+])
+def test_unsupported_line_terminator_cannot_hide_executable_code(separator, index, anchor):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[index]
+    injection = b"// ignored by old lexer" + separator.encode() + b"changeCheckout();\n"
+    assert anchor in sources[path]
+    sources[path] = sources[path].replace(anchor, injection + anchor, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("injection", [
+    b"<!-- ignored by JavaScript\n",
+    b"--> ignored by JavaScript\n",
+    b"#! unsupported directive\n",
+    b"const pattern=/[/*]/; changeCheckout(); // disguise\n",
+    b'const pattern=/["//]/; changeCheckout(); // disguise\n',
+    b"const hidden=" + bytes([96]) + b"outer ${" + bytes([96]) + b"nested ${changeCheckout()}" + bytes([96]) + b"}" + bytes([96]) + b";\n",
+    b"const hidden=" + bytes([96]) + b"text ${'x' /* comment */}" + bytes([96]) + b";\n",
+])
+def test_ambiguous_lexical_constructs_are_refused(injection):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[2]
+    anchor = b"const repo=resolve"
+    sources[path] = sources[path].replace(anchor, injection + anchor, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)

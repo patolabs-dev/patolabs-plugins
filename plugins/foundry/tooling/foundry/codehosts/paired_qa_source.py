@@ -13,6 +13,7 @@ RUNNER_PATHS = (
 # only when outside strings. This is a fixed protocol recognizer, not a TS parser.
 _TOKEN = re.compile(
     r'''(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)|'''
+    r'''(?P<regex>/\^[A-Za-z0-9_:,\[\]{}()|?*+\-]+\$/)|'''
     r'''(?P<literal>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|'''
     r'''(?P<word>[A-Za-z_$][\w$]*|[0-9][0-9_]*)|(?P<space>\s+)|(?P<other>.)''',
     re.DOTALL,
@@ -385,8 +386,21 @@ def verify_sources(sources):
     # canonical spelling, including inside template interpolations that this
     # deliberately small lexer treats as opaque. Conservative even in strings
     # and comments, so lexical context ambiguity cannot hide an escape.
-    _require(all(r"\u" not in source for source in decoded))
+    forbidden = (r"\u", "\r", "\u2028", "\u2029", "<!--", "-->", "#!")
+    _require(all(not any(mark in source for mark in forbidden) for source in decoded))
     parsed = [tokens(source) for source in decoded]
+    for items in parsed:
+        # Only LF separates lines, and the known regex literals are anchored
+        # simple patterns without internal slashes or escapes. A stray slash
+        # could otherwise introduce a regex whose contents mimic a comment.
+        _require(not ({"/", "'", '"', "`"} & set(items)))
+        for item in items:
+            if item.startswith("`"):
+                # Opaque template lexemes may not nest or contain an unfinished
+                # interpolation: a nested backtick can change lexical context.
+                expressions = re.findall(r"\$\{([^{}]*)\}", item)
+                _require(item.count("${") == len(expressions) and "\\" not in item
+                         and all("/" not in expression and "\n" not in expression for expression in expressions))
     _require(not any("QA_PAIR_VERIFIED" in token for source in parsed[:2] for token in source))
     _entry(parsed[0])
     _dispatch(parsed[1])

@@ -172,8 +172,13 @@ and used only by the recognized expressions; omitted, replaced, shadowed
 or rebound bindings fail closed (`paired_qa_source.py::_guard`). This bounded
 source protocol does not support Unicode escape spellings: the raw `\u`
 prefix is rejected before lexing, including in otherwise opaque template
-interpolations and conservatively in comments and strings
-(`paired_qa_source.py::verify_sources`).
+interpolations and conservatively in comments and strings. Only LF line
+terminators are supported (no CR or Unicode line/paragraph separators);
+legacy HTML comment delimiters and hashbang syntax are refused. Slash
+lexemes outside strings/comments must be the recognized simple anchored
+regex form, and nested/ambiguous template interpolations are refused.
+These lexical fences are not a general JavaScript/TypeScript parser or
+semantic proof (`paired_qa_source.py::verify_sources`).
 The three worker/observer/import path bindings must be unique direct properties
 of the exact environment object passed to the test process. Only its initial
 inherited environment spread and the known protocol flags are allowed; nested,
