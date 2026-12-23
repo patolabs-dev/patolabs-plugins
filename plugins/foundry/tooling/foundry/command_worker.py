@@ -2734,6 +2734,15 @@ class CommandWorker:
             # The native command event is the authoritative terminal transition.
             # Passive F88 publication is strictly additive and runs only after
             # that transition (including its ambiguity resolution) succeeds.
+            qa_wait = getattr(self.provider, "retains_qa_running_projection", None)
+            if (event_type == "paused" and not pre_effect_pause and human_control_phase is None
+                    and session.command.state == "running" and callable(qa_wait)
+                    and qa_wait(session.command, effect)):
+                # The exact QA effect remains durably suspended, while the named
+                # command's consumed running boundary stays intact. The target
+                # occupancy/armed receipt is the authoritative blocked projection.
+                session.stop()
+                return WorkerOutcome(claimed.id, "paused", "qa_promotion_wait_retained")
             if session.command.state == "paused" and event_type == "paused":
                 # DevHub v1 does not accept paused->paused. The provider was still
                 # reached to reconcile the exact local reason, but absence of a

@@ -521,9 +521,18 @@ def _proof_data_dir_note() -> str:
 
 
 def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None,
-          ci_effect_id=None, review_effect_id=None):
+          ci_effect_id=None, review_effect_id=None, qa_adapters=None):
     allow_no_ci = "--allow-no-ci" in flags
-    tr, ch = foundry.tracker(), foundry.codehost()
+    if qa_adapters is None:
+        tr, ch = foundry.tracker(), foundry.codehost()
+    else:
+        # Private QA-only injection, not a CLI flag or alternate write gate.
+        # Fail before any configured service could be reached.
+        if (before_codehost_write is None or flags
+                or not isinstance(qa_adapters, tuple) or len(qa_adapters) != 2
+                or any(getattr(adapter, "isolated_qa", False) is not True for adapter in qa_adapters)):
+            raise ValueError("explicit isolated QA merge adapters required")
+        tr, ch = qa_adapters
     binding = write.issue_binding(tr, issue_id)
     write.preflight_issue_operation(tr, "merge")
     repo = ch.resolve_repo()

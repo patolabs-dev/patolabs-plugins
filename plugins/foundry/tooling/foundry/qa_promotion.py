@@ -131,19 +131,17 @@ class SyntheticQAMergeChild:
     def merge(self, *, review_effect_id, issue_id, number, descriptor, ci_effect_id):
         import os
         from types import SimpleNamespace
-        from unittest.mock import patch
-        from foundry import issue, merge_boundary
+        from foundry import merge_boundary
 
-        # This child has no generic runner or configured-service fallback. Keep
-        # the inherited socket and native issue/CI/review/write checks intact.
-        with patch.object(issue.foundry, "codehost", lambda **_: self.codehost), \
-                patch.object(issue.foundry, "tracker", lambda **_: self.tracker):
-            try:
-                merge_boundary.main([
-                    review_effect_id, issue_id, number, str(os.dup(descriptor)), ci_effect_id,
-                ])
-            except SystemExit as exc:
-                raise RuntimeError(str(exc)) from None
+        # Explicit invocation-local synthetic adapters; no global patch, generic
+        # runner or configured-service fallback. The inherited socket and native
+        # issue/CI/review/write checks remain intact.
+        try:
+            merge_boundary.main([
+                review_effect_id, issue_id, number, str(os.dup(descriptor)), ci_effect_id,
+            ], qa_adapters=(self.tracker, self.codehost))
+        except SystemExit as exc:
+            raise RuntimeError(str(exc)) from None
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
 
@@ -254,6 +252,25 @@ def abandon_stored_unarmed_fixture(client, *, read_coordinate, effect_id):
     return result
 
 
+def _exact_stored_merge_observation(record, pr, observation):
+    """Independent source and durable Foundry result must agree when known.
+
+    Dispatch deadline is an authority fence, not a deadline for observing a
+    previously armed effect. DevHub checks causal arm time and exact identity.
+    """
+    envelope = record["envelope"]
+    result = record.get("merge_result_sha")
+    if (not isinstance(observation, FixtureMergeObservation)
+            or not _SHA.fullmatch(observation.merge_commit_sha)
+            or observation.merge_commit_sha == pr["head_sha"]
+            or type(observation.merged_at_ms) is not int or observation.merged_at_ms <= 0
+            or observation.ticket_ids != (envelope["issue_id"],)
+            or (result is not None and (not isinstance(result, str)
+                or not _SHA.fullmatch(result) or observation.merge_commit_sha != result))):
+        raise ValueError("exact independent fixture merge required; stored result must agree")
+    return observation
+
+
 def observe_stored_fixture_merge(client, *, read_coordinate, effect_id, read_source):
     """Read local dispatch identity separately from independent codehost facts."""
     record = read_coordinate(effect_id)
@@ -265,8 +282,8 @@ def observe_stored_fixture_merge(client, *, read_coordinate, effect_id, read_sou
     pr = {k: v for k, v in record["payload"]["pr"].items()
           if k not in {"ci_digest", "review_digest"}}
     return observe_fixture_merge(
-        client, read_source=read_source, project=envelope["project"],
-        command_id=envelope["command_id"], reservation_id=record["cas"]["id"],
+        client, read_source=lambda exact: _exact_stored_merge_observation(record, exact, read_source(exact)),
+        project=envelope["project"], command_id=envelope["command_id"], reservation_id=record["cas"]["id"],
         dispatch_id=armed["dispatch_id"], pr=pr,
     )
 
@@ -284,14 +301,7 @@ def observe_stored_fixture_delivery(client, *, read_coordinate, effect_id,
     envelope, armed = record["envelope"], record["armed"]
     pr = {k: v for k, v in record["payload"]["pr"].items()
           if k not in {"ci_digest", "review_digest"}}
-    merged = read_merge_source(pr)
-    if (not isinstance(merged, FixtureMergeObservation)
-            or not _SHA.fullmatch(merged.merge_commit_sha)
-            or merged.merge_commit_sha == pr["head_sha"]
-            or type(merged.merged_at_ms) is not int or merged.merged_at_ms <= 0
-            or merged.merged_at_ms > armed["deadline_ms"]
-            or merged.ticket_ids != (envelope["issue_id"],)):
-        raise ValueError("exact independent fixture merge required")
+    merged = _exact_stored_merge_observation(record, pr, read_merge_source(pr))
     # The server's v1 subject/digest uses whole seconds rounded down. Preserve
     # that wire subject, but require a causally valid independent target read
     # before constructing any receipt. The earliest UTC-second observation is

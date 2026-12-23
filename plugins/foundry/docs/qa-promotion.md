@@ -163,7 +163,37 @@ its interrupted review still requires human recovery. Paired qualification
 against this corrected copy is therefore conditional QA, not deployment or
 proof of the unmodified remote branch.
 
-### Executed native campaign evidence (conditional QA)
+### Joint native worker qualification with DEVHUB-235
+
+The historical conditional single-child run below is **superseded for the joint
+qualification** by the versioned DevHub #195 fixture `scripts/qa/plp434/`.
+The maintainer clarified that only promotions on the same target must wait;
+independent targets remain parallel. The fixture runs two native Epics, each
+with two ordered waves, through `CommandWorker`, the real DevHub command HTTP
+adapter, signed plan and named recipe requests, actual PostgreSQL journal
+transitions, synthetic codehost/promotion adapters and independent observers.
+It exercises a lost child merge response, recovery of the original dispatch,
+a shared-target busy intent and a distinct-target completion while A is still
+interrupted. Every child has its exact independent target receipt, and the
+cockpit reads four verified receipts against the two completed native commands.
+The reproducible runner lives in DevHub and pins this Foundry checkout.
+
+A native named human pause is distinct from a technical QA promotion wait.
+While the exact consumed named resume is still active, a scoped QA worker
+with a durable unengaged busy merge intent or an armed interrupted merge
+retains that already published running boundary; it never creates another
+resume event or grants new dispatch authority. Local state is suspended and
+the authenticated DevHub lot projects a shared-target or unresolved-proof
+blocker. A real human pause/cancel and the next named human gate still use the
+ordinary lifecycle gates. This composition is explicitly isolated QA only;
+no provider/model, real codehost, production target or deployment is qualified.
+
+The native synthetic merge adapter is per-call rather than process-global;
+independent observation must agree with the stored exact squash result when
+available. A late observation reconciles an already-armed immutable fact,
+never a new dispatch; the DevHub lot reports late reconciliation as partial.
+
+### Historical conditional single-child evidence
 
 23 December 2026 CET: both final paired integration runs passed the complete
 DevHub named recipe test, including real native `provider.launch/resume`,

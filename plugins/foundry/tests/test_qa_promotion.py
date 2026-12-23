@@ -692,3 +692,105 @@ def test_native_provider_start_and_restart_reach_parent_proof_boundary(tmp_path,
             primitive.record_qa_merge_result(EffectEnvelope(**persisted["envelope"]),
                                              "e" * 40, attempt_id=persisted["attempt_id"])
         assert events.count("arm") == 1
+
+
+def test_stored_merge_and_delivery_refuse_disagreement_with_native_result():
+    from foundry.qa_promotion import observe_stored_fixture_delivery
+    from types import SimpleNamespace
+    record = {"phase":"armed","envelope":{"effect_id":"effect","project":"NRP",
+              "command_id":"command","issue_id":"NRP-2"},
+              "armed":{"dispatch_id":"dispatch","deadline_ms":1797940800000},
+              "cas":{"id":"reservation"},"payload":{"pr":{"head_sha":HEAD}},
+              "merge_result_sha":RESULT}
+    called=[]
+    client=SimpleNamespace(observe_merge=lambda **kw:called.append(kw),
+                           observe_delivery=lambda **kw:called.append(kw))
+    def source(_):
+        return FixtureMergeObservation("c"*40,1797940800900,"sha256:"+"f"*64,("NRP-2",))
+    with pytest.raises(ValueError,match="stored result must agree"):
+        observe_stored_fixture_merge(client,read_coordinate=lambda _:record,effect_id="effect",read_source=source)
+    with pytest.raises(ValueError,match="stored result must agree"):
+        observe_stored_fixture_delivery(client,read_coordinate=lambda _:record,effect_id="effect",
+            read_merge_source=source,read_target_source=lambda:pytest.fail("wrong merge must not read target"),
+            contract={},evaluated_at="2026-12-22T12:00:01Z")
+    assert called==[]
+
+
+def test_late_exact_merge_observation_is_reconciliation_not_dispatch(monkeypatch):
+    from foundry import delivery_contract
+    from foundry.qa_promotion import observe_stored_fixture_delivery
+    from types import SimpleNamespace
+    record = {"phase":"armed","envelope":{"effect_id":"effect","project":"NRP",
+              "command_id":"command","issue_id":"NRP-2"},
+              "armed":{"dispatch_id":"dispatch","deadline_ms":1797940800000},
+              "cas":{"id":"reservation"},"payload":{"pr":{"head_sha":HEAD}},
+              "merge_result_sha":RESULT}
+    def source(_):
+        return FixtureMergeObservation(RESULT,1797940800900,"sha256:"+"f"*64,("NRP-2",))
+    called=[]
+    client=SimpleNamespace(observe_merge=lambda **kw:called.append(kw) or kw,
+                           observe_delivery=lambda **kw:called.append(kw) or kw)
+    monkeypatch.setattr(delivery_contract,"observe_native_delivery",lambda *_a,**kw:{"status":"verified_on_target","commit":kw["commit"]})
+    observed=observe_stored_fixture_merge(client,read_coordinate=lambda _:record,effect_id="effect",read_source=source)
+    assert observed["payload"]["merge_commit_sha"]==RESULT
+    observe_stored_fixture_delivery(client,read_coordinate=lambda _:record,effect_id="effect",
+        read_merge_source=source,read_target_source=lambda:{"observed_at":"2026-12-22T12:00:01Z"},
+        contract={},evaluated_at="2026-12-22T12:00:01Z")
+    assert len(called)==2
+    assert called[1]["payload"]["receipt"]["commit"]==RESULT
+
+
+def test_two_synthetic_children_keep_invocation_local_adapter_identity(monkeypatch):
+    import os
+    import socket
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from foundry import issue, merge_boundary
+    resolver = (issue.foundry.tracker, issue.foundry.codehost)
+    children=[SyntheticQAMergeChild(SimpleNamespace(isolated_qa=True,id=f"host-{i}"),
+                                    SimpleNamespace(isolated_qa=True,id=f"tracker-{i}")) for i in range(2)]
+    barrier=threading.Barrier(2)
+    seen={}
+    def boundary(args,*,qa_adapters):
+        try:
+            barrier.wait(timeout=5)
+            assert (issue.foundry.tracker,issue.foundry.codehost)==resolver
+            seen[args[1]]=qa_adapters
+        finally:
+            os.close(int(args[3]))
+    monkeypatch.setattr(merge_boundary,"main",boundary)
+    pairs=[socket.socketpair() for _ in children]
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            runs=[executor.submit(child.merge,review_effect_id="review",issue_id=f"NRP-{i+1}",
+                number="1",descriptor=pair[0].fileno(),ci_effect_id="ci")
+                for i,(child,pair) in enumerate(zip(children,pairs))]
+            assert all(run.result(timeout=10).returncode==0 for run in runs)
+        for i,child in enumerate(children):
+            assert seen[f"NRP-{i+1}"]==(child.tracker,child.codehost)
+        assert (issue.foundry.tracker,issue.foundry.codehost)==resolver
+    finally:
+        for pair in pairs:
+            for endpoint in pair:
+                endpoint.close()
+
+
+def test_qa_wait_never_hides_human_control_or_ordinary_pause(tmp_path, monkeypatch):
+    from foundry.campaign_runtime import CampaignCommandEffectProvider
+    from foundry.command_worker import EffectReceipt
+    from foundry.devhub_commands import CommandLease
+    from test_campaign_runtime import command
+    c = replace(command(), project="NRP", state="running", lease=CommandLease("lease-1", "worker-1", 10000, 1))
+    provider = object.__new__(CampaignCommandEffectProvider)
+    provider.state = tmp_path
+    provider.qa_fixture = None
+    provider._persisted_attempt_id = lambda _: "attempt-1"
+    effect = EffectReceipt(c.id, "paused", "a"*64, 0, 0, "attempt-1", 1)
+    assert not provider.retains_qa_running_projection(c, effect)
+    provider.qa_fixture = SimpleNamespace(permits=lambda *_: True)
+    for state in ("paused", "pause-requested", "cancel-requested", "completed"):
+        assert not provider.retains_qa_running_projection(replace(c, state=state), effect)
+    assert not provider.retains_qa_running_projection(replace(c, projection_stale=True), effect)
+    assert not provider.retains_qa_running_projection(c, replace(effect, attempt_id="other"))
+    assert not provider.retains_qa_running_projection(c, replace(effect, status="completed"))

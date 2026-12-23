@@ -2913,6 +2913,44 @@ class CampaignCommandEffectProvider:
         return {"issue_id": issue, "attempt_id": effect.attempt_id,
                 "receipts": dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure"))}
 
+    def retains_qa_running_projection(self, command: DevHubCommand, effect: EffectReceipt) -> bool:
+        """Keep the already-consumed named resume while QA promotion is in flight.
+
+        A technical target wait is not a new human gate. Publishing a second
+        untyped pause would invalidate the exact consumed named recipe and strand
+        subsequent waves. The independent DevHub QA reservation/target projection
+        exposes the wait as blocked. No new event, receipt or dispatch authority is
+        created here. Ordinary campaigns and explicit human controls are excluded.
+        """
+        if (self.qa_fixture is None or command.state != "running" or command.projection_stale
+                or command.lease is None or effect.status != "paused" or effect.effect_id != command.id
+                or not self.qa_fixture.permits(command, _binding_digest(command))
+                or effect.attempt_id is None or effect.attempt_id != self._persisted_attempt_id(command)):
+            return False
+        root = self.state / "campaigns" / command.id
+        try:
+            store = CampaignStore(root / "campaign.sqlite3")
+            row = store.campaign(command.id)
+            if row.state != "suspended" or row.reason not in {"qa_promotion_busy", "host_or_effect_failure"}:
+                return False
+            spec = store.campaign_spec(command.id)
+            engaged = store.engaged_merge_issues(command.id)
+            candidates = []
+            for wave in spec.waves:
+                for issue_id in wave:
+                    child = store.issue(command.id, issue_id)
+                    intent = store.effect(command.id, issue_id, child["attempt"], "merge")
+                    if child["next_step"] == "merge" and intent is not None and intent[2] == "intent":
+                        candidates.append((issue_id, intent[0]))
+            if row.reason == "qa_promotion_busy":
+                return bool(candidates) and not engaged
+            primitive = CampaignEffectStore(root / "primitive-receipts.sqlite3")
+            return bool(engaged) and all(
+                any(issue_id == child_id and (primitive.qa_coordinate(effect_id) or {}).get("phase") == "armed"
+                    for issue_id, effect_id in candidates) for child_id in engaged)
+        except (CampaignError, OSError, sqlite3.Error):
+            return False
+
     def read_recipe_resume_provenance(self, command: DevHubCommand, effect: EffectReceipt):
         if (effect.effect_id != command.id or effect.attempt_id is None
                 or effect.attempt_id != self._persisted_attempt_id(command)):
