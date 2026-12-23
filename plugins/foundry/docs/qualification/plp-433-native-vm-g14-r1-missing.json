@@ -1,0 +1,133 @@
+{
+  "schema": "plp433-native-qa.v1",
+  "devhub_revision": "50a82a3b1d7787ddb5e3705ec0d4e059554ada28",
+  "source_hashes": {
+    "harness": {
+      "run.sh": "3756672172d792f4d08c9270fb6b543e410989b3e529e8b624a841cd1ec071f9",
+      "check.ts": "4199546e3ec0893e2ceceecd88ee243056bb51494624945ae766a34423c89e5a",
+      "foundry_worker.py": "76d00412bb2fd3c007df0d226959696b4ba475edb4c6dc3b8400a452b8bc3747",
+      "vmctl.py": "74aaa1b87f278bc6e41a736a34deaa5e1ad269573f567a620a2c79471d681fab",
+      "guest-entry.py": "85b876082e377eecff1c64a5f2dcbdba7c2f4bdcea4d036579f4cda2ad291e72",
+      "plp433-disposable-qa.service": "d575c936fb05fe3124017f3e924f9d5804bee348f40a3d6e671456eb95b73731"
+    },
+    "foundry": {
+      "authority_producer.py": "aaeb604511a42662e1b5603fea8a7802ccbde47aab30354ae1c0e50370973e4a",
+      "command_runtime.py": "93aa28418c7ce88794c99e27a8f7cddbcb46eee5291d0274b11832a0511ad87d",
+      "campaign_runtime.py": "c799e87f6c7e2c02772fd295d04c43275046e86b1ac2f77b766c352226772675",
+      "command_worker.py": "592365bf4f795bf316d17601a66ce4b883e1a67280fef1495b20cb9f90e195a1"
+    }
+  },
+  "scope": {
+    "adapters": "synthetic",
+    "database": "disposable-postgresql",
+    "transport": "native-http",
+    "provider": "inert-fixture",
+    "production": false
+  },
+  "observations": {
+    "pause": {
+      "command_id": "command_e32397d2-90d2-4aa9-9eed-1a8ec0579c44",
+      "event_id": "event-ec824d28f3b2cd4dc3d24490ed5f2b2a",
+      "issue_id": "BCI-2",
+      "attempt_id": "attempt-c491d5b26e54973ff002f07e608c7726",
+      "sequence": 3,
+      "lease_id": "lease_0d10c590-675b-4a5f-b6ac-94c20eaf16ac",
+      "occurred_at_ms": 1798023045842,
+      "received_at_ms": 1798023045753
+    },
+    "refusal": {
+      "kind": "authority-missing",
+      "at_ms": 1798023047112,
+      "append_count": 0,
+      "event_ids_before": [
+        "event-c43ed265741986d2d53152a2e591a2dc",
+        "event-ea1597602ec14c3de786d98c44350996",
+        "event-ec824d28f3b2cd4dc3d24490ed5f2b2a"
+      ],
+      "event_ids_after": [
+        "event-c43ed265741986d2d53152a2e591a2dc",
+        "event-ea1597602ec14c3de786d98c44350996",
+        "event-ec824d28f3b2cd4dc3d24490ed5f2b2a"
+      ],
+      "worker_report": {
+        "snapshot_removed": true,
+        "snapshot_prior_valid_until_ms": 1798023055531,
+        "snapshot_prior_checked_at_ms": 1798023046970
+      }
+    },
+    "process_exit": {
+      "code": 255,
+      "signal": null
+    },
+    "original_lease": {
+      "id": "lease_0d10c590-675b-4a5f-b6ac-94c20eaf16ac",
+      "heartbeat_at_ms": 1798023048053,
+      "expires_at_ms": 1798023078053
+    },
+    "consent": {
+      "command_id": "command_e32397d2-90d2-4aa9-9eed-1a8ec0579c44",
+      "receipt_id": "72c4e60c-27a6-44f1-8bc6-c951551c5af5",
+      "request_id": "qa_effect",
+      "accepted_at_ms": 1798023048933,
+      "pause_sequence": 4,
+      "issue_id": "BCI-2",
+      "attempt_id": "attempt-c491d5b26e54973ff002f07e608c7726",
+      "binding_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "evidence_digest": "a6ee6025eb78dfe16702ee44284e65ccc18f4c52fc4e902531b48778503fa307",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "review_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ci_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "snapshot_digest": "071810a5d98be2567661c4ae7be6d22b1d0b0873bf2cc1d9695e4103d4344da8",
+      "preview_digest": "0c402bd2daf751f7cc88ac30cb13d6e00b2310a88bbaa73052a543f0bf9aa029",
+      "policy_digest": "02bf1853376b20ae2c8cb29dd9a9c56c2cf8f4bbe897e9ea0e7baca91756613f"
+    },
+    "expiry": {
+      "lease_id": "lease_0d10c590-675b-4a5f-b6ac-94c20eaf16ac",
+      "expired_at_ms": 1798023078053,
+      "observed_unknown_at_ms": 1798023078158
+    },
+    "running": {
+      "command_id": "command_e32397d2-90d2-4aa9-9eed-1a8ec0579c44",
+      "event_id": "event-e431bfec2f6f10056d7d7282f8d6e08d",
+      "sequence": 4,
+      "lease_id": "lease_1f499483-60af-475a-8133-d1f9e78ef555",
+      "occurred_at_ms": 1798023090248,
+      "received_at_ms": 1798023090046,
+      "issue_id": "BCI-2",
+      "attempt_id": "attempt-c491d5b26e54973ff002f07e608c7726",
+      "event_count": 1,
+      "receipt_slots_empty": true,
+      "worker_started_at_ms": 1798023078158
+    },
+    "host_lifecycle": {
+      "kind": "isolated-qemu-linux",
+      "network": "qemu-restrict-single-guestfwd",
+      "original_running": {
+        "boot_id": "2ff8142b-5373-44fe-99df-1c5a1c835adf",
+        "disk_inode": 722660385,
+        "running": true
+      },
+      "original_stopped": {
+        "running": false,
+        "boot_id": "2ff8142b-5373-44fe-99df-1c5a1c835adf",
+        "qemu_exited": true,
+        "qmp_unavailable": true,
+        "ssh_unavailable": true,
+        "disk_inode": 722660385,
+        "stopped_observed_at_ms": 1798023048868
+      },
+      "replacement_completed": {
+        "boot_id": "1b18f3a8-2769-4112-b1c0-a9c3589db1ea",
+        "disk_inode": 722660385,
+        "service": "plp433-disposable-qa.service",
+        "guest_report": {
+          "boot_id": "1b18f3a8-2769-4112-b1c0-a9c3589db1ea",
+          "exit_code": 0,
+          "systemd_invocation": "b6da66b4d2ba4882b4c35fc5b751119d"
+        },
+        "recovery_requested_at_ms": 1798023078197,
+        "guest_report_observed_at_ms": 1798023090198
+      }
+    }
+  }
+}

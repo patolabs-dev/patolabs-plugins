@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import gc
 import hashlib
 import json
 import os
@@ -168,6 +169,15 @@ def _bounded_read_admitted(callback, retain_fds, scope, MAX_AUTHORITY_BYTES):
     if pid == 0:
         adapter = None
         try:
+            # os.close below deliberately severs the inherited OS handles,
+            # not their Python wrappers. Freeze inherited cyclic objects in
+            # this disposable child before any descriptor can be reused: a
+            # stale socket finalizer would otherwise close a new adapter fd.
+            # Neither process runs normal Python teardown (os._exit), and
+            # even an explicit gc.collect in a trusted callback cannot
+            # collect those inherited cycles. The worker's GC is untouched.
+            gc.disable()
+            gc.freeze()
             # Standard descriptor numbers may belong to another command's
             # lock if the parent closed a stream. Preserve only owned handles;
             # relocate a legitimately owned low fd, then install private null
@@ -266,6 +276,36 @@ SENSOR_FIELDS = {
     "budget": {"budget_remaining_cents", "max_cost_cents"},
     "policy": {"minimum_tier"},
 }
+
+
+class _AuthorityClock:
+    """One wall-derived monotonic upper bound for a single authority read.
+
+    Anchor each raw clock sample at the beginning of its (possibly slow)
+    callback. Subsequent samples can only tighten the bound; a civil-clock
+    rollback cannot reset work already elapsed. Deadlines stay in their
+    original epoch milliseconds, so a shorter deadline learned later is
+    compared to the same projection. Keep the witness private and in memory.
+    """
+
+    def __init__(self):
+        self._offset_ns: int | None = None
+
+    def record(self, wall_ms: int, started_ns: int) -> int:
+        if type(wall_ms) is not int:
+            raise CommandRevalidationError("invalid authority clock")
+        offset = wall_ms * 1_000_000 - started_ns
+        self._offset_ns = offset if self._offset_ns is None else max(self._offset_ns, offset)
+        return wall_ms
+
+    def sample(self, reader: Callable[[], int]) -> int:
+        started = time.monotonic_ns()
+        return self.record(reader(), started)
+
+    def projected_now(self) -> int:
+        if self._offset_ns is None:
+            raise CommandRevalidationError("invalid authority clock")
+        return (self._offset_ns + time.monotonic_ns() + 999_999) // 1_000_000
 
 
 def _lease(command):
@@ -411,7 +451,7 @@ class AuthorityProducer:
         finally:
             os.close(fd)
 
-    def publish(self, command, *, with_generation=False):
+    def publish(self, command, *, with_generation=False, _clock=None):
         from foundry.command_runtime import _IDENTIFIER
 
         if not isinstance(command.id, str) or _IDENTIFIER.fullmatch(command.id) is None:
@@ -421,7 +461,7 @@ class AuthorityProducer:
         name = f"{command.id}.json"
         try:
             with self._locked_snapshot(name) as (directory_fd, lock_fd):
-                path, generation = self._publish(command, name, directory_fd, lock_fd)
+                path, generation = self._publish(command, name, directory_fd, lock_fd, _clock or _AuthorityClock())
                 return (path, generation) if with_generation else path
         except OSError as exc:
             raise CommandWorkerError("private authority publication unavailable") from exc
@@ -439,7 +479,7 @@ class AuthorityProducer:
                 or configured.st_uid != os.getuid() or stat.S_IMODE(configured.st_mode) != 0o700):
             raise CommandWorkerError("published authority generation changed")
 
-    def _publish(self, command, filename, directory_fd, lock_fd):
+    def _publish(self, command, filename, directory_fd, lock_fd, clock):
         from foundry.command_runtime import (
             FileAuthoritySource, MAX_AUTHORITY_BYTES, AUTHORITY_CONTRACT,
             RECIPE_AUTHORITY_CONTRACT,
@@ -456,12 +496,17 @@ class AuthorityProducer:
         def current_head():
             return read(self.current_head)
 
-        def now_ms():
+        def raw_now_ms():
             return read(self.now_ms)
-        head, canonical, readings = read(lambda: (
-            self.current_head(), self.canonical(command),
+        # Start before the first potentially slow authority observation. In
+        # particular staging validation, temporary fsync, rename and directory
+        # fsync all share the same witness through the final configured name.
+        started = time.monotonic_ns()
+        first_now, head, canonical, readings = read(lambda: (
+            self.now_ms(), self.current_head(), self.canonical(command),
             {name: sensor(command) for name, sensor in self.sensors.items()},
         ))
+        clock.record(first_now, started)
         sources = {"canonical": canonical, **readings}
         if (set(self.source_ids) != set(sources)
                 or any(not isinstance(value, str) or not value.strip() for value in self.source_ids.values())
@@ -487,7 +532,7 @@ class AuthorityProducer:
         approval = document.get("approval")
         if not isinstance(approval, dict) or approval.get("state") != "approved" or local["host_available"] is not True:
             raise CommandWorkerError("authority missing, revoked or host unavailable")
-        now = now_ms()
+        now = clock.sample(raw_now_ms)
         try:
             expiry = min(command.lease.expires_at, approval["expires_at"], document["preview"]["expires_at"],
                          *(reading["valid_until"] for reading in sources.values()))
@@ -501,6 +546,8 @@ class AuthorityProducer:
                         for name, reading in sources.items()}, "document": document,
         }
         unwrap_snapshot(envelope, command, now, current_head)
+        if clock.projected_now() >= expiry:
+            raise CommandWorkerError("produced authority expired")
         encoded = _canonical(envelope)
         if len(encoded) > MAX_AUTHORITY_BYTES:
             raise CommandWorkerError("authority snapshot too large")
@@ -521,8 +568,8 @@ class AuthorityProducer:
                 stream.flush()
                 staged_generation = snapshot_generation(os.fstat(staging_fd), os.fstat(stream.fileno()), encoded)
             FileAuthoritySource._validate_staging(
-                staging_fd, command, now_ms=now_ms, current_head=current_head,
-                expected_generation=staged_generation,
+                staging_fd, command, now_ms=raw_now_ms, current_head=current_head,
+                expected_generation=staged_generation, _clock=clock,
             )
         finally:
             if staging_fd is not None:
@@ -536,7 +583,9 @@ class AuthorityProducer:
             os.rmdir(staging, dir_fd=directory_fd)
         if binding != _binding_digest(command) or lease != _lease(command):
             raise CommandWorkerError("authority command changed during production")
-        unwrap_snapshot(envelope, command, now_ms(), current_head)
+        unwrap_snapshot(envelope, command, clock.sample(raw_now_ms), current_head)
+        if clock.projected_now() >= expiry:
+            raise CommandWorkerError("produced authority expired")
         temporary = f".{filename}.pending"
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                              0o600, dir_fd=directory_fd)
@@ -551,13 +600,12 @@ class AuthorityProducer:
             self._assert_configured_directory(directory_fd)
             publication_started = time.monotonic_ns()
             publication_sample, publication_head = read(lambda: (self.now_ms(), self.current_head()))
-            # Conservative upper bound includes read/IPC/reaping time before rename.
-            if type(publication_sample) is not int:
-                raise CommandWorkerError("invalid authority publication clock")
-            publication_now = publication_sample + (time.monotonic_ns() - publication_started + 999_999) // 1_000_000
+            clock.record(publication_sample, publication_started)
             if binding != _binding_digest(command) or lease != _lease(command):
                 raise CommandWorkerError("authority command changed during production")
-            unwrap_snapshot(envelope, command, publication_now, lambda: publication_head)
+            unwrap_snapshot(envelope, command, publication_sample, lambda: publication_head)
+            if clock.projected_now() >= expiry:
+                raise CommandWorkerError("produced authority expired")
             os.replace(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             renamed = True
             try:
@@ -567,7 +615,8 @@ class AuthorityProducer:
                 # through the final configured-name witness.
                 confirmed_started = time.monotonic_ns()
                 confirmed_now, confirmed_head = read(lambda: (self.now_ms(), self.current_head()))
-                if type(confirmed_now) is not int or confirmed_now < now:
+                clock.record(confirmed_now, confirmed_started)
+                if confirmed_now < now:
                     raise CommandWorkerError("invalid authority publication clock")
                 # Prove generation under the owned descriptor, then witness
                 # the configured filename at the last observation.
@@ -585,12 +634,9 @@ class AuthorityProducer:
                     raise CommandWorkerError("published authority generation changed")
                 if binding != _binding_digest(command) or lease != _lease(command):
                     raise CommandWorkerError("authority command changed during production")
-                checked = time.monotonic_ns()
-                confirmed_now = max(
-                    confirmed_now + (checked - confirmed_started + 999_999) // 1_000_000,
-                    publication_sample + (checked - publication_started + 999_999) // 1_000_000,
-                )
                 unwrap_snapshot(envelope, command, confirmed_now, lambda: confirmed_head)
+                if clock.projected_now() >= expiry:
+                    raise CommandWorkerError("produced authority expired")
             except (OSError, CommandWorkerError):
                 # Any post-rename failure revokes only the name in our locked
                 # directory. Never use the potentially moved configured path.
@@ -628,8 +674,9 @@ class RefreshingAuthoritySource:
 
     def load(self, command):
         try:
-            _, generation = self.producer.publish(command, with_generation=True)
-            return self.reader.load(command, expected_generation=generation)
+            clock = _AuthorityClock()
+            _, generation = self.producer.publish(command, with_generation=True, _clock=clock)
+            return self.reader.load(command, expected_generation=generation, _clock=clock)
         except CommandWorkerError as exc:
             # Worker scans report this command refused and continue independently.
             raise CommandRevalidationError(str(exc)) from exc

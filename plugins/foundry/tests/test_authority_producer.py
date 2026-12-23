@@ -927,6 +927,54 @@ def test_produced_reader_rejects_reused_source_identity(tmp_path):
         reader.load(command)
 
 
+def test_watchdog_closed_inherited_socket_finalizer_cannot_close_reused_fd():
+    import errno
+    import gc
+    import socket
+
+    from foundry.authority_producer import _bounded_read
+
+    # An unreachable cyclic socket survives fork. The watchdog closes its
+    # inherited descriptor directly, so the wrapper must not later finalize in
+    # the adapter after that numerical descriptor is assigned a new socket.
+    class StaleSocket:
+        def __init__(self):
+            self.sock = socket.socket()
+            self.cycle = self
+
+    enabled = gc.isenabled()
+    gc.disable()
+    stale = StaleSocket()
+    inherited = stale.sock.fileno()
+    del stale
+
+    def callback():
+        try:
+            os.fstat(inherited)
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+        else:
+            raise AssertionError("inherited socket still open")
+        new = socket.socket()
+        if new.fileno() != inherited:
+            os.dup2(new.fileno(), inherited)
+            new.close()
+            new = socket.socket(fileno=inherited)
+        assert new.fileno() == inherited
+        gc.collect()  # even explicit collection cannot finalize inherited cycles
+        os.fstat(inherited)
+        new.close()
+        return True
+
+    try:
+        assert _bounded_read(callback) is True
+    finally:
+        gc.collect()
+        if enabled:
+            gc.enable()
+
+
 @pytest.mark.timing_sensitive
 def test_concurrent_watchdog_retains_only_own_lock_in_same_process(tmp_path, monkeypatch):
     import fcntl
@@ -1452,3 +1500,166 @@ def test_publication_clock_rollback_cannot_extend_monotonic_expiry(tmp_path, mon
     with pytest.raises(CommandWorkerError, match="expired"):
         producer.publish(command)
     assert not target.exists() and not pending.exists()
+
+
+def test_rollback_during_pending_file_fsync_cannot_reset_pre_fsync_deadline(tmp_path, monkeypatch):
+    import time
+
+    command, producer, _, clock, _ = setup_producer(tmp_path)
+    name = f"{command.id}.json"
+    target, pending = tmp_path / name, tmp_path / f".{name}.pending"
+    monotonic = [1_000_000_000]
+    monkeypatch.setattr(time, "monotonic_ns", lambda: monotonic[0])
+    validate = FileAuthoritySource._validate_staging
+    actual_fsync = os.fsync
+    expired_pending = False
+
+    def near_deadline(cls, *args, **kwargs):
+        validate(*args, **kwargs)
+        clock[0] = 14_950  # final pre-pending sample is still fresh
+
+    def delayed_fsync(fd):
+        nonlocal expired_pending
+        result = actual_fsync(fd)
+        if pending.exists() and not expired_pending and not target.exists():
+            expired_pending = True
+            monotonic[0] += 60_000_000
+            clock[0] = 10_500  # wall rolls back; HEAD and generation are unchanged
+        return result
+
+    monkeypatch.setattr(FileAuthoritySource, "_validate_staging", classmethod(near_deadline))
+    monkeypatch.setattr(os, "fsync", delayed_fsync)
+    with pytest.raises(CommandWorkerError, match="expired"):
+        producer.publish(command)
+    assert expired_pending
+    assert not pending.exists() and not target.exists()
+
+
+def test_refresh_keeps_producer_deadline_across_exact_file_read(tmp_path, monkeypatch):
+    import time
+
+    command, producer, _, clock, _ = setup_producer(tmp_path)
+    source = RefreshingAuthoritySource(producer)
+    path = tmp_path / f"{command.id}.json"
+    pending = tmp_path / f".{command.id}.json.pending"
+    monotonic = [1_000_000_000]
+    monkeypatch.setattr(time, "monotonic_ns", lambda: monotonic[0])
+    producer.now_ms = lambda: 14_950 if pending.exists() or path.exists() else clock[0]
+    publish = producer.publish
+
+    def delayed_publish(*args, **kwargs):
+        result = publish(*args, **kwargs)
+        assert path.is_file()
+        monotonic[0] += 60_000_000
+        producer.now_ms = lambda: 10_500
+        return result
+
+    monkeypatch.setattr(producer, "publish", delayed_publish)
+    with pytest.raises(CommandWorkerError, match="generation changed"):
+        source.load(command)
+
+
+@pytest.mark.parametrize("stage", ["mode", "plan"])
+def test_named_plan_rollback_preserves_deadline_from_before_live_read(tmp_path, monkeypatch, stage):
+    import time
+    from unittest.mock import Mock
+
+    from foundry.command_runtime import LiveRecipeAuthoritySource
+    from foundry.command_worker import CommandRevalidationError, _digest
+    from foundry.devhub_recipe_consent import PLAN_SCHEMA
+
+    command, producer, _, clock, _ = setup_producer(tmp_path)
+    transport = Mock()
+    source = LiveRecipeAuthoritySource.for_claimed_producer(producer, lambda: transport)
+    publish = Mock(wraps=producer.publish)
+    producer.publish = publish
+    monotonic = [1_000_000_000]
+    monkeypatch.setattr(time, "monotonic_ns", lambda: monotonic[0])
+    tester = "human:00000000-0000-0000-0000-000000000001"
+    binding = {
+        "schema_version": PLAN_SCHEMA, "project": command.project, "preview_id": command.preview_id,
+        "preview_version": 1, "preview_digest": command.preview_digest,
+        "snapshot_digest": command.snapshot_digest, "policy_digest": command.policy_digest,
+        "plan_digest": _digest(producer.canonical(command)["value"]["preview"]["plan"]),
+        "access_epoch": 1, "governance_version": 2, "approver": tester, "expires_at": 11_000,
+        "recipe_testers": {"DEVHUB-21": tester, "DEVHUB-22": tester},
+    }
+    live = {"schema_version": PLAN_SCHEMA, "approved": {
+        "digest": _digest(binding), "approval_id": "00000000-0000-0000-0000-000000000002",
+        "approved_at": 9000, "binding": binding,
+    }}
+
+    def mode_read(**_):
+        if stage == "mode":
+            # Lower plan deadline becomes known only after the mode call.
+            monotonic[0] += 1_100_000_000
+            clock[0] = 10_400
+        else:
+            clock[0] = 10_900
+        return "named-v2"
+
+    def plan_read(**_):
+        if stage == "plan":
+            # Local snapshot is fresh until 15000; plan expires at 11000.
+            monotonic[0] += 200_000_000
+            clock[0] = 10_400
+        return live
+
+    transport.mode.side_effect = mode_read
+    transport.plan.side_effect = plan_read
+    with pytest.raises(CommandRevalidationError, match="plan de recette DevHub expiré"):
+        source.load(command)
+    assert publish.call_count == 1
+    transport.plan.assert_called_once()
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_native_campaign_second_sidecar_read_keeps_original_deadline(tmp_path, monkeypatch, rollback):
+    import time
+    from unittest.mock import Mock
+
+    from foundry.campaign_runtime import CampaignCommandEffectProvider
+    from foundry.command_runtime import LiveRecipeAuthoritySource
+    from foundry.command_worker import _digest
+    from foundry.devhub_recipe_consent import PLAN_SCHEMA
+
+    command, producer, _, clock, _ = setup_producer(tmp_path)
+    transport = Mock()
+    source = LiveRecipeAuthoritySource.for_claimed_producer(producer, lambda: transport)
+    monotonic = [1_000_000_000]
+    monkeypatch.setattr(time, "monotonic_ns", lambda: monotonic[0])
+    tester = "human:00000000-0000-0000-0000-000000000001"
+    binding = {
+        "schema_version": PLAN_SCHEMA, "project": command.project, "preview_id": command.preview_id,
+        "preview_version": 1, "preview_digest": command.preview_digest,
+        "snapshot_digest": command.snapshot_digest, "policy_digest": command.policy_digest,
+        "plan_digest": _digest(producer.canonical(command)["value"]["preview"]["plan"]),
+        "access_epoch": 1, "governance_version": 2, "approver": tester, "expires_at": 11_000,
+        "recipe_testers": {"DEVHUB-21": tester, "DEVHUB-22": tester},
+    }
+    live = {"schema_version": PLAN_SCHEMA, "approved": {
+        "digest": _digest(binding), "approval_id": "00000000-0000-0000-0000-000000000002",
+        "approved_at": 9000, "binding": binding,
+    }}
+    transport.mode.return_value = "named-v2"
+    transport.plan.return_value = live
+    authority = source.load(command)
+    assert authority.recipe_plan_digest == _digest(binding)
+    # This is the actual provider whose pending/resume path independently
+    # reads the same sidecar after the first validated live composition.
+    provider = CampaignCommandEffectProvider(source, root=tmp_path, state_directory=tmp_path / "state", owner_id="worker-1")
+    clock[0] = 10_900
+
+    def second_read(**_):
+        if rollback:
+            monotonic[0] += 200_000_000
+            clock[0] = 10_400
+        return live
+
+    transport.plan.side_effect = second_read
+    verified = provider._verified_recipe_plan(command, authority, transport)
+    if rollback:
+        assert verified is None
+    else:
+        assert verified is not None and verified[0] == binding and verified[2] == 11_000
+    assert transport.plan.call_count == 2

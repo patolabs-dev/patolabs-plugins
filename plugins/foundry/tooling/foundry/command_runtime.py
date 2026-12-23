@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol, Sequence
 
 if TYPE_CHECKING:
-    from foundry.authority_producer import AuthorityProducer
+    from foundry.authority_producer import AuthorityProducer, _AuthorityClock
 
 from foundry import config, registry
 from foundry.devhub_recipe_consent import ACTOR, RecipeConsentHttpReader, verified_recipe_plan
@@ -102,6 +102,7 @@ class RuntimeAuthority:
     # Private in-memory witness for the exact produced file read. It is not
     # stored, serialized, an authority token, or part of value equality.
     _verify_generation: Callable[[int | None], None] | None = field(default=None, compare=False, repr=False)
+    _clock: _AuthorityClock | None = field(default=None, compare=False, repr=False)
 
     def verify_generation(self, deadline_ms: int | None = None) -> None:
         if self._verify_generation is not None:
@@ -167,14 +168,14 @@ class FileAuthoritySource:
         return fd
 
     @classmethod
-    def _validate_staging(cls, directory_fd, command, *, now_ms, current_head, expected_generation):
+    def _validate_staging(cls, directory_fd, command, *, now_ms, current_head, expected_generation, _clock=None):
         # Do not return an authority/witness whose borrowed descriptor may be
         # closed after this private staging validation completes.
         cls(None, now_ms=now_ms, current_head=current_head, _staging_fd=directory_fd).load(
-            command, expected_generation=expected_generation,
+            command, expected_generation=expected_generation, _clock=_clock,
         )
 
-    def load(self, command: DevHubCommand, *, expected_generation=None) -> RuntimeAuthority:
+    def load(self, command: DevHubCommand, *, expected_generation=None, _clock=None) -> RuntimeAuthority:
         if _IDENTIFIER.fullmatch(command.id) is None:
             raise CommandWorkerError("identité d'autorité Foundry invalide")
         name = f"{command.id}.json"
@@ -198,7 +199,8 @@ class FileAuthoritySource:
             raise CommandWorkerError(f"observation d'autorité Foundry {detail}") from None
         except (UnicodeError, json.JSONDecodeError, ValueError):
             raise CommandWorkerError("observation d'autorité Foundry invalide") from None
-        from foundry.authority_producer import PRODUCED_CONTRACT, snapshot_generation, unwrap_snapshot
+        from foundry.authority_producer import PRODUCED_CONTRACT, _AuthorityClock, snapshot_generation, unwrap_snapshot
+        clock = _clock or _AuthorityClock()
         produced = isinstance(raw, dict) and raw.get("contract") == PRODUCED_CONTRACT
         if expected_generation is not None and (not produced
                 or snapshot_generation(directory, metadata, raw_bytes) != expected_generation):
@@ -210,7 +212,7 @@ class FileAuthoritySource:
                 raise CommandWorkerError("produced authority file must be private")
             produced_head = raw.get("head")
             produced_lifetime = (raw.get("observed_at"), raw.get("valid_until"))
-            raw = unwrap_snapshot(raw, command, self.now_ms(), self.current_head)
+            raw = unwrap_snapshot(raw, command, clock.sample(self.now_ms), self.current_head)
         recipe_authority = isinstance(raw, dict) and raw.get("contract") == RECIPE_AUTHORITY_CONTRACT
         fields = {"contract", "command", "preview", "approval", "policy", "local"}
         if recipe_authority:
@@ -404,7 +406,7 @@ class FileAuthoritySource:
         valid_until = _integer(
             local["valid_until"], "local.valid_until", maximum=4_102_444_800_000,
         )
-        now = self.now_ms()
+        now = clock.sample(self.now_ms)
         if type(now) is not int or not observed <= now < valid_until <= observed + MAX_OBSERVATION_AGE_MS:
             raise CommandWorkerError("observation d'autorité Foundry expirée")
         observation = RevalidationObservation(
@@ -445,19 +447,17 @@ class FileAuthoritySource:
             raise CommandWorkerError("disponibilité hôte Foundry invalide")
         result = RuntimeAuthority(
             observation, tuple(waves), tuple(plan["blockers"]), tuple(acceptance_mapping),
-            recipe_testers, recipe_plan_digest, _digest(plan) if not legacy_authority else None,
+            recipe_testers, recipe_plan_digest, _digest(plan) if not legacy_authority else None, _clock=clock,
         )
         if produced:
             if produced_lifetime != (observed, valid_until) or valid_until > min(preview_expires, approval_expires):
                 raise CommandWorkerError("produced authority lifetime binding changed")
             def verify_generation(deadline_ms: int | None) -> None:
                 deadline = min(valid_until, deadline_ms) if deadline_ms is not None else valid_until
-                # Sample the clock before the final head witness. Account for all
-                # elapsed monotonic time through IPC, HEAD validation and stat.
-                # Never return a stale observation because a callback took time.
-                started = time.monotonic_ns()
-                checked_now = self.now_ms()
-                if type(checked_now) is not int or checked_now < observed or checked_now >= deadline:
+                # The same projection survives earlier reads and all live
+                # transport calls. Sampling can tighten but never reset it.
+                checked_now = clock.sample(self.now_ms)
+                if checked_now < observed or clock.projected_now() >= deadline:
                     raise CommandRevalidationError("produced authority generation changed")
                 if self.current_head is None or self.current_head() != produced_head:
                     raise CommandRevalidationError("produced authority HEAD mismatch")
@@ -484,7 +484,7 @@ class FileAuthoritySource:
                         or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1
                         or (current.st_dev, current.st_ino, current.st_ctime_ns, current.st_mode)
                         != (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mode)
-                        or checked_now + (time.monotonic_ns() - started + 999_999) // 1_000_000 >= deadline):
+                        or clock.projected_now() >= deadline):
                     raise CommandRevalidationError("produced authority generation changed")
             result = replace(result, _verify_generation=verify_generation)
             result.verify_generation()
@@ -516,6 +516,10 @@ class LiveRecipeAuthoritySource:
 
     def load(self, command: DevHubCommand) -> RuntimeAuthority:
         authority = self.base.load(command)
+        from foundry.authority_producer import _AuthorityClock
+        clock = authority._clock or _AuthorityClock()
+        if authority._clock is None:
+            clock.sample(self.now_ms)
         transport = self.transport()
         mode = transport.mode(command=command)
         if mode == "local-v1" and authority.recipe_testers is None:
@@ -524,20 +528,22 @@ class LiveRecipeAuthoritySource:
             return authority
         if mode != "named-v2" or authority.native_plan_digest is None:
             raise CommandWorkerError("mode de recette incompatible ou inconnu")
-        now = self.now_ms()
+        now = clock.sample(self.now_ms)
         observation = authority.observation
+        deadline = min(observation.valid_until, observation.preview_expires_at, observation.approval_expires_at)
         if (type(now) is not int or observation.approval_state != "approved"
                 or not observation.observed_at <= now < observation.valid_until
-                or now >= min(observation.preview_expires_at, observation.approval_expires_at)
+                or clock.projected_now() >= deadline
                 or observation.provider_invocation_ceiling_cents is None):
             raise CommandWorkerError("autorité locale expirée ou insuffisante")
         live = transport.plan(
             project=command.project, command_id=command.id, preview_id=command.preview_id,
         )
-        # Do not validate a live plan against the pre-network timestamp.
-        now = self.now_ms()
+        # Keep the pre-network bound even if the wall clock rolls back while
+        # DevHub replies; the raw sample is still required for the lower bound.
+        now = clock.sample(self.now_ms)
         if (type(now) is not int or not observation.observed_at <= now < observation.valid_until
-                or now >= min(observation.preview_expires_at, observation.approval_expires_at)):
+                or clock.projected_now() >= deadline):
             raise CommandRevalidationError("autorité locale expirée pendant la lecture DevHub")
         if not isinstance(live, dict) or not isinstance(live.get("approved"), dict):
             raise CommandWorkerError("plan de recette DevHub approuvé absent")
@@ -563,7 +569,12 @@ class LiveRecipeAuthoritySource:
         )
         # The witness belongs to the SAME local read, rather than a new publish.
         # No transport calls, clock callbacks or other external reads after it.
-        result.verify_generation(binding["expires_at"])
+        deadline = min(deadline, binding["expires_at"])
+        if clock.projected_now() >= deadline:
+            raise CommandRevalidationError("plan de recette DevHub expiré pendant la lecture")
+        result.verify_generation(deadline)
+        if clock.projected_now() >= deadline:
+            raise CommandRevalidationError("plan de recette DevHub expiré pendant la lecture")
         return result
 
 

@@ -415,7 +415,12 @@ other commands to progress (`AuthorityProducer._locked_snapshot`). Fixed staging
 and pending paths are cleaned on exceptions or the next refresh after a crash
 (`AuthorityProducer._locked_snapshot`, `AuthorityProducer._publish`). Lock files
 remain as stable coordination inodes; the adapter processes inherit no producer
-lock or directory descriptor (`_bounded_read`).
+lock or directory descriptor (`_bounded_read`). The watchdog freezes inherited
+Python cyclic objects in its disposable child before closing inherited OS
+descriptors. Otherwise a stale inherited socket finalizer could close a new
+adapter socket that reused the same descriptor number (EBADF). Even explicit
+collection in the adapter does not collect the frozen inherited cycles; the
+worker's garbage collector and the watchdog deadline remain unchanged.
 
 For an already claimed command, trusted code can use
 `command_runtime.py::LiveRecipeAuthoritySource.for_claimed_producer`. Its
@@ -457,10 +462,27 @@ checks, including after the last live DevHub read. The final file observation
 uses the configured filename itself, rather than a descriptor that might
 outlive a parent alias change between filesystem checks. Any post-rename
 metadata/stat failure revokes only the publication under the held directory
-descriptor. The producer samples fresh bounded clock and HEAD after rename
-and fsync and accounts for elapsed time through the final filename witness.
-The later sample cannot lower the monotonic expiry bound from before rename;
-a changed binding, HEAD or expired authority revokes that publication. A detected parent path
+descriptor. One private in-memory wall/monotonic projection
+(`authority_producer.py::_AuthorityClock`) starts before the first source
+observation and spans staging validation, temporary-file fsync, rename,
+directory fsync and the final filename witness. Each raw wall sample is
+anchored before its callback and can only tighten that projection. The
+producer samples fresh bounded clock and HEAD after rename and fsync; neither
+a clock rollback nor a slow observation can extend the original validity bound.
+The refreshing reader retains the same projection across the exact file read
+and all live DevHub reads (`RefreshingAuthoritySource.load`,
+`FileAuthoritySource.load`, `LiveRecipeAuthoritySource.load`). The named V2
+plan's potentially shorter expiry uses that same projection, including the
+time spent waiting for the mode and plan responses; the final generation
+witness still checks the exact configured name and HEAD. The independent
+second named-plan read by the native campaign provider retains the projection
+through the plan check and pending binding or resume decision
+(`campaign_runtime.py::_verified_recipe_plan`, `_recipe_clock_deadline`).
+When that decision subsequently refreshes the pending binding, the earlier
+lifetime still bounds the result but its deliberately superseded snapshot
+is not reused as the fresh observation. A changed binding,
+HEAD or expired authority revokes the publication when detected by the producer
+and refuses the refresh at the reader. A detected parent path
 change or same-content file replacement refuses the refresh; standalone
 historical readers retain their original contract.
 Staging creation, file read/validation and cleanup use only directory

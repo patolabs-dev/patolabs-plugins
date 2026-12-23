@@ -411,3 +411,54 @@ appends and one running event under the replacement lease.
 
 All input sources and effects remain synthetic; no production host, quota,
 provider, rollout, deployment or campaign mutation was qualified.
+
+## G14-R1: continuous deadline and inherited socket finalizers
+
+G13's review identified two residual expiry windows: a clock rollback during
+publication before the final name witness, and a second named V2 live plan read
+that could forget the shorter original deadline. G14-R1 carries one conservative
+wall-derived monotonic projection from the first source observation across
+staging, fsync, rename, final configured-name stat, refreshing-reader validation,
+and both live plan reads. The earlier deadline still bounds a pending/resume
+decision after a fresh binding supersedes the original generation. V1 and
+historical standalone authority schemas are unchanged.
+
+The initial G14 native attempt failed closed without a receipt. A targeted
+Linux diagnostic exposed `EBADF` from closing the canonical HTTP socket after
+an inherited cyclic socket became collectible and finalized the same numeric
+file descriptor. A minimal real double-fork/watchdog regression reproduced the
+failure on macOS and disposable Linux, and the corrected code passed on both.
+The disposable watchdog child freezes inherited cyclic Python objects before
+closing inherited OS descriptors, so even explicit collection cannot finalize
+those stale wrappers against newly reused descriptors. The parent GC, descriptor
+isolation, watchdog timeouts and deadline checks are unchanged. The initial QA
+bootstrap also encountered an old guest disk boot-mount failure and a fresh guest
+whose cloud-init final stage finished after the initial readiness window. Those
+failed observations are retained privately, with no receipt; fresh overlays and a
+90-second *initial bootstrap readiness* bound were used for the successful runs.
+This does not extend an authority deadline, a lease or the cold-recovery window.
+
+Both G14-R1 receipts use the merged DevHub revision
+`50a82a3b1d7787ddb5e3705ec0d4e059554ada28` and identify the exact producer,
+command runtime, campaign runtime, worker and six private harness files by
+SHA-256. Each used its own fresh isolated Ubuntu Linux QEMU overlay; within each
+case the original and recovery boot used the same disk. The receipt binds actual
+shutdown, unavailable QMP/SSH, absence/revocation of a still-fresh snapshot,
+offline consent and reload, natural expiry, changed boot identity, automatic
+systemd recovery, zero refusal appends and exactly one native running event under
+a fresh lease. The controller verified both VMs stopped after their receipts.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,113 | 11,993 | 11,849 | 0 | 1 |
+| Revoked approval | 41,128 | 12,023 | 11,946 | 0 | 1 |
+
+Sources: `plp-433-native-vm-g14-r1-missing.json` (SHA-256
+`5f4548faa3ce9bc590715cd99a73baac7253858120ea482993ad74173ad00736`) and
+`plp-433-native-vm-g14-r1-revoked.json` (SHA-256
+`43d4addf5c1b1a7a48ba830b8dc699c8067b153e31455eb181fb4530d83ba67f`).
+The structural regression verifies the exact receipt and source hashes,
+durations and cold-boot relationships. These are synthetic inputs and an inert
+provider only. No actual operating host, quota, paid model, production worker,
+rollout, deployment or campaign mutation was qualified. The G13 receipts are
+historical and unchanged.
