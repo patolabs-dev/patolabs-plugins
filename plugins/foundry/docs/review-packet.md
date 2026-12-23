@@ -140,6 +140,9 @@ and successful, exact shared and distinct mode markers. The tool reads the
 GitHub PR, committed workflow and pin, newest exact workflow run and attempt,
 job and associated GitHub Actions check; it rejects a stale, incomplete or
 ambiguous observation and rereads the coordinates before publishing.
+The optional companion path performs at most eight GitHub metadata GETs and
+one bounded job-log GET per observation, twice (18 GETs total); the ordinary
+packet incurs none of them and the tracker read scope is unchanged.
 Only structured coordinates, identifiers, digests and mode outcomes are
 written to the private `companion-ci.json` in the manifest's `tool_read` list.
 The provider's raw log and source bytes, credentials and error messages do not

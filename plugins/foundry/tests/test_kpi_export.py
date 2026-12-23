@@ -414,7 +414,7 @@ def test_no_decision_path_reads_decided_at():
     # in escalation.py the field is only validated on load, copied by the normalizer and written by the recorder
     uses = [line.strip() for line in (root / "escalation.py").read_text().splitlines() if "decided_at" in line]
     assert uses == [
-        '_FAILURE_RECEIPT_OPTIONAL_KEYS = {"decided_at"}',
+        '_FAILURE_RECEIPT_OPTIONAL_KEYS = {"decided_at", "blocking_proof"}',
         'decided_at = receipt.get("decided_at")',
         'if "decided_at" in receipt and (',
         'decision.action != "escalated" or _utc_timestamp(decided_at) is None',

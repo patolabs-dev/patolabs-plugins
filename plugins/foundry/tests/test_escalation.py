@@ -5345,6 +5345,27 @@ def test_technical_blocked_review_rearm_after_authenticated_escalation(tmp_path,
     assert store._path(issue).read_bytes() == before
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("audit_time", [None, "2000-01-01T00:00:00Z"])
+def test_escalated_rearm_does_not_depend_on_kpi_receipt_time(tmp_path, legacy, audit_time):
+    store, _, issue, receipt, binding, _, _, new_diff = _escalated_rearm_case(tmp_path, legacy=legacy)
+    path = store._path(issue)
+    raw = json.loads(path.read_text())
+    stored = raw["failure_receipts"][receipt]
+    if audit_time is None:
+        stored.pop("decided_at")
+    else:
+        stored["decided_at"] = audit_time
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    claim = store.claim_fresh_reviewer_authorization(
+        issue, new_diff, validated_claim=lambda: _executable_review_claim(new_diff),
+        validated_escalated_rearm=lambda _: binding,
+        legacy_escalation_receipt=receipt if legacy else None,
+    )
+    assert claim.should_run
+    assert json.loads(path.read_text())["failure_receipts"][receipt] == stored
+
+
 @pytest.mark.parametrize("tamper", ["proof", "diff", "role", "time", "legacy_key", "generation"])
 def test_escalated_rearm_refuses_unrelated_or_tampered_evidence(tmp_path, tamper):
     store, ledger, issue, receipt, binding, coordinates, old_diff, new_diff = _escalated_rearm_case(

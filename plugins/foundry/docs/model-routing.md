@@ -1749,8 +1749,10 @@ the canonical blocked proof binding, including repository, historical root/base,
 diff, proof ID, claim digest, generation and completion timestamp. The reviewer
 claim verifies the old immutable proof independently of the current Git claim and
 requires the corresponding escalation to remain current for the stopped role. The
-proof must be terminal after the technical review reservation, with the escalation
-after the completion. All checks occur under the issue lock (`escalation.py::
+proof must be terminal after the technical review reservation. The modern escalation
+records that validated terminal proof under the issue lock before granting a tier
+change. The KPI receipt's `decided_at` stays audit-only; authorization relies on
+the canonical proof binding, not that wall clock. All checks occur under the issue lock (`escalation.py::
 record_failure`, `_escalated_rearm_matches`, `claim_fresh_reviewer_authorization`).
 No new credit, route
 provider override, implementation permission, campaign restart or merge authority
@@ -1769,8 +1771,9 @@ foundry routing claim-review --host claude --issue <ISSUE> --git-diff \\
 
 This is not a failure retry, an acceptance waiver or a bypass for an unknown
 receipt. The tool reads the actual historical review ledger and proof; the explicit
-receipt must have the exact proof ID, matching role, current escalation counters,
-and correct chronology. Its historical root must match the current worktree; a
+receipt must have the exact proof ID (digest of the canonical issue, claim and diff),
+matching role, current escalation counters, and proof completion after the technical
+claim. Its historical root must match the current worktree; a
 legitimate base change is checked separately. It appends an audited rearm binding
 without rewriting the old receipt or proof. If those facts cannot be verified,
 the reviewer claim fails closed and the maintainer must diagnose the blocker.

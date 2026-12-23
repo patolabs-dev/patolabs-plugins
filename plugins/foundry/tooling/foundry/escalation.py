@@ -1847,8 +1847,7 @@ class EscalationStore:
             if "blocking_proof" in receipt:
                 proof = _normalize_blocking_proof(receipt["blocking_proof"], issue_id)
                 if (kind != "review_blocking_after_fix" or decision.action != "escalated"
-                        or decided_at is None or "repository" not in proof
-                        or _utc_timestamp(proof["completed_at"]) > _utc_timestamp(decided_at)):
+                        or "repository" not in proof):
                     raise _invalid_ledger(issue_id)
                 failure_receipts[idempotency_key]["blocking_proof"] = proof
 
@@ -2201,7 +2200,7 @@ class EscalationStore:
                             or proof["proof_id"] != rearm["terminal_proof_id"]
                             or proof["completed_at"] != rearm["terminal_completed_at"]
                             or rearm["terminal_quality"] != "blocked"
-                            or _utc_timestamp(receipt["decided_at"]) >= _utc_timestamp(rearm["rearmed_at"])
+                            or terminal_completed_at >= _utc_timestamp(rearm["rearmed_at"])
                             or (rearm["legacy_attested"] and (
                                 "blocking_proof" in receipt
                                 or rearm["escalation_receipt"] != proof["proof_id"]))
@@ -3828,7 +3827,6 @@ class EscalationStore:
         decision = receipt.get("decision", {})
         started = _utc_timestamp(claimed_at)
         completed = _utc_timestamp(proof.get("completed_at"))
-        decided = _utc_timestamp(receipt.get("decided_at"))
         return (
             receipt.get("role") == role
             and receipt.get("kind") == "review_blocking_after_fix"
@@ -3842,8 +3840,8 @@ class EscalationStore:
             and proof.get("diff_hash") == previous_diff
             and proof.get("quality") == "blocked" and proof.get("all_pass") is False
             and "repository" in proof
-            and started is not None and completed is not None and decided is not None
-            and started <= completed <= decided
+            and started is not None and completed is not None
+            and started <= completed
         )
 
     def claim_fresh_reviewer_authorization(
@@ -4052,8 +4050,7 @@ class EscalationStore:
                 return ("validated", claim), False
             rearmed_at = self._next_audit_timestamp(state)
             if escalated_source is not None:
-                rearmed_at = _timestamp_after(rearmed_at, state["failure_receipts"][
-                    escalated_source["escalation_receipt"]]["decided_at"])
+                rearmed_at = _timestamp_after(rearmed_at, binding["completed_at"])
             technical_event["review_diff_hash"] = diff_hash
             technical_event["review_claimed_at"] = rearmed_at
             rearm_audit.append({
@@ -4524,11 +4521,8 @@ class EscalationStore:
                     "decision": decision.to_dict(),
                 }
                 if decision.action == "escalated":
-                    # PLP-326 originally introduced this as audit time; proof-bound
-                    # technical rearm now checks its chronology, never its duration.
-                    state["failure_receipts"][receipt_key]["decided_at"] = (
-                        _timestamp_after(escalation_proof["completed_at"])
-                        if escalation_proof is not None else _now_utc())
+                    # PLP-326: audit time only; no routing decision reads it.
+                    state["failure_receipts"][receipt_key]["decided_at"] = _now_utc()
                     if escalation_proof is not None:
                         state["failure_receipts"][receipt_key]["blocking_proof"] = escalation_proof
                 return decision, True
