@@ -3,6 +3,8 @@ import base64
 import copy
 import hashlib
 import json
+import os
+import subprocess
 
 import pytest
 
@@ -140,8 +142,8 @@ jobs:
     for path, source in synthetic_sources().items():
         endpoints[f"{prefix}/contents/{path}?ref={HEAD}"] = blob(path, source)
     calls = []
-    def gh(command, endpoint):
-        assert command == "api"
+    def gh(command, host_flag, hostname, endpoint):
+        assert (command, host_flag, hostname) == ("api", "--hostname", "github.com")
         calls.append(endpoint)
         return json.dumps(endpoints[endpoint])
     host._gh = gh
@@ -512,10 +514,10 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         target_call = {"merge": 32, "run": 33, "jobs": 34, "check": 35,
                        "listing": 36, "workflow": 37, "last_pr": 38}[drift_read]
 
-        def drift_transport(command, endpoint):
+        def drift_transport(command, host_flag, hostname, endpoint):
             # Return the old exact immutable merge/run evidence before mutating
             # the current PR, during each of the six enclosed final GETs.
-            response = original_transport(command, endpoint)
+            response = original_transport(command, host_flag, hostname, endpoint)
             if len(metadata) == target_call:
                 assert endpoint == final_reads[target_call - 31]
                 pr = ep[final_reads[0]]
@@ -932,3 +934,54 @@ def test_provider_ignores_test_results_in_unrelated_steps_outside_qa_step(provid
                                 b"2026-12-23T08:18:03.7341102Z Post job cleanup.")
     host._paired_qa_job_log = lambda *_a: before + original + after
     assert host.observe_paired_qa(**args)["verified_modes"] == ["shared", "distinct"]
+
+
+def test_companion_adapter_pins_github_dot_com_even_with_enterprise_default(provider, monkeypatch):
+    host, endpoints, args, _ = provider
+    raw_log = host._paired_qa_job_log(REPO, 30)
+    # Restore the real adapter's subprocess calls; fake only the transports.
+    host._gh = GitHubCodeHost._gh.__get__(host)
+    host._paired_qa_job_log = GitHubCodeHost._paired_qa_job_log.__get__(host)
+    monkeypatch.setenv("GH_HOST", "enterprise.example.invalid")
+    calls = []
+
+    def fake_run(command, **_kwargs):
+        assert os.environ["GH_HOST"] == "enterprise.example.invalid"
+        assert command[:4] == ("gh", "api", "--hostname", "github.com")
+        assert len(command) == 5
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(endpoints[command[4]]), stderr="")
+
+    class FakeLogProcess:
+        def __init__(self, command, **_kwargs):
+            assert os.environ["GH_HOST"] == "enterprise.example.invalid"
+            assert command == ("gh", "api", "--hostname", "github.com", "--allow-escape-sequences",
+                               f"repos/{REPO}/actions/jobs/30/logs")
+            calls.append(command)
+            # Exercise the actual bounded pipe/selector reader without any
+            # external process, network, or provider credentials.
+            read_fd, write_fd = os.pipe()
+            try:
+                os.write(write_fd, raw_log)
+            finally:
+                os.close(write_fd)
+            self.stdout = os.fdopen(read_fd, "rb")
+
+        def wait(self, **_kwargs):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", FakeLogProcess)
+    evidence = host.observe_paired_qa(**args)
+    assert evidence["repository"] == f"github.com/{REPO}"
+    assert evidence["verified_modes"] == ["shared", "distinct"]
+    host.verify_paired_qa_snapshot(
+        **{key: args[key] for key in ("repo", "pr_number", "head", "base")},
+        **{key: evidence[key] for key in ("merge_sha", "workflow_id", "run_id", "run_attempt",
+                                          "job_id", "check_id", "step_number")},
+    )
+    assert len(calls) == 24  # 15 metadata + 1 job log + 8 final metadata
+    assert sum("--allow-escape-sequences" in command for command in calls) == 1

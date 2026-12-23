@@ -53,7 +53,9 @@ def _repo_valid(value):
 
 def _get(host, endpoint):
     # Endpoint assembled exclusively from validated canonical identifiers and constants.
-    return json.loads(host._gh("api", endpoint))
+    # The packet's canonical repository identity is github.com. Never let
+    # a user's GH_HOST/default Enterprise instance choose the evidence host.
+    return json.loads(host._gh("api", "--hostname", "github.com", endpoint))
 
 
 def _content(host, repo, path, head):
@@ -82,7 +84,8 @@ def read_job_log(host, repo, job_id):
     # the whole response; allow them only into the bounded private byte pipe.
     # Never render them: _verify_markers accepts strict ASCII protocol lines.
     proc = subprocess.Popen(
-        ("gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{job_id}/logs"),
+        ("gh", "api", "--hostname", "github.com", "--allow-escape-sequences",
+         f"repos/{repo}/actions/jobs/{job_id}/logs"),
         cwd=host.cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     try:
