@@ -157,8 +157,20 @@ for those run-associated parents, not a direct observation of the runner's
 `GITHUB_SHA`. The committed workflow must contain the actual ordered primary checkout,
 `id: pin` step reading and validating the pin and publishing it to
 `GITHUB_OUTPUT`, companion checkout consuming the output, and paired QA
-execution step (`paired_qa.py::_verify_workflow`). Comment-only references
-or unrelated commands do not qualify. The final declared workflow step must
+execution step (`paired_qa.py::_verify_workflow`). The fixed recipe accepts only
+the ordered manual guard, primary checkout, pin, companion checkout, Node and
+Python setup, pinned dependency installation and QA step with their recognized
+options/environment. Extra/moved steps or workflow/job working-directory,
+environment and defaults overrides are refused; unrelated commands cannot qualify.
+The three runner entry/dispatch/QA source files are read at the exact companion
+HEAD. A conservative token recognizer checks the required direct dispatch links,
+top-level Git identity/clean-tracked guards, source paths, mode setup, successful
+test loop and final marker (`tooling/foundry/codehosts/paired_qa_source.py::verify_sources`).
+It recognizes the known protocol, not arbitrary TypeScript semantics or general
+runtime/dependency compromise, and does not attest untracked or mutable runner
+filesystem state. The private evidence includes observed source SHA256 digests,
+not source text and not hardcoded source digests.
+The final declared workflow step must
 be named `Native joint QA on common and distinct targets`. Its GitHub job
 step number (including the implicit setup step), unique name, successful
 completion, UTC start/end and adjacent successful-step bounds are verified
@@ -189,9 +201,9 @@ even if the branch and commit SHAs have not changed. The final metadata snapshot
 uses no further slow job-log/content reads. It is a bounded sequence of read-only
 REST observations, not an atomic cross-provider lock; later remote changes
 remain possible and this packet confers no merge authority.
-The optional path performs at most twelve metadata GETs and one bounded
+The optional path performs at most fifteen metadata GETs and one bounded
 job-log GET per observation, twice, plus the four final metadata GETs
-(30 GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
+(36 GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
 `test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read`).
 The ordinary packet incurs none of these additional GETs and the tracker read
 scope is unchanged.

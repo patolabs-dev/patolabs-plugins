@@ -7,6 +7,7 @@ import json
 import pytest
 
 from foundry.codehosts.github import GitHubCodeHost
+from test_paired_qa_source import synthetic_sources
 from foundry.codehosts.paired_qa import (
     JOB, PIN, QA_COMMANDS, QA_STEP, WORKFLOW, PairedQAError, _second, _verify_markers,
 )
@@ -48,19 +49,36 @@ def provider():
            "status": "completed", "conclusion": "success",
            "check_run_url": f"https://api.github.com/repos/{REPO}/check-runs/40",
            "steps": [
-               step(1, "Set up job", "2026-12-23T08:17:50Z", "2026-12-23T08:17:51Z"),
-               step(2, "Run actions/checkout@v4", "2026-12-23T08:17:51Z", "2026-12-23T08:17:54Z"),
-               step(3, "Read pin", "2026-12-23T08:17:54Z", "2026-12-23T08:17:55Z"),
-               step(4, "Run actions/checkout@v4", "2026-12-23T08:17:55Z", START),
-               step(5, QA_STEP, START, END),
-               step(11, "Post Run actions/checkout@v4", END, "2026-12-23T08:18:04Z"),
+               step(number, "Fixture setup", "2026-12-23T08:17:50Z", "2026-12-23T08:17:55Z")
+               for number in range(1, 8)
+           ] + [
+               step(8, "Install pinned QA dependencies", "2026-12-23T08:17:55Z", START),
+               step(9, QA_STEP, START, END),
+               step(15, "Post Run actions/checkout@v4", END, "2026-12-23T08:18:04Z"),
            ]}
     check = {"id": 40, "name": JOB, "head_sha": HEAD, "status": "completed",
              "conclusion": "success", "app": {"slug": "github-actions"},
              "check_suite": {"id": 90}}
-    workflow_body = """jobs:
+    workflow_body = """name: ci
+on: pull_request
+permissions:
+  contents: read
+jobs:
   tracker-qa-pair:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    concurrency:
+      group: devhub-tracker-qa-pair
+      cancel-in-progress: false
     steps:
+      - name: Bind manual Mac qualification to the exact revision
+        if: github.event_name == 'workflow_dispatch' && runner.arch == 'ARM64'
+        env:
+          QUALIFICATION_SHA: ${{ inputs.qualification_sha }}
+        run: |
+          test "${#QUALIFICATION_SHA}" -eq 40
+          test "$QUALIFICATION_SHA" = "$GITHUB_SHA"
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -76,8 +94,28 @@ def provider():
           ref: ${{ steps.pin.outputs.sha }}
           path: .qa-foundry
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install pinned QA dependencies
+        run: |
+          test "$(id -u)" -ne 0
+          corepack enable
+          corepack prepare pnpm@10.33.0 --activate
+          pnpm install --frozen-lockfile
+          python -m venv "$RUNNER_TEMP/devhub-qa-pair-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          "$RUNNER_TEMP/devhub-qa-pair-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/bin/pip" install pytest==9.2.0
+          echo "QA_PAIR_PYTHON=$RUNNER_TEMP/devhub-qa-pair-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/bin/python" >> "$GITHUB_ENV"
       - name: Native joint QA on common and distinct targets
         env:
+          DEVHUB_CI_PG_HOST: ${{ runner.arch == 'X64' && vars.DEVHUB_CI_PG_HOST || '' }}
+          DEVHUB_CI_PG_PORT: ${{ runner.arch == 'X64' && vars.DEVHUB_CI_PG_PORT || '' }}
+          DEVHUB_CI_PG_SYSTEM_IDENTIFIER: ${{ runner.arch == 'X64' && vars.DEVHUB_CI_PG_SYSTEM_IDENTIFIER || '' }}
+          DEVHUB_CI_PG_PASSWORD: ${{ runner.arch == 'X64' && secrets.DEVHUB_CI_PG_PASSWORD || '' }}
+          DEVHUB_CI_SLOWDOWN: ${{ runner.arch == 'X64' && '4' || '' }}
           DEVHUB_QA_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           DEVHUB_QA_PAIR_CASE=shared pnpm exec tsx scripts/run-tracker-ci.ts
@@ -99,6 +137,8 @@ def provider():
         # workflow, is qualified and must equal the companion HEAD source.
         f"{prefix}/contents/{WORKFLOW}?ref={BASE}": blob(WORKFLOW, b"different base workflow\n"),
     }
+    for path, source in synthetic_sources().items():
+        endpoints[f"{prefix}/contents/{path}?ref={HEAD}"] = blob(path, source)
     calls = []
     def gh(command, endpoint):
         assert command == "api"
@@ -125,13 +165,16 @@ def test_exact_provider_result(provider):
     evidence = host.observe_paired_qa(**args)
     assert evidence["head"] == HEAD and evidence["reviewed_head"] == REVIEWED
     assert evidence["verified_modes"] == ["shared", "distinct"]
-    assert evidence["step"] == QA_STEP and evidence["step_number"] == 5
+    assert evidence["step"] == QA_STEP and evidence["step_number"] == 9
     assert evidence["step_status"] == "completed" and evidence["step_conclusion"] == "success"
     assert evidence["step_started_at"] == START and evidence["step_completed_at"] == END
     assert evidence["workflow_id"] == 10 and evidence["run_id"] == 20
     assert evidence["job_id"] == 30 and evidence["check_id"] == 40
     assert "secret" not in json.dumps(evidence)
-    assert len(calls) == 12
+    assert len(calls) == 15
+    assert evidence["runner_source_digests"] == {
+        path: hashlib.sha256(source).hexdigest() for path, source in synthetic_sources().items()
+    }
     assert calls[-1] == f"repos/{REPO}/pulls/{PR}"
     assert calls[-2] == f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100"
     assert evidence["head_ref"] == "branch" and evidence["base_ref"] == "main"
@@ -298,7 +341,7 @@ def test_checkout_before_pin_is_refused(provider):
     ep[key] = blob(WORKFLOW, workflow[:pin_start] + workflow[checkout:qa]
                    + workflow[pin_start:checkout] + workflow[qa:])
     ep[f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"] = ep[key].copy()
-    with pytest.raises(PairedQAError, match="order invalid"):
+    with pytest.raises(PairedQAError, match="sequence or options differ"):
         host.observe_paired_qa(**args)
 
 
@@ -389,7 +432,7 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
     def local_pr(*args):
         result = original_local(*args)
         if len(logs) == 2:
-            assert len(metadata) == 24
+            assert len(metadata) == 30
             if change != "none":
                 _change_run_during_local_pr(ep, change)
         return result
@@ -405,7 +448,7 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         with pytest.raises(RoutingConfigError, match="companion QA snapshot changed"):
             prepare_review_packet(**packet_case.args, companion=companion)
         assert not packet_case.args["output_dir"].exists()
-    assert len(metadata) == 28 and len(logs) == 2  # 30 provider GETs, no third log read
+    assert len(metadata) == 34 and len(logs) == 2  # 36 provider GETs, no third log read
     assert metadata[-4:] == [
         f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/git/commits/{MERGE}",
         f"repos/{REPO}/actions/runs/20",
@@ -479,18 +522,17 @@ def test_named_successful_rest_step_is_required(provider, failure):
     host, ep, args, _ = provider
     job = ep[f"repos/{REPO}/actions/runs/20/attempts/1/jobs?per_page=100"]["jobs"][0]
     steps = job["steps"]
-    qa = steps[4]
+    qa = steps[8]
     if failure == "missing_steps":
         del job["steps"]
     elif failure == "wrong_name":
         qa["name"] = "Generic success"
     elif failure == "wrong_number":
-        qa["number"] = 9
-        steps[5]["number"] = 10
+        qa["number"] = 10
     elif failure == "duplicate_name":
-        steps[3]["name"] = QA_STEP
+        steps[7]["name"] = QA_STEP
     elif failure == "duplicate_number":
-        steps[3]["number"] = qa["number"]
+        steps[7]["number"] = qa["number"]
     elif failure == "missing_prior_step":
         steps.pop(2)
     elif failure in {"failed_qa", "skipped_qa"}:
@@ -505,15 +547,15 @@ def test_named_successful_rest_step_is_required(provider, failure):
     elif failure == "reverse_interval":
         qa["completed_at"] = "2026-12-23T08:17:59Z"
     elif failure == "failed_previous":
-        steps[3]["conclusion"] = "failure"
+        steps[7]["conclusion"] = "failure"
     elif failure == "overlapping_previous":
-        steps[3]["completed_at"] = "2026-12-23T08:18:01Z"
+        steps[7]["completed_at"] = "2026-12-23T08:18:01Z"
     elif failure == "missing_post":
         steps.pop()
     elif failure == "wrong_post":
-        steps[5]["name"] = "Another shell"
+        steps[9]["name"] = "Another shell"
     elif failure == "overlapping_post":
-        steps[5]["started_at"] = "2026-12-23T08:18:02Z"
+        steps[9]["started_at"] = "2026-12-23T08:18:02Z"
     # The job itself still reports success and its full log has valid markers.
     with pytest.raises(PairedQAError):
         host.observe_paired_qa(**args)
@@ -570,4 +612,56 @@ def test_markers_are_bound_to_actual_qa_runner_step(provider, failure):
         lines[6] = lines[6].split(b" ", 1)[1]
     host._paired_qa_job_log = lambda *_a: b"".join(lines)
     with pytest.raises(PairedQAError):
+        host.observe_paired_qa(**args)
+
+
+@pytest.mark.parametrize("change", ["mutate_checkout", "move_checkout", "mutate_install",
+                                   "workflow_defaults", "job_env", "qa_workdir", "qa_env",
+                                   "unknown_step_prefix"])
+def test_workflow_refuses_intermediate_checkout_mutation_or_redirect(provider, change):
+    host, ep, args, _ = provider
+    key = f"repos/{REPO}/contents/{WORKFLOW}?ref={HEAD}"
+    workflow = base64.b64decode(ep[key]["content"])
+    marker = b"      - uses: actions/setup-node@v4"
+    qa = b"      - name: Native joint QA on common and distinct targets"
+    if change == "mutate_checkout":
+        workflow = workflow.replace(marker, b"      - run: git -C .qa-foundry checkout other\n" + marker)
+    elif change == "move_checkout":
+        begin = workflow.index(b"      - uses: actions/checkout@v4", workflow.index(b"      - id: pin"))
+        end = workflow.index(marker)
+        qa_start = workflow.index(qa)
+        workflow = workflow[:begin] + workflow[end:qa_start] + workflow[begin:end] + workflow[qa_start:]
+    elif change == "mutate_install":
+        workflow = workflow.replace(b"pnpm install --frozen-lockfile",
+                                    b"pnpm install --frozen-lockfile\n          git -C .qa-foundry checkout other")
+    elif change == "workflow_defaults":
+        workflow = workflow.replace(b"jobs:\n", b"defaults:\n  run:\n    working-directory: other\njobs:\n")
+    elif change == "job_env":
+        workflow = workflow.replace(b"    steps:\n", b"    env:\n      PATH: other\n    steps:\n")
+    elif change == "qa_workdir":
+        workflow = workflow.replace(qa + b"\n", qa + b"\n        working-directory: other\n")
+    elif change == "qa_env":
+        workflow = workflow.replace(b"          DEVHUB_QA_HEAD:", b"          PYTHONPATH: other\n          DEVHUB_QA_HEAD:")
+    else:
+        workflow = workflow.replace(b"    steps:\n", b"    steps:\n      unexpected: value\n")
+    ep[key] = blob(WORKFLOW, workflow)
+    ep[f"repos/{REPO}/contents/{WORKFLOW}?ref={MERGE}"] = blob(WORKFLOW, workflow)
+    with pytest.raises(PairedQAError):
+        host.observe_paired_qa(**args)
+
+
+@pytest.mark.parametrize("index,old,new", [
+    (2, b'||git(foundry,["status","--porcelain","--untracked-files=no"])', b''),
+    (2, b'const source=join(foundry,', b'changeCheckout();const source=join(foundry,'),
+    (1, b'scripts/run-tracker-qa-pair-ci.ts', b'scripts/elsewhere.ts'),
+])
+def test_provider_source_guard_control_flow_must_be_recognized(provider, index, old, new):
+    from foundry.codehosts.paired_qa_source import RUNNER_PATHS
+    host, ep, args, _ = provider
+    path = RUNNER_PATHS[index]
+    key = f"repos/{REPO}/contents/{path}?ref={HEAD}"
+    source = base64.b64decode(ep[key]["content"])
+    assert old in source
+    ep[key] = blob(path, source.replace(old, new, 1))
+    with pytest.raises(PairedQAError, match="immutable runner source protocol not verified"):
         host.observe_paired_qa(**args)

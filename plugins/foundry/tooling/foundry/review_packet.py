@@ -70,6 +70,7 @@ def _companion_coordinates(companion, *, tr, repo, reviewed_head):
 def _observe_companion(ch, coordinates):
     """Read the fixed provider port and export only its normalized observation."""
     from foundry.codehosts.paired_qa import JOB, MODES, PIN, QA_STEP, WORKFLOW
+    from foundry.codehosts.paired_qa_source import RUNNER_PATHS
     try:
         observation = ch.observe_paired_qa(**coordinates)
     except (Exception, SystemExit):
@@ -90,7 +91,12 @@ def _observe_companion(ch, coordinates):
     refs = ("head_ref", "base_ref")
     times = ("step_started_at", "step_completed_at")
     if (not isinstance(observation, dict)
-            or set(observation) != set(expected) | set(identifiers) | set(digests) | set(refs) | set(times) | {"merge_sha"}
+            or set(observation) != (set(expected) | set(identifiers) | set(digests) | set(refs) | set(times)
+                                     | {"merge_sha", "runner_source_digests"})
+            or not isinstance(observation.get("runner_source_digests"), dict)
+            or set(observation["runner_source_digests"]) != set(RUNNER_PATHS)
+            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                   for value in observation["runner_source_digests"].values())
             or not isinstance(observation.get("merge_sha"), str)
             or not re.fullmatch(r"[0-9a-f]{40}", observation["merge_sha"])
             or observation["merge_sha"] in {coordinates["head"], coordinates["base"]}

@@ -233,6 +233,12 @@ def _verify_workflow(workflow_source, reviewed_repo):
     unrelated run scripts, or a checkout that occurs before the pin is computed.
     """
     lines = workflow_source.splitlines()
+    # Only the existing workflow's root mapping is supported. Inherited env or
+    # run defaults could redirect the checked commands to another working tree.
+    root_keys = [line.split(b":", 1)[0] for line in lines
+                 if line and not line.startswith((b" ", b"#", b"\t"))]
+    require(root_keys == [b"name", b"on", b"permissions", b"jobs"],
+            "paired QA workflow top-level defaults or environment unsupported")
     anchors = [index for index, line in enumerate(lines) if line == b"  tracker-qa-pair:"]
     require(len(anchors) == 1, "paired QA committed workflow job missing or ambiguous")
     start = anchors[0] + 1
@@ -242,9 +248,20 @@ def _verify_workflow(workflow_source, reviewed_repo):
     job = lines[start:end]
     steps = [index for index, line in enumerate(job) if line == b"    steps:"]
     require(len(steps) == 1, "paired QA committed workflow steps missing or ambiguous")
+    header = [line for line in job[:steps[0]] if line.strip() and not line.lstrip().startswith(b"#")]
+    require(len(header) == 6 and header[0] ==
+            b"    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+            and header[1] == b"    timeout-minutes: 20"
+            and header[2].startswith(b"    runs-on: ")
+            and header[3:] == [b"    concurrency:", b"      group: devhub-tracker-qa-pair",
+                                b"      cancel-in-progress: false"],
+            "paired QA job defaults or environment unsupported")
     job = job[steps[0] + 1:]
     # Only actual step anchors at the expected YAML indentation qualify.
     boundaries = [index for index, line in enumerate(job) if line.startswith(b"      - ")]
+    require(bool(boundaries) and all(not line.strip() or line.lstrip().startswith(b"#")
+                                     for line in job[:boundaries[0]]),
+            "paired QA unexpected content before first workflow step")
     blocks = [tuple(line for line in job[a:b]
                     if line.strip() and not line.lstrip().startswith(b"#"))
               for a, b in zip(boundaries, boundaries[1:] + [len(job)])]
@@ -269,31 +286,45 @@ def _verify_workflow(workflow_source, reviewed_repo):
         b"          path: .qa-foundry",
         b"          persist-credentials: false",
     )
-    checked = []
-    for expected in (primary, pin, secondary):
-        matches = [index for index, block in enumerate(blocks) if block == expected]
-        require(len(matches) == 1, "paired QA committed pin/checkout step missing or ambiguous")
-        checked.append(matches[0])
-    require(checked == sorted(checked) and len(set(checked)) == 3,
-            "paired QA committed pin/checkout order invalid")
-    # Reject any duplicate pin ID, including an alternate step layout.
-    require(sum(line.strip() in {b"- id: pin", b"id: pin"} for line in job) == 1,
-            "paired QA committed pin step ambiguous")
-    expected_run = (
+    manual = (
+        b"      - name: Bind manual Mac qualification to the exact revision",
+        b"        if: github.event_name == 'workflow_dispatch' && runner.arch == 'ARM64'",
+        b"        env:",
+        b"          QUALIFICATION_SHA: ${{ inputs.qualification_sha }}",
         b"        run: |",
-        b"          DEVHUB_QA_PAIR_CASE=shared pnpm exec tsx scripts/run-tracker-ci.ts",
-        b"          DEVHUB_QA_PAIR_CASE=distinct pnpm exec tsx scripts/run-tracker-ci.ts",
+        b'          test "${#QUALIFICATION_SHA}" -eq 40',
+        b'          test "$QUALIFICATION_SHA" = "$GITHUB_SHA"',
     )
-    qa_steps = [index for index, block in enumerate(blocks)
-                if len(block) >= 3 and block[-3:] == expected_run
-                and block[0] == b"      - name: " + QA_STEP.encode()
-                and not any(line.strip().startswith((b"if:", b"continue-on-error:"))
-                            for line in block[:-3])]
-    require(len(qa_steps) == 1 and qa_steps[0] > checked[-1] and qa_steps[0] == len(blocks) - 1,
-            "paired QA committed final execution step missing or out of order")
-    require(sum(line.strip() in {b"- name: " + QA_STEP.encode(), b"name: " + QA_STEP.encode()}
-                for line in job) == 1, "paired QA committed execution step name ambiguous")
-    return qa_steps[0] + 2  # implicit GitHub "Set up job" is REST step #1
+    node = (b"      - uses: actions/setup-node@v4", b"        with:", b"          node-version: 22")
+    python = (b"      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              b"        with:", b"          python-version: '3.13'")
+    dependencies = (
+        b"      - name: Install pinned QA dependencies", b"        run: |",
+        b'          test "$(id -u)" -ne 0',
+        b"          corepack enable",
+        b"          corepack prepare pnpm@10.33.0 --activate",
+        b"          pnpm install --frozen-lockfile",
+        b'          python -m venv "$RUNNER_TEMP/devhub-qa-pair-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"',
+        b'          "$RUNNER_TEMP/devhub-qa-pair-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/bin/pip" install pytest==9.2.0',
+        b'          echo "QA_PAIR_PYTHON=$RUNNER_TEMP/devhub-qa-pair-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/bin/python" >> "$GITHUB_ENV"',
+    )
+    # Only these workflow env inputs are part of the recognized recipe; no
+    # arbitrary env/working-directory/defaults values can redirect checkout.
+    qa_env = tuple(
+        ("          DEVHUB_CI_PG_" + key + ": ${{ runner.arch == 'X64' && " +
+         ("secrets." if key == "PASSWORD" else "vars.") +
+         "DEVHUB_CI_PG_" + key + " || '' }}").encode()
+        for key in ("HOST", "PORT", "SYSTEM_IDENTIFIER", "PASSWORD")
+    )
+    qa = (
+        b"      - name: " + QA_STEP.encode(), b"        env:", *qa_env,
+        b"          DEVHUB_CI_SLOWDOWN: ${{ runner.arch == 'X64' && '4' || '' }}",
+        b"          DEVHUB_QA_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}",
+        b"        run: |", *(b"          " + command for command in QA_COMMANDS),
+    )
+    expected = [manual, primary, pin, secondary, node, python, dependencies, qa]
+    require(blocks == expected, "paired QA committed workflow sequence or options differ from protocol")
+    return len(expected) + 1  # implicit GitHub "Set up job" is REST step #1
 
 
 def _verified_pr(host, *, repo, pr_number, head, base):
@@ -415,6 +446,14 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
     workflow_source = _content(host, repo, WORKFLOW, merge_sha)
     require(workflow_source == head_workflow, "paired QA executed workflow differs from companion HEAD")
     qa_step_number = _verify_workflow(workflow_source, reviewed_repo)
+    from foundry.codehosts.paired_qa_source import RUNNER_PATHS, verify_sources
+    runner_sources = {path: _content(host, repo, path, head) for path in RUNNER_PATHS}
+    try:
+        verify_sources(runner_sources)
+    except (ValueError, UnicodeError):
+        raise PairedQAError("paired QA immutable runner source protocol not verified") from None
+    runner_source_digests = {path: hashlib.sha256(source).hexdigest()
+                             for path, source in runner_sources.items()}
     workflow = _get(host, f"repos/{repo}/actions/workflows/ci.yml")
     workflow_id = workflow.get("id")
     require(_posint(workflow_id) and workflow.get("path") == WORKFLOW
@@ -467,6 +506,7 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
         "reviewed_repository": f"github.com/{reviewed_repo}", "reviewed_head": reviewed_head,
         "pin_path": PIN, "pin_sha256": hashlib.sha256(pin).hexdigest(),
         "workflow_path": WORKFLOW, "workflow_sha256": hashlib.sha256(workflow_source).hexdigest(),
+        "runner_source_digests": runner_source_digests,
         "workflow_id": workflow_id, "run_id": run["id"], "run_attempt": run["run_attempt"],
         "job": JOB, "job_id": job["id"], "check_id": int(check_id),
         "status": "completed", "conclusion": "success", **step, "verified_modes": modes,

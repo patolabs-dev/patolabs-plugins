@@ -83,19 +83,20 @@ apply to the later `codex-plan` call (`routing.py::main`; `docs/model-routing.md
 The Codex preflight, historical omission of `--host`, and profile warning semantics
 are documented in `docs/model-routing.md` at that same section.
 
-If that process is interrupted after publication but before returning any JSON, replay
-the exact command with the same `<CLAIM-ATTEMPT-TOKEN>` and append
-`--replay-interrupted`. Authenticated replays reconstruct the same capability without a
-ledger write, so another interruption can be replayed again identically. Never use the
-replay flag after a complete result. A normal retry without the flag remains a
-capability-free duplicate. For the PLP-435 deterministic-escalation rearm only, the
-native reservation may be `reserved` (interrupted publication) or `committed` (lost
-response). The latter reconstructs the **same active capability** read-only only if the
-original token, coordinates, generation and committed digest match. A normal duplicate
-remains capability-free. Never use replay to relaunch a previously recorded reviewer;
-use the exact original token and coordinates, never a new attempt/diff. See the crash-safe
-reservation section of `docs/model-routing.md` (`escalation.py::claim_fresh_reviewer_authorization`,
-`routing.py::reserved_git_claim`).
+If the process is interrupted before receiving JSON, keep the exact original
+command, coordinates and `<CLAIM-ATTEMPT-TOKEN>`; do not generate a new token.
+Before a Git claim has been durably published, repeat the normal command **without**
+`--replay-interrupted`. Only after the original publication exists and its response
+was lost, retry the same command with `--replay-interrupted`; the native verifier
+requires the exact token and active original publication. If the publication state
+is uncertain, fail closed rather than invent a new attempt: the same normal command
+or the native replay check can establish whether the original publication exists.
+For PLP-435 the `reserved` intent may precede the Git marker, or the Git marker may
+already exist; `committed` can replay the same active capability read-only when its
+digest/generation match. Normal duplicates remain capability-free. Never replay a
+complete response or relaunch a recorded reviewer. See the crash-safe reservation
+section of `docs/model-routing.md` (`escalation.py::claim_fresh_reviewer_authorization`,
+`routing.py::reserved_git_claim` and `tests/test_escalation.py::test_escalated_intent_atomic_write_interruption`).
 
 If `should_run` is `false`, stop before creating a subagent: an unchanged diff already
 has an owner on Claude or Codex. If true, retain the returned `diff_hash`, `generation`,
