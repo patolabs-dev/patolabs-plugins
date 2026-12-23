@@ -1695,6 +1695,22 @@ The short aliases are not affected.
 
 `routing_facades.py::_CLAUDE_MODEL_DECLARATION` maps `sonnet-5.6` and `opus-5.6` to the exact full IDs `claude-sonnet-5-6` and `claude-opus-5-6`. `CLAUDE_SHIPPED_PINS` includes both; the generated frontmatter and its drift test retain the same capabilities and effort levels. `telemetry.py::KNOWN_MODELS` recognizes both canonical names. Default mappings in `routing.py` and `CLAUDE_CACHE_TTL_1H_PINS` are unchanged. Static resolution is not native execution evidence; no default route promotion is implied. The [bounded native smoke](qualification/plp-440-native-smoke.md) records two exact coordinates on Claude Code 2.1.353 (Opus 5.6/high readonly and Sonnet 5.6/medium worker); it is not a comparative benchmark or a review proof.
 
+Example explicit opt-in in the project’s `.foundry/model-routing.json` (`RoutingPolicy.load`, `routing.py`):
+
+```json
+{
+  "version": 1,
+  "mappings": {
+    "claude": {
+      "balanced": {"model": "sonnet-5.6", "effort": "medium"},
+      "frontier": {"model": "opus-5.6", "effort": "high"}
+    }
+  }
+}
+```
+
+Merge these two entries into an existing policy rather than replace the file. To withdraw the opt-in, restore each tier’s previous override if one existed, otherwise remove only its added mapping; the shared defaults remain unchanged (`RoutingPolicy.resolve`, `routing.py`).
+
 ### PAT-198 native qualification of the eight PAT-17 rollback lines
 
 PAT-17 proved the eight rollback configurations by CLI resolution only (zero native calls); that is configuration

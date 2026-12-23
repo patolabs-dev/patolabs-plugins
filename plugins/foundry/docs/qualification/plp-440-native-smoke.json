@@ -51,5 +51,15 @@
       "log_sha256": "2e9bd56858903817340878b3ae3673af853f1e7823fb1906f13e5a24fc1e1c44"
     }
   ],
-  "verdict": "conforming"
+  "verdict": "conforming",
+  "subscription_observation": {
+    "source": "native stream-json rate_limit_event in same completed parent session",
+    "observed_at": "2026-12-23T20:31:26.794Z",
+    "rate_limit_type": "five_hour",
+    "status": "allowed",
+    "overage_status": "rejected",
+    "overage_disabled_reason": "out_of_credits",
+    "is_using_overage": false,
+    "stream_sha256": "c0c456b19f7a48126f944cbabd26ab2caba13ef57290755a5b1b2eeee9a15a16"
+  }
 }
