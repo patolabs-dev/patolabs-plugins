@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import suppress
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 
 class BoundaryRefused(SystemExit):
@@ -38,6 +39,36 @@ def authority_clock_live(deadline_ms, deadline_ns, checked, current):
     return (type(deadline_ns) is int and current[0] >= checked[0]
             and current[1] >= checked[1] and current[0] < deadline_ns
             and current[1] < deadline_ms * 1_000_000)
+
+
+
+@dataclass(frozen=True)
+class AuthorityDeadline:
+    """Private in-process witness; lowering a wall expiry lowers its monotonic bound."""
+
+    deadline_ms: int
+    monotonic_ns: int
+
+    def __post_init__(self):
+        if type(self.deadline_ms) is not int or type(self.monotonic_ns) is not int:
+            raise ValueError("invalid authority deadline")
+
+    @classmethod
+    def sampled(cls, deadline_ms, before, after):
+        bound = bound_authority_clock(deadline_ms, before, after)
+        return cls(deadline_ms, bound) if bound is not None else None
+
+    def restrict(self, deadline_ms):
+        deadline = min(self.deadline_ms, deadline_ms)
+        return AuthorityDeadline(deadline, self.monotonic_ns - (self.deadline_ms - deadline) * 1_000_000)
+
+    def intersect(self, other):
+        deadline = min(self.deadline_ms, other.deadline_ms)
+        return AuthorityDeadline(deadline, min(self.restrict(deadline).monotonic_ns,
+                                               other.restrict(deadline).monotonic_ns))
+
+    def live(self, current):
+        return current[0] < self.monotonic_ns and current[1] < self.deadline_ms * 1_000_000
 
 
 def _send(sock, value):

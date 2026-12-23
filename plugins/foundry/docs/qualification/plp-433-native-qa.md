@@ -462,3 +462,42 @@ durations and cold-boot relationships. These are synthetic inputs and an inert
 provider only. No actual operating host, quota, paid model, production worker,
 rollout, deployment or campaign mutation was qualified. The G13 receipts are
 historical and unchanged.
+
+
+## G15: named running dispatch witness and exact native QA
+
+G14-R1's independent review found a remaining cross-layer expiry window: the
+provider's internal monotonic deadline could be lost when a civil expiry alone
+crossed the pending/receipt/provenance boundary. G15 retains an immutable
+in-process civil/monotonic deadline and intersects all earlier witnesses at the
+worker's final native `running` before-send check. Regressions exercise the real
+provider's two pending reads, receipt port, native-proof runner, and worker
+append callback: either pending read may see a later internal clock sample
+that rolls back before the caller observes it. No event is appended if its
+shorter monotonic lifetime expires before dispatch. A fresh witness still emits
+one event. A shorter receipt deadline reduces the monotonic bound accordingly.
+The V1 local path is unchanged. The G14-R1 receipts above remain historical;
+the changed G15 source bytes were separately replayed on two fresh, isolated
+Ubuntu Linux QEMU overlays against merged DevHub revision
+`50a82a3b1d7787ddb5e3705ec0d4e059554ada28`. The synthetic fixture passes the
+complete verified deadline to the real command worker. Each case proves the
+actual QEMU shutdown, absence of SSH and QMP, natural lease expiry, named
+consent persisted while the guest is offline, unchanged disk and distinct boot
+identities, automatic systemd recovery, zero refusal appends and exactly one
+native running event under a new lease. Both guests were stopped after their
+receipts. The public receipts hash all six involved Foundry sources and six
+private harness files; their structure and exact SHA-256 are tested.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,466 | 12,399 | 12,278 | 0 | 1 |
+| Revoked approval | 41,511 | 12,421 | 12,300 | 0 | 1 |
+
+Sources: `plp-433-native-vm-g15-missing.json` (SHA-256
+`82bc8854bfd7020215d3324ca071950683b91927f2e323d96e525abdb2a0b58b`) and
+`plp-433-native-vm-g15-revoked.json` (SHA-256
+`873d4af5b7d4d292c9eebca4f3627cf9a61851ca4f09f7f02f9509096fd58ab4`).
+These are synthetic source adapters and an inert effect provider, not an actual
+operating host, quota, paid model, production worker, rollout, deployment or
+campaign mutation qualification. The private fixture and raw harness logs are
+not included in the repository.

@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from typing import Callable, Mapping, Protocol
 
@@ -27,7 +27,7 @@ from foundry.devhub_commands import (
 from foundry.devhub_events import PassiveEventPublisher
 from foundry.execution_receipts import ExecutionReceiptStore, ReceiptStoreError
 from foundry.routing import LEVELS
-from foundry.merge_boundary import authority_clock_live, bound_authority_clock, sample_authority_clock
+from foundry.merge_boundary import AuthorityDeadline, authority_clock_live, sample_authority_clock
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,11 @@ class RecipeResumeAuthority:
     issue_id: str
     lease_id: str
     pause_sequence: int
-    deadline_ms: int
+    deadline: AuthorityDeadline
+
+    @property
+    def deadline_ms(self) -> int:
+        return self.deadline.deadline_ms
 
 
 class RecipeResumeExpiredError(RuntimeError):
@@ -141,6 +145,7 @@ class RevalidationObservation:
     required_gates: frozenset[str]
     provider_invocation_ceiling_cents: int | None = None
     snapshot_advancement: SnapshotAdvancementObservation | None = None
+    _deadline: AuthorityDeadline | None = dataclass_field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -2417,15 +2422,19 @@ class CommandWorker:
                                 or proof.attempt_id != durable.effect.attempt_id
                                 or proof.lease_id != session.lease_id
                                 or proof.pause_sequence != session.command.next_event_sequence
-                                or type(proof.deadline_ms) is not int
+                                or not isinstance(proof.deadline, AuthorityDeadline)
                                 or not isinstance(proof.issue_id, str)
                                 or re.fullmatch(r"[A-Z][A-Z0-9]{1,15}-[1-9][0-9]*",
                                                 proof.issue_id) is None):
                             return WorkerOutcome(claimed.id, "paused", "named_recipe_not_verified")
-                        project_bound = bound_authority_clock(proof.deadline_ms, before, project_checked)
-                        proof_bound = bound_authority_clock(proof.deadline_ms, project_checked, checked)
-                        if (not authority_clock_live(proof.deadline_ms, project_bound, project_checked, checked)
-                                or not authority_clock_live(proof.deadline_ms, proof_bound, checked, checked)):
+                        project_bound = AuthorityDeadline.sampled(proof.deadline_ms, before, project_checked)
+                        proof_bound = AuthorityDeadline.sampled(proof.deadline_ms, project_checked, checked)
+                        if project_bound is None or proof_bound is None:
+                            return WorkerOutcome(claimed.id, "paused", "named_recipe_authority_expired")
+                        deadline_witness = proof.deadline.intersect(project_bound).intersect(proof_bound)
+                        if observed._deadline is not None:
+                            deadline_witness = deadline_witness.intersect(observed._deadline)
+                        if not deadline_witness.live(checked):
                             return WorkerOutcome(claimed.id, "paused", "named_recipe_authority_expired")
                         latest = revalidate_command(
                             session.command, observed,
@@ -2447,12 +2456,11 @@ class CommandWorker:
                             after = sample_authority_clock(self.now_ms)
                             # Keep the earliest monotonic bound from every verified
                             # stage; a later wall sample cannot renew prior proof.
-                            sampled = (bound_authority_clock(deadline, before, project_checked),
-                                       bound_authority_clock(deadline, project_checked, checked),
-                                       bound_authority_clock(deadline, checked, after))
-                            if any(bound is None for bound in sampled):
+                            sampled = AuthorityDeadline.sampled(deadline, checked, after)
+                            if sampled is None:
                                 raise RecipeResumeExpiredError()
-                            if not authority_clock_live(deadline, min(sampled), checked, after):
+                            witness = deadline_witness.restrict(deadline).intersect(sampled)
+                            if not authority_clock_live(witness.deadline_ms, witness.monotonic_ns, checked, after):
                                 raise RecipeResumeExpiredError()
 
                         try:

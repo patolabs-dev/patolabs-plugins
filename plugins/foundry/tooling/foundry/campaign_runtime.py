@@ -74,6 +74,7 @@ from foundry.command_worker import (
     revalidate_command,
 )
 from foundry.devhub_commands import DevHubCommand, DevHubCommandClient
+from foundry.merge_boundary import AuthorityDeadline
 from foundry.escalation import EscalationStore
 from foundry.execution_receipts import (
     ATTEMPT_ID_ENV,
@@ -1260,10 +1261,8 @@ class FoundryPrimitiveRunner:
                 return False
         return True
 
-    def _read_named_resume_deadline(self, envelope, *, pr, review, ci) -> int | None:
-        from foundry.merge_boundary import (
-            authority_clock_live, bound_authority_clock, sample_authority_clock,
-        )
+    def _read_named_resume_deadline(self, envelope, *, pr, review, ci) -> AuthorityDeadline | None:
+        from foundry.merge_boundary import authority_clock_live, sample_authority_clock
 
         before = sample_authority_clock(self.now_ms)
         authority = self._read_named_authority(envelope, pr=pr, review=review, ci=ci, verified=True)
@@ -1271,8 +1270,11 @@ class FoundryPrimitiveRunner:
             return None
         received = authority.deadline_ms
         checked = sample_authority_clock(self.now_ms)
-        monotonic = bound_authority_clock(received, before, checked)
-        if not authority_clock_live(received, monotonic, checked, checked):
+        deadline = AuthorityDeadline.sampled(received, before, checked)
+        if deadline is None or not isinstance(authority.deadline, AuthorityDeadline):
+            return None
+        deadline = deadline.intersect(authority.deadline)
+        if not authority_clock_live(deadline.deadline_ms, deadline.monotonic_ns, checked, checked):
             return None
         # The receipt API may have taken long enough for an exact approved
         # proof to change. Re-read all native proofs once, then let the worker
@@ -1283,7 +1285,7 @@ class FoundryPrimitiveRunner:
         except (CampaignError, RoutingConfigError):
             return None
         current = sample_authority_clock(self.now_ms)
-        return received if authority_clock_live(received, monotonic, checked, current) else None
+        return deadline if authority_clock_live(deadline.deadline_ms, deadline.monotonic_ns, checked, current) else None
 
     def _read_named_authority(self, envelope, *, pr, review, ci, deadline=False, merge=False, verified=False):
         assert self.devhub_consent is not None
@@ -1332,6 +1334,8 @@ class FoundryPrimitiveRunner:
         if not isinstance(approval, VerifiedRecipeAuthority):
             return persist(None)
         monotonic = bound_authority_clock(approval.deadline_ms, before, checked)
+        if monotonic is not None and approval.deadline is not None:
+            monotonic = min(monotonic, approval.deadline.restrict(approval.deadline_ms).monotonic_ns)
 
         def require_live() -> int:
             current = sample_authority_clock(self.now_ms)
@@ -2678,7 +2682,7 @@ class CampaignCommandEffectProvider:
                     or approved["access_epoch"] != candidate["access_epoch"]
                     or approved["governance_version"] != candidate["governance_version"]):
                 return None
-            return BoundPending(candidate, deadline)
+            return BoundPending(candidate, clock.deadline(deadline))
 
         return leased_consent_port(
             project=command.project, command_id=command.id, lease_id=command.lease.id,
@@ -2814,12 +2818,17 @@ class CampaignCommandEffectProvider:
         # The runner has independently refreshed and verified the pending
         # binding twice, which may deliberately replace our original snapshot.
         # Retain this earlier lifetime but do not require its superseded file.
-        deadline = self._recipe_clock_deadline(runtime, clock, received, plan_deadline, command.lease.expires_at,
-                                               verify_generation=False)
+        deadline = self._recipe_clock_deadline(runtime, clock, received.deadline_ms, plan_deadline,
+                                               command.lease.expires_at, verify_generation=False)
         if deadline is None:
             return None
+        witness = clock.deadline(deadline).intersect(received)
+        from foundry.merge_boundary import sample_authority_clock
+
+        if not witness.live(sample_authority_clock(self.source.now_ms)):
+            return None
         return RecipeResumeAuthority(command.id, effect.attempt_id, issue, command.lease.id,
-                                     command.next_event_sequence, deadline)
+                                     command.next_event_sequence, witness)
 
     @staticmethod
     def _attempt_id(command: DevHubCommand, binding_digest: str) -> str:
@@ -2891,7 +2900,13 @@ class CampaignCommandEffectProvider:
         authority = self._reconcile_parent_snapshot_before_revalidation(command)
         if authority is None:
             authority = self.source.load(command)
-        return self._recognized_observation(command, authority.observation)
+        observed = self._recognized_observation(command, authority.observation)
+        clock = getattr(authority, "_clock", None)
+        if getattr(authority, "recipe_testers", None) is not None and clock is not None:
+            observed = replace(observed, _deadline=clock.deadline(min(
+                observed.valid_until, observed.preview_expires_at, observed.approval_expires_at,
+            )))
+        return observed
 
     def _reconcile_parent_snapshot_before_revalidation(
         self, command: DevHubCommand,

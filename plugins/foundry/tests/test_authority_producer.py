@@ -138,8 +138,9 @@ def test_worker_process_restart_refuses_stale_positive_then_scans_once(tmp_path)
             return source.load(item).observation
 
         def read_recipe_resume_provenance(self, item, effect):
+            from test_devhub_command_worker import fixture_deadline
             return RecipeResumeAuthority(item.id, effect.attempt_id, "DEVHUB-21",
-                                         item.lease.id, item.next_event_sequence, 12_000)
+                                         item.lease.id, item.next_event_sequence, fixture_deadline(12_000))
 
         def launch(self, *args, **kwargs):
             raise AssertionError("fixture must not invoke a provider")

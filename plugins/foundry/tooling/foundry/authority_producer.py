@@ -302,6 +302,15 @@ class _AuthorityClock:
         started = time.monotonic_ns()
         return self.record(reader(), started)
 
+    def deadline(self, deadline_ms):
+        from foundry.merge_boundary import AuthorityDeadline
+
+        if self._offset_ns is None:
+            raise CommandRevalidationError("invalid authority clock")
+        # Match the projected-now ceil rounding; this immutable witness carries
+        # the same conservative bound without resampling the civil clock.
+        return AuthorityDeadline(deadline_ms, deadline_ms * 1_000_000 - self._offset_ns - 999_999)
+
     def projected_now(self) -> int:
         if self._offset_ns is None:
             raise CommandRevalidationError("invalid authority clock")

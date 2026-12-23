@@ -76,6 +76,7 @@ def test_native_qa_receipts(case, durations):
     ("g12", "cf33b637d3f926bc4dd6650de60df2f9df86dd136f660f30574eed385c90c48e"),
     ("g13", "cf33b637d3f926bc4dd6650de60df2f9df86dd136f660f30574eed385c90c48e"),
     ("g14-r1", "93aa28418c7ce88794c99e27a8f7cddbcb46eee5291d0274b11832a0511ad87d"),
+    ("g15", "93aa28418c7ce88794c99e27a8f7cddbcb46eee5291d0274b11832a0511ad87d"),
 ])
 def test_native_vm_cold_boot_receipts(case, generation, runtime_hash):
     """Each exact revision used independent Linux kernels and the same retained disk."""
@@ -103,6 +104,7 @@ def test_native_vm_cold_boot_receipts(case, generation, runtime_hash):
         "g12": "8f33392fb63f82b94b3031788fb741f55e06608b1119b00ee94c87dbaee9abd2",
         "g13": "00e2385c4ee8a2ecf1334f44d72e13bc8507f2ec748bb8050c6bfc726ceb91d8",
         "g14-r1": "aaeb604511a42662e1b5603fea8a7802ccbde47aab30354ae1c0e50370973e4a",
+        "g15": "aead5c71bd2dbd5772935507e66f43f2b59b8e21956a21be234a33c2844a7d4a",
     }[generation]
     foundry_hashes = {
         "authority_producer.py": producer_hash,
@@ -121,6 +123,25 @@ def test_native_vm_cold_boot_receipts(case, generation, runtime_hash):
             "run.sh": "3756672172d792f4d08c9270fb6b543e410989b3e529e8b624a841cd1ec071f9",
             "check.ts": "4199546e3ec0893e2ceceecd88ee243056bb51494624945ae766a34423c89e5a",
             "foundry_worker.py": "76d00412bb2fd3c007df0d226959696b4ba475edb4c6dc3b8400a452b8bc3747",
+            "vmctl.py": "74aaa1b87f278bc6e41a736a34deaa5e1ad269573f567a620a2c79471d681fab",
+            "guest-entry.py": "85b876082e377eecff1c64a5f2dcbdba7c2f4bdcea4d036579f4cda2ad291e72",
+            "plp433-disposable-qa.service": "d575c936fb05fe3124017f3e924f9d5804bee348f40a3d6e671456eb95b73731",
+        }
+    if generation == "g15":
+        foundry_hashes.update({
+            "campaign_runtime.py": "144a4e780d077aa0883b27e93b4a5f91225e5d5bb460c70d4237fbb875317858",
+            "command_worker.py": "e7a452f3601c7248669cc9a1679f2384f691953f07bae9e178421852a3b66e2d",
+            "devhub_recipe_consent.py": "cf4f6990c82fadf3b91ad47bda530e5d927adb3895330cb9896d21c261e1d766",
+            "merge_boundary.py": "bdfdd43934210d15d81a7273276a2ec827fd45b8140516fedcbe7eea16770968",
+        })
+        assert hashlib.sha256(raw).hexdigest() == {
+            "missing": "82bc8854bfd7020215d3324ca071950683b91927f2e323d96e525abdb2a0b58b",
+            "revoked": "873d4af5b7d4d292c9eebca4f3627cf9a61851ca4f09f7f02f9509096fd58ab4",
+        }[case]
+        assert result["source_hashes"]["harness"] == {
+            "run.sh": "3756672172d792f4d08c9270fb6b543e410989b3e529e8b624a841cd1ec071f9",
+            "check.ts": "f1bd2a7581c090216868bd73a67f3ecc3d8cf87bb2d186f3d26136f10a29ff85",
+            "foundry_worker.py": "75cd6144cef27ee04d1120525d5fc3f9d74132e026e5dccd65f82dbc1af88acc",
             "vmctl.py": "74aaa1b87f278bc6e41a736a34deaa5e1ad269573f567a620a2c79471d681fab",
             "guest-entry.py": "85b876082e377eecff1c64a5f2dcbdba7c2f4bdcea4d036579f4cda2ad291e72",
             "plp433-disposable-qa.service": "d575c936fb05fe3124017f3e924f9d5804bee348f40a3d6e671456eb95b73731",
@@ -175,9 +196,17 @@ def test_native_vm_cold_boot_receipts(case, generation, runtime_hash):
         )) == {"missing": (41113, 11993, 11888, 11849),
               "revoked": (41128, 12023, 11970, 11946)}[case]
 
+    if generation == "g15":
+        assert tuple(running["received_at_ms"] - value for value in (
+            consent["accepted_at_ms"], expiry["expired_at_ms"],
+            running["worker_started_at_ms"], replacement["recovery_requested_at_ms"],
+        )) == {"missing": (41466, 12399, 12315, 12278),
+              "revoked": (41511, 12421, 12338, 12300)}[case]
 
-def test_g14_r1_cases_use_separate_disposable_disks():
-    observations = [json.loads((ROOT / f"plp-433-native-vm-g14-r1-{case}.json").read_text())["observations"]
+
+@pytest.mark.parametrize("generation", ["g14-r1", "g15"])
+def test_native_vm_cases_use_separate_disposable_disks(generation):
+    observations = [json.loads((ROOT / f"plp-433-native-vm-{generation}-{case}.json").read_text())["observations"]
                     for case in ("missing", "revoked")]
     first, second = observations
     assert first["pause"]["command_id"] != second["pause"]["command_id"]

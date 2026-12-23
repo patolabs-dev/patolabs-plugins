@@ -480,7 +480,17 @@ through the plan check and pending binding or resume decision
 (`campaign_runtime.py::_verified_recipe_plan`, `_recipe_clock_deadline`).
 When that decision subsequently refreshes the pending binding, the earlier
 lifetime still bounds the result but its deliberately superseded snapshot
-is not reused as the fresh observation. A changed binding,
+is not reused as the fresh observation. The private in-process
+`AuthorityDeadline` carries both the civil expiry and its monotonic bound from
+the producer into each `BoundPending` read. Both reads, the receipt/lease,
+runner's final native proof observation, earlier plan and independent host
+observation can only shorten the witness. Restricting to an earlier civil expiry
+also subtracts the difference from the monotonic deadline; it never creates
+fresh lifetime by sampling a rolled-back wall clock. `RecipeResumeAuthority`
+requires the full witness; the worker intersects it with its own samples and
+checks it at the final `running` request dispatch callback. A stale or missing
+witness cannot emit that event. This private witness is not persisted, included
+in HTTP payloads or used in the V1 local recipe contract. A changed binding,
 HEAD or expired authority revokes the publication when detected by the producer
 and refuses the refresh at the reader. A detected parent path
 change or same-content file replacement refuses the refresh; standalone
