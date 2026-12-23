@@ -457,7 +457,9 @@ checks, including after the last live DevHub read. The final file observation
 uses the configured filename itself, rather than a descriptor that might
 outlive a parent alias change between filesystem checks. Any post-rename
 metadata/stat failure revokes only the publication under the held directory
-descriptor. A detected parent path
+descriptor. The producer samples fresh bounded clock and HEAD after rename
+and fsync and accounts for elapsed time through the final filename witness;
+a changed binding, HEAD or expired authority revokes that publication. A detected parent path
 change or same-content file replacement refuses the refresh; standalone
 historical readers retain their original contract.
 Staging creation, file read/validation and cleanup use only directory

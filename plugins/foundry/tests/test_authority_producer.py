@@ -1389,3 +1389,43 @@ def test_failed_post_rename_metadata_revokes_owned_snapshot(tmp_path, monkeypatc
     with pytest.raises(CommandRevalidationError):
         source.load(command)
     assert not (tmp_path / name).exists()
+
+@pytest.mark.parametrize("stage", ["rename_expiry", "rename_head", "fsync_expiry", "fsync_head", "last_stat"])
+def test_slow_or_changed_publication_is_revoked_before_success(tmp_path, monkeypatch, stage):
+    import time
+
+    command, producer, _, clock, head = setup_producer(tmp_path)
+    name = f"{command.id}.json"
+    target = tmp_path / name
+    actual_replace, actual_fsync, actual_stat = os.replace, os.fsync, os.stat
+    renamed = False
+    def drift():
+        if stage.endswith("head"):
+            head[0] = "b" * 40
+        else:
+            clock[0] = 15_000
+    def replace(src, dst, **kwargs):
+        nonlocal renamed
+        result = actual_replace(src, dst, **kwargs)
+        if dst == name and kwargs.get("dst_dir_fd") is not None:
+            renamed = True
+            if stage.startswith("rename"):
+                drift()
+        return result
+    def fsync(fd):
+        result = actual_fsync(fd)
+        if renamed and stage.startswith("fsync"):
+            drift()
+        return result
+    def stat_file(path, **kwargs):
+        if renamed and stage == "last_stat" and path == target:
+            time.sleep(0.06)
+        return actual_stat(path, **kwargs)
+    if stage == "last_stat":
+        producer.now_ms = lambda: 14_970 if target.exists() else clock[0]
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "stat", stat_file)
+    with pytest.raises(CommandWorkerError, match="expired|HEAD mismatch"):
+        producer.publish(command)
+    assert renamed and not target.exists()

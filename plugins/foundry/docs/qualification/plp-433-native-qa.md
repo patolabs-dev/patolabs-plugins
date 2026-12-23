@@ -358,3 +358,30 @@ exactly one running event under the replacement lease.
 
 All input sources and effects remain synthetic. No production host, quota,
 provider, rollout, deployment or campaign mutation was qualified.
+
+## G12: post-publication freshness and HEAD
+
+G11's independent review found a delay during rename/fsync could leave a
+publication reported as successful after expiry or HEAD drift. G12 samples
+bounded clock and HEAD after rename/fsync and accounts for elapsed monotonic
+time through the last configured-name stat. On expiry, changed binding or
+HEAD, revokes the published name under the owned lock. Five regressions
+advance clock or HEAD during rename/fsync, or delay the final stat.
+244 focused tests passed, with three existing Python fork warnings.
+
+G12 ran on a freshly recreated, independently identified isolated Linux QEMU
+disk after the old fixture disk failed its boot mount (failed trace retained
+locally, no receipt). Each successful case used the same disk within the run,
+actual shutdown, absent SSH/QMP, persisted external consent, naturally
+expired old lease, changed boot identity, automatic systemd recovery, zero
+refusal appends and one running event under a new lease. Exact source
+hashes and merged DevHub revision 50a82a3b1d7787ddb5e3705ec0d4e059554ada28
+are in the two receipts.
+
+| Source rejected | Consent → native running (ms, includes outage) | Old lease expiry → running (ms) | Controller recovery request → running (ms) | Events appended on refusal | New running events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing quota | 41,438 | 12,359 | 12,182 | 0 | 1 |
+| Revoked approval | 41,796 | 12,692 | 12,550 | 0 | 1 |
+
+All input sources and effects remain synthetic; no production host, quota,
+provider, rollout, deployment or campaign mutation was qualified.

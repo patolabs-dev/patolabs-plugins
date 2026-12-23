@@ -548,6 +548,7 @@ class AuthorityProducer:
                 stream.flush()
                 os.fsync(stream.fileno())
                 pending = os.fstat(stream.fileno())
+            self._assert_configured_directory(directory_fd)
             publication_started = time.monotonic()
             publication_now, publication_head = read(lambda: (self.now_ms(), self.current_head()))
             # Conservative upper bound includes read/IPC/reaping time before rename.
@@ -557,11 +558,17 @@ class AuthorityProducer:
             if binding != _binding_digest(command) or lease != _lease(command):
                 raise CommandWorkerError("authority command changed during production")
             unwrap_snapshot(envelope, command, publication_now, lambda: publication_head)
-            self._assert_configured_directory(directory_fd)
             os.replace(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             renamed = True
             try:
                 os.fsync(directory_fd)
+                # Revalidate after the potentially slow rename/fsync, using
+                # the same bounded sources. Account for all remaining time
+                # through the final configured-name witness.
+                confirmed_started = time.monotonic_ns()
+                confirmed_now, confirmed_head = read(lambda: (self.now_ms(), self.current_head()))
+                if type(confirmed_now) is not int or confirmed_now < now:
+                    raise CommandWorkerError("invalid authority publication clock")
                 # Prove generation under the owned descriptor, then witness
                 # the configured filename at the last observation.
                 directory = os.fstat(directory_fd)
@@ -576,6 +583,10 @@ class AuthorityProducer:
                 generation = snapshot_generation(directory, published, encoded)
                 if snapshot_generation(directory, named, encoded) != generation:
                     raise CommandWorkerError("published authority generation changed")
+                if binding != _binding_digest(command) or lease != _lease(command):
+                    raise CommandWorkerError("authority command changed during production")
+                confirmed_now += (time.monotonic_ns() - confirmed_started + 999_999) // 1_000_000
+                unwrap_snapshot(envelope, command, confirmed_now, lambda: confirmed_head)
             except (OSError, CommandWorkerError):
                 # Any post-rename failure revokes only the name in our locked
                 # directory. Never use the potentially moved configured path.

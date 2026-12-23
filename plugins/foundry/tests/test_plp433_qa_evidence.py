@@ -72,6 +72,7 @@ def test_native_qa_receipts(case, durations):
     ("g9", "88e37a7c755724638017415387e8838fca0906a8256c4468abe794f080bac66b"),
     ("g10", "2e651e7292e7a449ae94eee4c97192db5dab476d0aeea0d347ccc8625ad29beb"),
     ("g11", "cf33b637d3f926bc4dd6650de60df2f9df86dd136f660f30574eed385c90c48e"),
+    ("g12", "cf33b637d3f926bc4dd6650de60df2f9df86dd136f660f30574eed385c90c48e"),
 ])
 def test_native_vm_cold_boot_receipts(case, generation, runtime_hash):
     """Each exact revision used independent Linux kernels and the same retained disk."""
@@ -95,6 +96,7 @@ def test_native_vm_cold_boot_receipts(case, generation, runtime_hash):
         "g9": "0b9a32ed15105c2f42c9f084223c90142e777ee78c581be7772a722067216192",
         "g10": "510faca0343bbcf984b8685344f96115cf40c8ecae1944f766c836e5ecb50aea",
         "g11": "39005c4cc5363171a2f0cdcc2b0faff65bbce949190905de245e1f02a67a40a1",
+        "g12": "8f33392fb63f82b94b3031788fb741f55e06608b1119b00ee94c87dbaee9abd2",
     }[generation]
     assert result["source_hashes"]["foundry"] == {
         "authority_producer.py": producer_hash,
