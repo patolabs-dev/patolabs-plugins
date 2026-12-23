@@ -88,7 +88,11 @@ the exact command with the same `<CLAIM-ATTEMPT-TOKEN>` and append
 `--replay-interrupted`. Authenticated replays reconstruct the same capability without a
 ledger write, so another interruption can be replayed again identically. Never use the
 replay flag after a complete result. A normal retry without the flag remains a
-capability-free duplicate.
+capability-free duplicate. For the PLP-435 deterministic-escalation rearm only, the
+native reservation must still be `reserved` to recover an interrupted Git publication;
+a committed reservation returns no launch capability, even with the replay flag. Use the
+exact original token and coordinates, never a new attempt/diff. See the crash-safe
+reservation section of `docs/model-routing.md` (`escalation.py::claim_fresh_reviewer_authorization`).
 
 If `should_run` is `false`, stop before creating a subagent: an unchanged diff already
 has an owner on Claude or Codex. If true, retain the returned `diff_hash`, `generation`,

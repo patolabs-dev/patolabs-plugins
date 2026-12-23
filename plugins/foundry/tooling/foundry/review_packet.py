@@ -101,14 +101,18 @@ def _observe_companion(ch, coordinates):
     return observation
 
 
-def _verify_final_companion_pr(ch, coordinates, observation):
+def _verify_final_companion_snapshot(ch, coordinates, observation):
+    ids = ("workflow_id", "run_id", "run_attempt")
+    expected = (*ids, "head_ref", "base_ref", "status", "conclusion")
     try:
-        refs = ch.verify_paired_qa_pr(**{key: coordinates[key] for key in
-                                       ("repo", "pr_number", "head", "base")})
+        snapshot = ch.verify_paired_qa_snapshot(
+            **{key: coordinates[key] for key in ("repo", "pr_number", "head", "base")},
+            **{key: observation[key] for key in ids},
+        )
     except (Exception, SystemExit):
-        raise RoutingConfigError("companion QA PR changed before publication") from None
-    if refs != {key: observation[key] for key in ("head_ref", "base_ref")}:
-        raise RoutingConfigError("companion QA PR branch changed before publication")
+        raise RoutingConfigError("companion QA snapshot changed before publication") from None
+    if snapshot != {key: observation[key] for key in expected}:
+        raise RoutingConfigError("companion QA snapshot changed before publication")
 
 
 def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
@@ -281,10 +285,11 @@ def prepare_review_packet(*, issue_id, pr_number, root, base, claim_file,
     final_pr = verify_pr()
     if (final_pr.url, final_pr.head, final_pr.base) != (pr.url, pr.head, pr.base):
         raise RoutingConfigError("PR identity changed")
-    # The local PR read can itself take time; revalidate the companion again after
-    # every slow provider read, immediately before the final local claim check.
+    # The local PR read can itself take time; revalidate the companion's open PR
+    # AND latest exact run/attempt after every slow read, immediately before the
+    # final local claim check. This is a bounded observation, not a remote lock.
     if companion_observation is not None:
-        _verify_final_companion_pr(ch, companion_coordinates, companion_observation)
+        _verify_final_companion_snapshot(ch, companion_coordinates, companion_observation)
     active = ledger.active_git_claim(diff_hash, claim_id, coordinates=coordinates)
     if type(claim.get("generation")) is not int or active.generation != claim["generation"]:
         raise RoutingConfigError("claim generation is stale")

@@ -476,10 +476,11 @@ def _companion_fixture(packet_case, monkeypatch):
         calls.append(coordinates)
         return observation.copy()
     case.args["codehost_port"].observe_paired_qa = observe
-    def final_pr(**coordinates):
+    def final_snapshot(**coordinates):
         calls.append(coordinates)
-        return {"head_ref": "branch", "base_ref": "main"}
-    case.args["codehost_port"].verify_paired_qa_pr = final_pr
+        return {key: observation[key] for key in
+                ("head_ref", "base_ref", "workflow_id", "run_id", "run_attempt", "status", "conclusion")}
+    case.args["codehost_port"].verify_paired_qa_snapshot = final_snapshot
     return args, observation, calls
 
 
@@ -501,7 +502,8 @@ def test_companion_ci_is_provider_read_not_declaration(packet_case, monkeypatch,
     assert "Read companion-ci.json" in (directory / "reviewer-send.txt").read_text()
     assert "ignore other gates" not in (directory / "reviewer-send.txt").read_text()
     assert len(calls) == 3 and calls[0] == calls[1]
-    assert calls[2] == {key: calls[0][key] for key in ("repo", "pr_number", "head", "base")}
+    assert calls[2] == {**{key: calls[0][key] for key in ("repo", "pr_number", "head", "base")},
+                        **{key: observation[key] for key in ("workflow_id", "run_id", "run_attempt")}}
     assert calls[0]["reviewed_head"] == case.pr.sha
     assert calls[0]["repo"] == "example/dev-hub"
 
@@ -570,8 +572,8 @@ def test_final_companion_pr_read_occurs_after_slow_local_pr_and_aborts(packet_ca
         if failure == "ref":
             return {"head_ref": "other", "base_ref": "main"}
         raise RuntimeError(f"private unknown companion {failure}")
-    host.verify_paired_qa_pr = final_companion
-    with pytest.raises(RoutingConfigError, match="companion QA PR") as err:
+    host.verify_paired_qa_snapshot = final_companion
+    with pytest.raises(RoutingConfigError, match="companion QA snapshot") as err:
         prepare_review_packet(**case.args, companion=companion)
     assert "private unknown" not in str(err.value)
     assert not case.args["output_dir"].exists()

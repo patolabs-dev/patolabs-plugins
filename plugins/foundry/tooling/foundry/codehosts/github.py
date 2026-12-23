@@ -114,9 +114,9 @@ class GitHubCodeHost(CodeHost):
         from foundry.codehosts.paired_qa import observe
         return observe(self, **coordinates)
 
-    def verify_paired_qa_pr(self, **coordinates):
-        from foundry.codehosts.paired_qa import verify_pr
-        return verify_pr(self, **coordinates)
+    def verify_paired_qa_snapshot(self, **coordinates):
+        from foundry.codehosts.paired_qa import verify_snapshot
+        return verify_snapshot(self, **coordinates)
 
     _PER_PAGE = 100
 

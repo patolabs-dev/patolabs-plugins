@@ -148,13 +148,19 @@ or unrelated commands do not qualify. After the slow job-log read, the tool
 refreshes the newest workflow run and the exact open PR, including branch
 identity (`paired_qa.py::observe`, `verify_pr`).
 After the second complete observation and the final local PR GET, the packet
-producer performs another companion PR GET before its final local claim
-check (`tooling/foundry/review_packet.py::_verify_final_companion_pr`,
-`prepare_review_packet`).
+producer reads the exact companion PR (including refs), the expected run detail
+and the newest exact workflow run list, then checks the final local claim
+(`tooling/foundry/review_packet.py::_verify_final_companion_snapshot`,
+`prepare_review_packet`; `paired_qa.py::verify_snapshot`). A newer run or attempt,
+or non-successful status/conclusion, invalidates the previously observed job
+even if the branch and commit SHAs have not changed. The final metadata snapshot
+uses no further slow job-log/content reads. It is a bounded sequence of read-only
+REST observations, not an atomic cross-provider lock; later remote changes
+remain possible and this packet confers no merge authority.
 The optional path performs at most ten metadata GETs and one bounded
-job-log GET per observation, twice, plus the final companion PR GET
-(23 GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
-`tests/test_review_packet.py::test_companion_ci_is_provider_read_not_declaration`).
+job-log GET per observation, twice, plus the three final metadata GETs
+(25 GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
+`test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read`).
 The ordinary packet incurs none of these additional GETs and the tracker read
 scope is unchanged.
 Only structured coordinates, identifiers, digests and mode outcomes are

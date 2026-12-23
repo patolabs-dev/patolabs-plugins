@@ -220,24 +220,7 @@ def verify_pr(host, *, repo, pr_number, head, base):
     return {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"]}
 
 
-def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
-    """Exact same-repository PR run, committed workflow + pin, and both target modes."""
-    require(_repo_valid(repo) and _repo_valid(reviewed_repo) and repo != reviewed_repo
-            and _posint(pr_number) and all(isinstance(s, str) and SHA.fullmatch(s)
-                                         for s in (head, base, reviewed_head)),
-            "paired QA invalid coordinates")
-    pr = _verified_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
-    pr_refs = {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"]}
-    pin = _content(host, repo, PIN, head)
-    require(pin in {reviewed_head.encode(), (reviewed_head + "\n").encode()},
-            "paired QA companion pin does not match reviewed head")
-    workflow_source = _content(host, repo, WORKFLOW, head)
-    _verify_workflow(workflow_source, reviewed_repo)
-    workflow = _get(host, f"repos/{repo}/actions/workflows/ci.yml")
-    workflow_id = workflow.get("id")
-    require(_posint(workflow_id) and workflow.get("path") == WORKFLOW
-            and workflow.get("state") == "active",
-            "paired QA workflow not active")
+def _latest_run(host, *, repo, workflow_id, head):
     runs_endpoint = f"repos/{repo}/actions/workflows/{workflow_id}/runs?head_sha={head}&per_page=100"
     runs = _one_page(_get(host, runs_endpoint), "workflow_runs")
     require(bool(runs) and all(_posint(run.get("id")) and _posint(run.get("run_number"))
@@ -247,8 +230,9 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
             and len({run["run_number"] for run in runs}) == len(runs),
             "paired QA ambiguous workflow runs")
     # No cherry-picking an old success when a new run/attempt is pending or red.
-    latest = max(runs, key=lambda run: run["run_number"])
-    run = _get(host, f"repos/{repo}/actions/runs/{latest['id']}")
+    return max(runs, key=lambda run: run["run_number"])
+
+def _validate_run(run, latest, *, repo, workflow_id, head, base, pr_number, pr):
     valid_paths = {WORKFLOW}
     for ref in (pr["head"].get("ref"), pr["base"].get("ref"),
                 f"refs/pull/{pr_number}/merge", f"refs/pull/{pr_number}/head"):
@@ -276,6 +260,53 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
     require((run.get("event") == "pull_request" and exact_association)
             or (run.get("event") == "workflow_dispatch" and (not assoc or exact_association)),
             "paired QA workflow is not associated with companion PR")
+
+def verify_snapshot(host, *, repo, pr_number, head, base, workflow_id, run_id, run_attempt):
+    """Final short-lived metadata snapshot; no slow job-log/content reads.
+
+    Check PR coordinates, the expected run detail, then the latest exact workflow
+    list as the final provider read. A new/rerun pending, red, or successful run
+    invalidates the previously observed job evidence, even if PR refs are fixed.
+    """
+    require(all(_posint(identifier) for identifier in (workflow_id, run_id, run_attempt)),
+            "paired QA invalid snapshot coordinates")
+    pr = _verified_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
+    run = _get(host, f"repos/{repo}/actions/runs/{run_id}")
+    latest = _latest_run(host, repo=repo, workflow_id=workflow_id, head=head)
+    require(run.get("id") == run_id and run.get("run_attempt") == run_attempt
+            and latest.get("id") == run_id and latest.get("run_attempt") == run_attempt,
+            "paired QA latest run changed before publication")
+    _validate_run(run, latest, repo=repo, workflow_id=workflow_id, head=head,
+                  base=base, pr_number=pr_number, pr=pr)
+    return {
+        "head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"],
+        "workflow_id": workflow_id, "run_id": run_id, "run_attempt": run_attempt,
+        "status": "completed", "conclusion": "success",
+    }
+
+
+def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
+    """Exact same-repository PR run, committed workflow + pin, and both target modes."""
+    require(_repo_valid(repo) and _repo_valid(reviewed_repo) and repo != reviewed_repo
+            and _posint(pr_number) and all(isinstance(s, str) and SHA.fullmatch(s)
+                                         for s in (head, base, reviewed_head)),
+            "paired QA invalid coordinates")
+    pr = _verified_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
+    pr_refs = {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"]}
+    pin = _content(host, repo, PIN, head)
+    require(pin in {reviewed_head.encode(), (reviewed_head + "\n").encode()},
+            "paired QA companion pin does not match reviewed head")
+    workflow_source = _content(host, repo, WORKFLOW, head)
+    _verify_workflow(workflow_source, reviewed_repo)
+    workflow = _get(host, f"repos/{repo}/actions/workflows/ci.yml")
+    workflow_id = workflow.get("id")
+    require(_posint(workflow_id) and workflow.get("path") == WORKFLOW
+            and workflow.get("state") == "active",
+            "paired QA workflow not active")
+    latest = _latest_run(host, repo=repo, workflow_id=workflow_id, head=head)
+    run = _get(host, f"repos/{repo}/actions/runs/{latest['id']}")
+    _validate_run(run, latest, repo=repo, workflow_id=workflow_id, head=head,
+                  base=base, pr_number=pr_number, pr=pr)
     jobs_endpoint = (f"repos/{repo}/actions/runs/{run['id']}/attempts/"
                      f"{run['run_attempt']}/jobs?per_page=100")
     jobs = _one_page(_get(host, jobs_endpoint), "jobs")
@@ -305,11 +336,7 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
     modes = _verify_markers(host._paired_qa_job_log(repo, job["id"]), head, reviewed_head)
     # The log read can be slow. Reject a rerun / newer run that appeared during it,
     # then perform a final PR read (not a cached read of the immutable commit).
-    final_runs = _one_page(_get(host, runs_endpoint), "workflow_runs")
-    require(bool(final_runs) and all(_posint(item.get("run_number")) for item in final_runs)
-            and len({item["run_number"] for item in final_runs}) == len(final_runs),
-            "paired QA latest run listing changed")
-    final_run = max(final_runs, key=lambda item: item["run_number"])
+    final_run = _latest_run(host, repo=repo, workflow_id=workflow_id, head=head)
     require(all(final_run.get(key) == latest.get(key) for key in
                 ("id", "run_number", "run_attempt", "status", "conclusion")),
             "paired QA latest run changed during observation")

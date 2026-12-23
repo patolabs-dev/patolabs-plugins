@@ -250,10 +250,10 @@ def test_only_read_only_query_and_review_packet_paths_open_a_read_scope():
     assert provider_calls == {
         "tr": {"resolve_checkout_project", "observe_issue", "list_adrs"},
         # PLP-435: optional companion capability is provider read-only, bounded
-        # to exact coordinates and observed twice with a final PR verification;
+        # to exact coordinates and observed twice with a final PR/run snapshot verification;
         # no extra tracker reads.
         "ch": {"resolve_repo", "get_pr", "check_runs", "commit_statuses", "ci_expected",
-               "observe_paired_qa", "verify_paired_qa_pr"},
+               "observe_paired_qa", "verify_paired_qa_snapshot"},
     }
     scopes = [node for node in ast.walk(packet) if isinstance(node, ast.With)
               and any(isinstance(item.context_expr, ast.Call)

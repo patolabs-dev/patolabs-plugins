@@ -975,7 +975,10 @@ the JSON result reaches the caller, the exact command may be replayed with the s
 secret token and `--replay-interrupted`. Under the ledger lock, that explicit replay
 verifies the persisted SHA-256 token digest and reconstructs the same `claim_id` with
 HMAC-SHA-256 over the token, diff hash, and immutable coordinates. It performs no write,
-so any later replay of the same interrupted delivery returns the same logical owner.
+so any later replay of the same interrupted delivery returns the same logical owner
+for the ordinary claim path. The PLP-435 deterministic-escalation rearm has an additional
+reservation/commit gate and a committed reservation never reissues the capability; see
+[its protocol](#technical-reviewer-rearm-after-a-deterministic-escalation-plp-435).
 The token itself is never persisted. A normal duplicate without the token and replay
 flag never receives an active capability.
 
@@ -988,9 +991,10 @@ create a second active reviewer. This duplicate does not claim that the caller l
 another reviewer and carries no launch capability. Only a claim already `completed`
 before technical binding is the harmless `should_run=false` no-op: it does not set
 `review_diff_hash`/`review_claimed_at` and leaves the slot available for the one corrected
-diff. The same distinction applies to the bounded rearm path after terminal proof. A retry
-of an already bound hash can recover an interrupted local handoff; another hash or another
-coordinate is refused before a second reviewer can own it.
+diff. The same distinction applies to the pre-existing terminal-proof rearm paths;
+PLP-435's escalation-specific reservation is deliberately consumed before the Git effect.
+A retry of an already bound ordinary hash can recover an interrupted local handoff; another
+hash or another coordinate is refused before a second reviewer can own it.
 
 Ledgers written before this rule may contain a phantom binding to a review that was already
 terminal when the technical generation recorded it. Reconciliation is deliberately narrow:
@@ -1761,8 +1765,33 @@ A legitimate base change does not reinterpret the old proof. The corresponding
 escalation must remain current for the stopped role; the ordered attestation must
 match its exact native receipt and technical generation. No new credit, route
 provider override, implementation permission, campaign restart or merge authority
-is created. A second rearm is refused; duplicate completed claims remain no-ops
-(`routing.py::validate_escalated_rearm`, `escalation.py::claim_fresh_reviewer_authorization`).
+is created (`routing.py::validate_escalated_rearm`, `escalation.py::claim_fresh_reviewer_authorization`).
+
+**Crash-safe reservation.** Before the Git claim port may publish anything, the issue
+lock commits the single rearm audit as `claim_intent.state=reserved`, with old proof/receipt,
+new diff and exact repository/root/base/HEAD plus SHA-256 attempt token digest; the raw
+attempt token is never stored. `_atomic_claim_state` writes a private temporary file,
+fsyncs it, atomically replaces the state and fsyncs its directory. The second locked phase
+rechecks the prior proof and current receipt counters, uses only the identical reservation,
+and transitions it to `committed` only after observing the exact Git publication and
+generation. Neither a different diff nor attempt may consume the reserved slot. A failure
+before reservation leaves no claim; a failure after reservation but before claim permits
+only normal retry with the original token; an interrupted Git publication while `reserved`
+requires the exact token and `--replay-interrupted`. After `committed`, even explicit replay
+returns only the existing capability-free verdict, so lost stdout after final commitment
+fails closed rather than launching twice. Technical completion refuses a still-reserved
+claim. Existing active-owner `codex-plan reviewer --diff-hash ... --claim-id ...` can verify
+the already disclosed committed capability read-only, not mint or replay it; without that
+capability a direct plan cannot launch this reservation. A changed Git publication generation
+also fails closed for this intent; a separately authorized recovery/diagnostic decision is
+required rather than silently accepting a new generation (ordinary review recovery is unchanged).
+Sources:
+`escalation.py::_atomic_claim_state`, `claim_fresh_reviewer_authorization`,
+`_valid_escalated_claim_intent`, `complete_technical_remediation`;
+`routing.py::claim_git`, `reserved_git_claim`, `reserved_active_git_claim`;
+`routing_facades.py::codex_review_plan`. The crash-injection, concurrent exact claim,
+real Git same-diff changed-HEAD and packet/active-plan tests in `tests/test_escalation.py`
+exercise the protocol on disposable ledgers and Git fixtures.
 
 **Historical migration (maintainer arbitration, 2026-12-23 10:59:19 CET).** The
 observed older failure mode has an exact proof-ID-keyed escalation receipt but no

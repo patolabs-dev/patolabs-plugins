@@ -292,3 +292,84 @@ def test_observation_rejects_companion_drift_during_slow_log(provider, changed):
         host.observe_paired_qa(**args)
     if changed != "new_run":
         assert calls[-1] == f"repos/{REPO}/pulls/{PR}"
+
+
+def _change_run_during_local_pr(ep, change):
+    """Same HEAD/base and branch; one previously successful job is no longer newest."""
+    key = f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100"
+    listing = ep[key]
+    detail = ep[f"repos/{REPO}/actions/runs/20"]
+    if change.startswith("new_"):
+        outcome = change.removeprefix("new_")
+        newer = dict(detail, id=21, run_number=3, run_attempt=1,
+                     status="queued" if outcome == "pending" else "completed",
+                     conclusion=None if outcome == "pending" else outcome)
+        listing["workflow_runs"].append(newer)
+        listing["total_count"] = 2
+    elif change.startswith("rerun_"):
+        outcome = change.removeprefix("rerun_")
+        for record in (detail, listing["workflow_runs"][0]):
+            record.update(run_attempt=2, status="queued" if outcome == "pending" else "completed",
+                          conclusion=None if outcome == "pending" else outcome)
+    elif change == "detail_red":
+        detail.update(status="completed", conclusion="failure")
+    elif change == "listing_red":
+        listing["workflow_runs"][0].update(status="completed", conclusion="failure")
+    else:
+        raise AssertionError(change)
+
+
+# Use the actual GitHub adapter (only fake REST transport), plus native packet
+# generation and real local Git/claim fixture, not a simulated final verifier.
+from test_review_packet import packet_case, _companion_fixture  # noqa: E402, F401
+
+
+@pytest.mark.parametrize("change", ["none", "new_pending", "new_failure", "new_success",
+                                  "rerun_pending", "rerun_failure", "rerun_success",
+                                  "detail_red", "listing_red"])
+def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
+    packet_case, provider, monkeypatch, change,  # noqa: F811
+):
+    actual, ep, _, metadata = provider
+    companion, _, _ = _companion_fixture(packet_case, monkeypatch)
+    companion.update(head=HEAD, base=BASE)
+    host = packet_case.args["codehost_port"]
+    reviewed = packet_case.pr.sha
+    ep[f"repos/{REPO}/contents/{PIN}?ref={HEAD}"] = blob(PIN, (reviewed + "\n").encode())
+    key = f"repos/{REPO}/contents/{WORKFLOW}?ref={HEAD}"
+    workflow = base64.b64decode(ep[key]["content"]).replace(PEER.encode(), b"fixture/repository")
+    ep[key] = blob(WORKFLOW, workflow)
+    original_log = actual._paired_qa_job_log
+    logs = []
+    def paired_log(repo, job):
+        logs.append((repo, job))
+        return original_log(repo, job).replace(REVIEWED.encode(), reviewed.encode())
+    actual._paired_qa_job_log = paired_log
+    host.observe_paired_qa = actual.observe_paired_qa
+    host.verify_paired_qa_snapshot = actual.verify_paired_qa_snapshot
+    original_local = host.get_pr
+
+    def local_pr(*args):
+        result = original_local(*args)
+        if len(logs) == 2:
+            assert len(metadata) == 20
+            if change != "none":
+                _change_run_during_local_pr(ep, change)
+        return result
+
+    host.get_pr = local_pr
+    from foundry.review_packet import prepare_review_packet
+    from foundry.routing import RoutingConfigError
+    if change == "none":
+        prepare_review_packet(**packet_case.args, companion=companion)
+        packet = packet_case.args["output_dir"] / "companion-ci.json"
+        assert json.loads(packet.read_text())["observation"]["run_id"] == 20
+    else:
+        with pytest.raises(RoutingConfigError, match="companion QA snapshot changed"):
+            prepare_review_packet(**packet_case.args, companion=companion)
+        assert not packet_case.args["output_dir"].exists()
+    assert len(metadata) == 23 and len(logs) == 2  # 25 provider GETs, no third log read
+    assert metadata[-3:] == [
+        f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/actions/runs/20",
+        f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100",
+    ]
