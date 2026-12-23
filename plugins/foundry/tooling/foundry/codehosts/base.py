@@ -60,8 +60,9 @@ class CodeHost(ABC):
 
     def verify_paired_qa_snapshot(self, *, repo: str, pr_number: int, head: str,
                                   base: str, merge_sha: str, workflow_id: int,
-                                  run_id: int, run_attempt: int) -> dict:
-        """Revalidate the open PR and latest exact CI run after slower reads."""
+                                  run_id: int, run_attempt: int, job_id: int,
+                                  check_id: int, step_number: int) -> dict:
+        """Revalidate the open PR, run, job, check and QA step after slower reads."""
         raise NotImplementedError("paired QA snapshot verification unavailable")
 
     @abstractmethod

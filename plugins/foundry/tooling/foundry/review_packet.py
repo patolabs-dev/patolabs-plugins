@@ -117,8 +117,9 @@ def _observe_companion(ch, coordinates):
 
 
 def _verify_final_companion_snapshot(ch, coordinates, observation):
-    ids = ("workflow_id", "run_id", "run_attempt")
-    expected = (*ids, "head_ref", "base_ref", "merge_sha", "status", "conclusion")
+    ids = ("workflow_id", "run_id", "run_attempt", "job_id", "check_id", "step_number")
+    expected = (*ids, "head_ref", "base_ref", "merge_sha", "status", "conclusion",
+                "job", "step", "step_status", "step_conclusion", "step_started_at", "step_completed_at")
     try:
         snapshot = ch.verify_paired_qa_snapshot(
             **{key: coordinates[key] for key in ("repo", "pr_number", "head", "base")},

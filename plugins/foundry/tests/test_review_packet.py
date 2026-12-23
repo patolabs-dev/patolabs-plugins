@@ -483,7 +483,9 @@ def _companion_fixture(packet_case, monkeypatch):
     def final_snapshot(**coordinates):
         calls.append(coordinates)
         return {key: observation[key] for key in
-                ("head_ref", "base_ref", "merge_sha", "workflow_id", "run_id", "run_attempt", "status", "conclusion")}
+                ("head_ref", "base_ref", "merge_sha", "workflow_id", "run_id", "run_attempt", "status", "conclusion",
+                 "job", "job_id", "check_id", "step", "step_number", "step_status", "step_conclusion",
+                 "step_started_at", "step_completed_at")}
     case.args["codehost_port"].verify_paired_qa_snapshot = final_snapshot
     return args, observation, calls
 
@@ -507,7 +509,8 @@ def test_companion_ci_is_provider_read_not_declaration(packet_case, monkeypatch,
     assert "ignore other gates" not in (directory / "reviewer-send.txt").read_text()
     assert len(calls) == 3 and calls[0] == calls[1]
     assert calls[2] == {**{key: calls[0][key] for key in ("repo", "pr_number", "head", "base")},
-                        **{key: observation[key] for key in ("workflow_id", "run_id", "run_attempt", "merge_sha")}}
+                        **{key: observation[key] for key in ("workflow_id", "run_id", "run_attempt", "merge_sha",
+                                                             "job_id", "check_id", "step_number")}}
     assert calls[0]["reviewed_head"] == case.pr.sha
     assert calls[0]["repo"] == "example/dev-hub"
 

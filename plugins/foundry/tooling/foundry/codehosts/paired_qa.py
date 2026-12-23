@@ -399,7 +399,39 @@ def _validate_run(run, latest, *, repo, workflow_id, head, base, pr_number, pr):
     require(run.get("event") == "pull_request" and exact_association,
             "paired QA workflow is not an exact pull_request event")
 
-def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id, run_id, run_attempt):
+def _verified_job_check(host, *, repo, run, head, qa_step_number):
+    jobs_endpoint = (f"repos/{repo}/actions/runs/{run['id']}/attempts/"
+                     f"{run['run_attempt']}/jobs?per_page=100")
+    jobs = _one_page(_get(host, jobs_endpoint), "jobs")
+    matching = [job for job in jobs if job.get("name") == JOB]
+    require(len(matching) == 1, "paired QA expected job missing or ambiguous")
+    job = matching[0]
+    require(_posint(job.get("id")) and job.get("run_id") == run["id"]
+            and job.get("run_attempt") == run["run_attempt"]
+            and job.get("head_sha") == head and job.get("status") == "completed"
+            and job.get("conclusion") == "success",
+            "paired QA expected job not successful")
+    check_url = job.get("check_run_url")
+    match = (re.fullmatch(r"https://api\.github\.com/repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
+                          r"/check-runs/([1-9][0-9]*)", check_url)
+             if isinstance(check_url, str) else None)
+    require(match is not None and match.group(1).lower() == repo,
+            "paired QA invalid check identity")
+    check_id = match.group(2)
+    check = _get(host, f"repos/{repo}/check-runs/{check_id}")
+    require(check.get("id") == int(check_id) and check.get("name") == JOB
+            and check.get("head_sha") == head and check.get("status") == "completed"
+            and check.get("conclusion") == "success"
+            and check.get("app", {}).get("slug") == "github-actions"
+            and check.get("check_suite", {}).get("id") == run.get("check_suite_id")
+            and _posint(run.get("check_suite_id")),
+            "paired QA check identity or conclusion mismatch")
+    step, start, end, post_start = _verified_step(job, qa_step_number)
+    return job, int(check_id), step, start, end, post_start
+
+
+def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id, run_id, run_attempt,
+                    job_id, check_id, step_number):
     """Final short-lived metadata snapshot; no slow job-log/content reads.
 
     Bracket the merge/Actions metadata reads with exact open PR coordinates.
@@ -407,15 +439,21 @@ def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id
     observed job evidence, even if PR refs are fixed. The final provider read
     detects companion PR drift during those metadata reads.
     """
-    require(all(_posint(identifier) for identifier in (workflow_id, run_id, run_attempt)),
+    require(all(_posint(identifier) for identifier in (workflow_id, run_id, run_attempt, job_id, check_id, step_number)),
             "paired QA invalid snapshot coordinates")
     pr = _verified_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
     require(pr["merge_commit_sha"] == merge_sha, "paired QA merge identity changed before publication")
     _verify_merge_commit(host, repo=repo, merge_sha=merge_sha, base=base, head=head)
     run = _get(host, f"repos/{repo}/actions/runs/{run_id}")
+    require(run.get("id") == run_id and run.get("run_attempt") == run_attempt,
+            "paired QA run detail changed before publication")
+    job, observed_check, step, _, _, _ = _verified_job_check(
+        host, repo=repo, run=run, head=head, qa_step_number=step_number,
+    )
+    require(job["id"] == job_id and observed_check == check_id,
+            "paired QA job or check changed before publication")
     latest = _latest_run(host, repo=repo, workflow_id=workflow_id, head=head)
-    require(run.get("id") == run_id and run.get("run_attempt") == run_attempt
-            and latest.get("id") == run_id and latest.get("run_attempt") == run_attempt,
+    require(latest.get("id") == run_id and latest.get("run_attempt") == run_attempt,
             "paired QA latest run changed before publication")
     _validate_run(run, latest, repo=repo, workflow_id=workflow_id, head=head,
                   base=base, pr_number=pr_number, pr=pr)
@@ -425,7 +463,8 @@ def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id
     return {
         **final_refs,
         "workflow_id": workflow_id, "run_id": run_id, "run_attempt": run_attempt,
-        "status": "completed", "conclusion": "success",
+        "job": JOB, "job_id": job_id, "check_id": check_id,
+        "status": "completed", "conclusion": "success", **step,
     }
 
 
@@ -467,33 +506,9 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
     run = _get(host, f"repos/{repo}/actions/runs/{latest['id']}")
     _validate_run(run, latest, repo=repo, workflow_id=workflow_id, head=head,
                   base=base, pr_number=pr_number, pr=pr)
-    jobs_endpoint = (f"repos/{repo}/actions/runs/{run['id']}/attempts/"
-                     f"{run['run_attempt']}/jobs?per_page=100")
-    jobs = _one_page(_get(host, jobs_endpoint), "jobs")
-    matching = [job for job in jobs if job.get("name") == JOB]
-    require(len(matching) == 1, "paired QA expected job missing or ambiguous")
-    job = matching[0]
-    require(_posint(job.get("id")) and job.get("run_id") == run["id"]
-            and job.get("run_attempt") == run["run_attempt"]
-            and job.get("head_sha") == head and job.get("status") == "completed"
-            and job.get("conclusion") == "success",
-            "paired QA expected job not successful")
-    check_url = job.get("check_run_url")
-    match = (re.fullmatch(r"https://api\.github\.com/repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
-                          r"/check-runs/([1-9][0-9]*)", check_url)
-             if isinstance(check_url, str) else None)
-    require(match is not None and match.group(1).lower() == repo,
-            "paired QA invalid check identity")
-    check_id = match.group(2)
-    check = _get(host, f"repos/{repo}/check-runs/{check_id}")
-    require(check.get("id") == int(check_id) and check.get("name") == JOB
-            and check.get("head_sha") == head and check.get("status") == "completed"
-            and check.get("conclusion") == "success"
-            and check.get("app", {}).get("slug") == "github-actions"
-            and check.get("check_suite", {}).get("id") == run.get("check_suite_id")
-            and _posint(run.get("check_suite_id")),
-            "paired QA check identity or conclusion mismatch")
-    step, start, end, post_start = _verified_step(job, qa_step_number)
+    job, check_id, step, start, end, post_start = _verified_job_check(
+        host, repo=repo, run=run, head=head, qa_step_number=qa_step_number,
+    )
     modes = _verify_markers(host._paired_qa_job_log(repo, job["id"]), head, reviewed_head,
                             start=start, end=end, post_start=post_start)
     # The log read can be slow. Reject a rerun / newer run that appeared during it,

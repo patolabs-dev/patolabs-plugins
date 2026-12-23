@@ -407,10 +407,12 @@ from test_review_packet import packet_case, _companion_fixture  # noqa: E402, F4
     (change, None, None) for change in (
         "none", "new_pending", "new_failure", "new_success",
         "rerun_pending", "rerun_failure", "rerun_success", "detail_red", "listing_red",
+        "check_deleted", "check_red", "check_wrong_id", "check_wrong_app", "check_wrong_suite",
+        "job_deleted", "job_red", "job_wrong_id", "job_wrong_attempt", "step_red", "step_time",
     )
 ] + [
     ("companion_pr", read, field)
-    for read in ("merge", "run", "listing")
+    for read in ("merge", "run", "jobs", "check", "listing")
     for field in ("head", "base", "head_ref", "base_ref", "merge", "state")
 ])
 def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
@@ -440,7 +442,31 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         result = original_local(*args)
         if len(logs) == 2:
             assert len(metadata) == 30
-            if change not in {"none", "companion_pr"}:
+            check_key = f"repos/{REPO}/check-runs/40"
+            jobs = ep[f"repos/{REPO}/actions/runs/20/attempts/1/jobs?per_page=100"]
+            if change == "check_deleted":
+                del ep[check_key]
+            elif change == "check_red":
+                ep[check_key]["conclusion"] = "failure"
+            elif change == "check_wrong_id":
+                ep[check_key]["id"] = 99
+            elif change == "check_wrong_app":
+                ep[check_key]["app"]["slug"] = "other"
+            elif change == "check_wrong_suite":
+                ep[check_key]["check_suite"]["id"] = 99
+            elif change == "job_deleted":
+                jobs.update(total_count=0, jobs=[])
+            elif change == "job_red":
+                jobs["jobs"][0]["conclusion"] = "failure"
+            elif change == "job_wrong_id":
+                jobs["jobs"][0]["id"] = 99
+            elif change == "job_wrong_attempt":
+                jobs["jobs"][0]["run_attempt"] = 2
+            elif change == "step_red":
+                jobs["jobs"][0]["steps"][8]["conclusion"] = "failure"
+            elif change == "step_time":
+                jobs["jobs"][0]["steps"][8]["completed_at"] = "2026-12-23T08:18:02Z"
+            elif change not in {"none", "companion_pr"}:
                 _change_run_during_local_pr(ep, change)
         return result
 
@@ -448,16 +474,18 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
     final_reads = [
         f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/git/commits/{MERGE}",
         f"repos/{REPO}/actions/runs/20",
+        f"repos/{REPO}/actions/runs/20/attempts/1/jobs?per_page=100",
+        f"repos/{REPO}/check-runs/40",
         f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100",
         f"repos/{REPO}/pulls/{PR}",
     ]
     if change == "companion_pr":
         original_transport = actual._gh
-        target_call = {"merge": 32, "run": 33, "listing": 34}[drift_read]
+        target_call = {"merge": 32, "run": 33, "jobs": 34, "check": 35, "listing": 36}[drift_read]
 
         def drift_transport(command, endpoint):
             # Return the old exact immutable merge/run evidence before mutating
-            # the current PR, during each of the three enclosed final GETs.
+            # the current PR, during each of the five enclosed final GETs.
             response = original_transport(command, endpoint)
             if len(metadata) == target_call:
                 assert endpoint == final_reads[target_call - 31]
@@ -484,9 +512,16 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         with pytest.raises(RoutingConfigError, match="companion QA snapshot changed"):
             prepare_review_packet(**packet_case.args, companion=companion)
         assert not packet_case.args["output_dir"].exists()
-    # 37 provider GETs on success / PR drift, no third job log. Earlier
-    # run-validation failures stop before the final companion PR read.
-    count = 5 if change in {"none", "companion_pr"} else 4
+    # Up to 39 provider GETs, no third job log. A failing read may stop
+    # earlier, but only the exact ordered final metadata prefix is allowed.
+    counts = {
+        "none": 7, "companion_pr": 7, "step_time": 7,
+        "rerun_pending": 3, "rerun_failure": 3, "rerun_success": 3,
+        "job_deleted": 4, "job_red": 4, "job_wrong_attempt": 4,
+        "check_deleted": 5, "check_red": 5, "check_wrong_id": 5,
+        "check_wrong_app": 5, "check_wrong_suite": 5, "job_wrong_id": 5, "step_red": 5,
+    }
+    count = counts.get(change, 6)
     assert len(metadata) == 30 + count and len(logs) == 2
     assert metadata[-count:] == final_reads[:count]
 
@@ -544,7 +579,7 @@ def test_final_snapshot_rejects_merge_identity_drift(provider, failure):
     with pytest.raises(PairedQAError):
         host.verify_paired_qa_snapshot(
             **{key: args[key] for key in ("repo", "pr_number", "head", "base")},
-            **{key: evidence[key] for key in ("merge_sha", "workflow_id", "run_id", "run_attempt")},
+            **{key: evidence[key] for key in ("merge_sha", "workflow_id", "run_id", "run_attempt", "job_id", "check_id", "step_number")},
         )
 
 
