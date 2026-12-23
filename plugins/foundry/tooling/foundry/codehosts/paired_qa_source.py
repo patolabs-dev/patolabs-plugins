@@ -279,6 +279,10 @@ def _entry(items):
 
 
 def _dispatch(items):
+    # The sole dispatch call must resolve to the native named import, not an
+    # aliased, shadowed, reassigned or repository-local spawn implementation.
+    _top_at(items, 'import{spawn}from"node:child_process";')
+    _require(items.count("spawn") == 2)
     target = _body(items, "export function vpsCiTarget(environment:NodeJS.ProcessEnv):VpsCiTarget{")
     _top_at(target, "const job=environment.GITHUB_JOB;")
     _locate(target, "job:job as keyof typeof JOBS")

@@ -402,9 +402,10 @@ def _validate_run(run, latest, *, repo, workflow_id, head, base, pr_number, pr):
 def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id, run_id, run_attempt):
     """Final short-lived metadata snapshot; no slow job-log/content reads.
 
-    Check PR coordinates, the expected run detail, then the latest exact workflow
-    list as the final provider read. A new/rerun pending, red, or successful run
-    invalidates the previously observed job evidence, even if PR refs are fixed.
+    Bracket the merge/Actions metadata reads with exact open PR coordinates.
+    A new/rerun pending, red, or successful run invalidates the previously
+    observed job evidence, even if PR refs are fixed. The final provider read
+    detects companion PR drift during those metadata reads.
     """
     require(all(_posint(identifier) for identifier in (workflow_id, run_id, run_attempt)),
             "paired QA invalid snapshot coordinates")
@@ -418,8 +419,11 @@ def verify_snapshot(host, *, repo, pr_number, head, base, merge_sha, workflow_id
             "paired QA latest run changed before publication")
     _validate_run(run, latest, repo=repo, workflow_id=workflow_id, head=head,
                   base=base, pr_number=pr_number, pr=pr)
+    refs = {"head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"], "merge_sha": merge_sha}
+    final_refs = verify_pr(host, repo=repo, pr_number=pr_number, head=head, base=base)
+    require(final_refs == refs, "paired QA companion PR changed during final snapshot")
     return {
-        "head_ref": pr["head"]["ref"], "base_ref": pr["base"]["ref"], "merge_sha": merge_sha,
+        **final_refs,
         "workflow_id": workflow_id, "run_id": run_id, "run_attempt": run_attempt,
         "status": "completed", "conclusion": "success",
     }

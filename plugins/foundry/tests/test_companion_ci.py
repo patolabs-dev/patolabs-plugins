@@ -403,11 +403,18 @@ def _change_run_during_local_pr(ep, change):
 from test_review_packet import packet_case, _companion_fixture  # noqa: E402, F401
 
 
-@pytest.mark.parametrize("change", ["none", "new_pending", "new_failure", "new_success",
-                                  "rerun_pending", "rerun_failure", "rerun_success",
-                                  "detail_red", "listing_red"])
+@pytest.mark.parametrize("change,drift_read,drift_field", [
+    (change, None, None) for change in (
+        "none", "new_pending", "new_failure", "new_success",
+        "rerun_pending", "rerun_failure", "rerun_success", "detail_red", "listing_red",
+    )
+] + [
+    ("companion_pr", read, field)
+    for read in ("merge", "run", "listing")
+    for field in ("head", "base", "head_ref", "base_ref", "merge", "state")
+])
 def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
-    packet_case, provider, monkeypatch, change,  # noqa: F811
+    packet_case, provider, monkeypatch, change, drift_read, drift_field,  # noqa: F811
 ):
     actual, ep, _, metadata = provider
     companion, _, _ = _companion_fixture(packet_case, monkeypatch)
@@ -433,11 +440,40 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         result = original_local(*args)
         if len(logs) == 2:
             assert len(metadata) == 30
-            if change != "none":
+            if change not in {"none", "companion_pr"}:
                 _change_run_during_local_pr(ep, change)
         return result
 
     host.get_pr = local_pr
+    final_reads = [
+        f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/git/commits/{MERGE}",
+        f"repos/{REPO}/actions/runs/20",
+        f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100",
+        f"repos/{REPO}/pulls/{PR}",
+    ]
+    if change == "companion_pr":
+        original_transport = actual._gh
+        target_call = {"merge": 32, "run": 33, "listing": 34}[drift_read]
+
+        def drift_transport(command, endpoint):
+            # Return the old exact immutable merge/run evidence before mutating
+            # the current PR, during each of the three enclosed final GETs.
+            response = original_transport(command, endpoint)
+            if len(metadata) == target_call:
+                assert endpoint == final_reads[target_call - 31]
+                pr = ep[final_reads[0]]
+                if drift_field in {"head", "base"}:
+                    pr[drift_field]["sha"] = "d" * 40
+                elif drift_field in {"head_ref", "base_ref"}:
+                    pr[drift_field.split("_")[0]]["ref"] = "changed"
+                elif drift_field == "merge":
+                    pr["merge_commit_sha"] = "d" * 40
+                else:
+                    pr["state"] = "closed"
+            return response
+
+        actual._gh = drift_transport
+
     from foundry.review_packet import prepare_review_packet
     from foundry.routing import RoutingConfigError
     if change == "none":
@@ -448,12 +484,11 @@ def test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read(
         with pytest.raises(RoutingConfigError, match="companion QA snapshot changed"):
             prepare_review_packet(**packet_case.args, companion=companion)
         assert not packet_case.args["output_dir"].exists()
-    assert len(metadata) == 34 and len(logs) == 2  # 36 provider GETs, no third log read
-    assert metadata[-4:] == [
-        f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/git/commits/{MERGE}",
-        f"repos/{REPO}/actions/runs/20",
-        f"repos/{REPO}/actions/workflows/10/runs?head_sha={HEAD}&per_page=100",
-    ]
+    # 37 provider GETs on success / PR drift, no third job log. Earlier
+    # run-validation failures stop before the final companion PR read.
+    count = 5 if change in {"none", "companion_pr"} else 4
+    assert len(metadata) == 30 + count and len(logs) == 2
+    assert metadata[-count:] == final_reads[:count]
 
 
 @pytest.mark.parametrize("failure", [

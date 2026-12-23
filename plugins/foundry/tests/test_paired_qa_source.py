@@ -45,6 +45,7 @@ export async function runTrackerCi(environment=process.env):Promise<void>{
 if(process.argv[1]?.endsWith("run-tracker-ci.ts")){runTrackerCi().catch(()=>{});}
 """
     dispatch = """
+import {spawn} from "node:child_process";
 export function vpsCiTarget(environment:NodeJS.ProcessEnv):VpsCiTarget{
  const job=environment.GITHUB_JOB;
  return {job:job as keyof typeof JOBS};
@@ -252,5 +253,35 @@ def test_args_declaration_cannot_add_side_effectful_comma_binding():
     path = protocol.RUNNER_PATHS[1]
     anchor = b':["pnpm","other"];'
     sources[path] = sources[path].replace(anchor, b':["pnpm","other"], sideEffect=changeCheckout();', 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+@pytest.mark.parametrize("replacement", [
+    b'',
+    b'import {spawn} from "./fake";',
+    b'import {fake as spawn} from "node:child_process";',
+    b'import {spawn as spawn} from "node:child_process";',
+    b'const spawn = () => ({});',
+    b'import {spawn} from "node:child_process";\nspawn = fake;',
+    b'import {spawn} from "node:child_process";\nfunction spawn() {}',
+    b'import * as spawn from "node:child_process";',
+])
+def test_dispatch_spawn_requires_unique_native_named_import(replacement):
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[1]
+    anchor = b'import {spawn} from "node:child_process";'
+    assert anchor in sources[path]
+    sources[path] = sources[path].replace(anchor, replacement, 1)
+    with pytest.raises(ValueError):
+        protocol.verify_sources(sources)
+
+
+def test_dispatch_spawn_cannot_be_shadowed_in_local_scope():
+    sources = synthetic_sources()
+    path = protocol.RUNNER_PATHS[1]
+    anchor = b'const args=target.job'
+    assert anchor in sources[path]
+    sources[path] = sources[path].replace(anchor, b'const spawn=fake; ' + anchor, 1)
     with pytest.raises(ValueError):
         protocol.verify_sources(sources)
