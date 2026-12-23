@@ -4,7 +4,7 @@
 
 ## Scope
 
-- **PLP-413:** [targeted command wake](devhub-command-worker.md#réveiller-une-seule-commande-après-recette), including the exact command and approval receipt conditions for `--resume-command`.
+- **PLP-413:** [targeted command wake](devhub-command-worker.md#réveiller-une-seule-commande-après-recette), including the exact command and approval receipt conditions for `--resume-command`, and the [opt-in nominative DevHub recipe capability](devhub-command-worker.md#recette-devhub-nominative-opt-in) (not enabled by this release).
 - **PLP-414:** [proposal-only Codex fixture qualification](qualification/plp-414-codex-campaign.md). This is an offline classifier, not an activated executor or a live host qualification.
 - **PLP-415:** [native delivery evidence evaluator](delivery-contract.md#native-delivery-evidence-evaluator), including its limits on collection, persistence and tracker state. It is not a deployment mechanism.
 - **PLP-435:** [technical reviewer rearm](model-routing.md#technical-reviewer-rearm-after-a-deterministic-escalation-plp-435) and [optional exact paired QA observation](review-packet.md#optional-exact-paired-qa-observation-plp-435), with their authority boundaries. The rearm does not itself constitute approval to merge or activate a provider.

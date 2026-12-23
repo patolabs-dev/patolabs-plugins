@@ -4,10 +4,10 @@
   "releases": {
     "2.16.0": {
       "date": "2026-12-23",
-      "changelog_sha256": "5ce7fe28b41317df49c06becf9bb522605883e5bd7cc98b6dd17fa2416892940",
+      "changelog_sha256": "60246674c20e7d036e0b62bfc97cabac1b81305f895c60684247d8f37b37f8c7",
       "documents": {
-        "docs/migration-2.16.0.md": "a94e27bcda8f7e39bb593a0b1ba1ce85e69270841fd9fef16aaf5c11e0f7ef3c",
-        "docs/release-2.16.0.md": "32898df083fe9f61d4b5325a2fcce6a1e0fdf669cf087f9f3e12a6856d147455"
+        "docs/migration-2.16.0.md": "a1ad2bd36fababd1a7e183622652ebcc2a4cbb193f8754f5660772ac7a9422ae",
+        "docs/release-2.16.0.md": "029c0ea84c27493628c2333b82cb192b18728ae205423b7e482f1d3bc89c0edf"
       }
     },
     "2.15.1": {
