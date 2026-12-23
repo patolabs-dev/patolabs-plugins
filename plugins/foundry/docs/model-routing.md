@@ -1693,7 +1693,7 @@ The short aliases are not affected.
 
 ### Claude Sonnet 5.6 and Opus 5.6 explicit pins (PLP-440)
 
-`routing_facades.py::_CLAUDE_MODEL_DECLARATION` maps `sonnet-5.6` and `opus-5.6` to the exact full IDs `claude-sonnet-5-6` and `claude-opus-5-6`. `CLAUDE_SHIPPED_PINS` includes both; the generated frontmatter and its drift test retain the same capabilities and effort levels. `telemetry.py::KNOWN_MODELS` recognizes both canonical names. Default mappings in `routing.py` and `CLAUDE_CACHE_TTL_1H_PINS` are unchanged. Static resolution is not native execution evidence; no default route promotion is implied.
+`routing_facades.py::_CLAUDE_MODEL_DECLARATION` maps `sonnet-5.6` and `opus-5.6` to the exact full IDs `claude-sonnet-5-6` and `claude-opus-5-6`. `CLAUDE_SHIPPED_PINS` includes both; the generated frontmatter and its drift test retain the same capabilities and effort levels. `telemetry.py::KNOWN_MODELS` recognizes both canonical names. Default mappings in `routing.py` and `CLAUDE_CACHE_TTL_1H_PINS` are unchanged. Static resolution is not native execution evidence; no default route promotion is implied. The [bounded native smoke](qualification/plp-440-native-smoke.md) records two exact coordinates on Claude Code 2.1.353 (Opus 5.6/high readonly and Sonnet 5.6/medium worker); it is not a comparative benchmark or a review proof.
 
 ### PAT-198 native qualification of the eight PAT-17 rollback lines
 
