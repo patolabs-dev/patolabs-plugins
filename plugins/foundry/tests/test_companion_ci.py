@@ -8,12 +8,20 @@ import pytest
 
 from foundry.codehosts.github import GitHubCodeHost
 from foundry.codehosts.paired_qa import (
-    JOB, PIN, WORKFLOW, PairedQAError, _verify_markers,
+    JOB, PIN, QA_COMMANDS, QA_STEP, WORKFLOW, PairedQAError, _second, _verify_markers,
 )
 
 REPO, PEER = "example/dev-hub", "example/foundry"
 HEAD, BASE, REVIEWED, MERGE = "a" * 40, "b" * 40, "c" * 40, "9" * 40
 PR = 195
+START = "2026-12-23T08:18:00Z"
+END = "2026-12-23T08:18:03Z"
+BOUNDS = dict(start=_second(START), end=_second(END), post_start=_second(END))
+
+
+def step(number, name, start, end):
+    return {"number": number, "name": name, "status": "completed", "conclusion": "success",
+            "started_at": start, "completed_at": end}
 
 
 def blob(path, data):
@@ -38,7 +46,15 @@ def provider():
            "check_suite_id": 90}
     job = {"id": 30, "run_id": 20, "run_attempt": 1, "head_sha": HEAD, "name": JOB,
            "status": "completed", "conclusion": "success",
-           "check_run_url": f"https://api.github.com/repos/{REPO}/check-runs/40"}
+           "check_run_url": f"https://api.github.com/repos/{REPO}/check-runs/40",
+           "steps": [
+               step(1, "Set up job", "2026-12-23T08:17:50Z", "2026-12-23T08:17:51Z"),
+               step(2, "Run actions/checkout@v4", "2026-12-23T08:17:51Z", "2026-12-23T08:17:54Z"),
+               step(3, "Read pin", "2026-12-23T08:17:54Z", "2026-12-23T08:17:55Z"),
+               step(4, "Run actions/checkout@v4", "2026-12-23T08:17:55Z", START),
+               step(5, QA_STEP, START, END),
+               step(11, "Post Run actions/checkout@v4", END, "2026-12-23T08:18:04Z"),
+           ]}
     check = {"id": 40, "name": JOB, "head_sha": HEAD, "status": "completed",
              "conclusion": "success", "app": {"slug": "github-actions"},
              "check_suite": {"id": 90}}
@@ -90,8 +106,14 @@ def provider():
         return json.dumps(endpoints[endpoint])
     host._gh = gh
     host._paired_qa_job_log = lambda repo, jobid: (
-        (f"secret raw text\n2026-12-23T08:18:00.123Z QA_PAIR_VERIFIED mode=shared devhub={HEAD} foundry={REVIEWED}\n"
-         f"2026-12-23T08:18:03Z QA_PAIR_VERIFIED mode=distinct devhub={HEAD} foundry={REVIEWED}\n").encode()
+        b"secret raw text\n"
+        b"2026-12-23T08:18:00.0100000Z ##[group]Run " + QA_COMMANDS[0] + b"\n"
+        b"2026-12-23T08:18:00.0110000Z \x1b[36;1m" + QA_COMMANDS[0] + b"\x1b[0m\n"
+        b"2026-12-23T08:18:00.0120000Z \x1b[36;1m" + QA_COMMANDS[1] + b"\x1b[0m\n"
+        b"2026-12-23T08:18:00.0130000Z ##[endgroup]\n"
+        + (f"2026-12-23T08:18:00.1234008Z QA_PAIR_VERIFIED mode=shared devhub={HEAD} foundry={REVIEWED}\n"
+           f"2026-12-23T08:18:03.7043169Z QA_PAIR_VERIFIED mode=distinct devhub={HEAD} foundry={REVIEWED}\n").encode()
+        + b"2026-12-23T08:18:03.7341102Z Post job cleanup.\n"
     )
     args = {"repo": REPO, "pr_number": PR, "head": HEAD, "base": BASE,
             "reviewed_repo": PEER, "reviewed_head": REVIEWED}
@@ -103,6 +125,9 @@ def test_exact_provider_result(provider):
     evidence = host.observe_paired_qa(**args)
     assert evidence["head"] == HEAD and evidence["reviewed_head"] == REVIEWED
     assert evidence["verified_modes"] == ["shared", "distinct"]
+    assert evidence["step"] == QA_STEP and evidence["step_number"] == 5
+    assert evidence["step_status"] == "completed" and evidence["step_conclusion"] == "success"
+    assert evidence["step_started_at"] == START and evidence["step_completed_at"] == END
     assert evidence["workflow_id"] == 10 and evidence["run_id"] == 20
     assert evidence["job_id"] == 30 and evidence["check_id"] == 40
     assert "secret" not in json.dumps(evidence)
@@ -198,15 +223,15 @@ def test_fail_closed(provider, failure):
 def test_partial_or_malformed_markers_are_not_an_observation():
     for log in (b"", b"QA_PAIR_VERIFIED mode=unknown", b"secret\n"):
         with pytest.raises(PairedQAError):
-            _verify_markers(log, HEAD, REVIEWED)
+            _verify_markers(log, HEAD, REVIEWED, **BOUNDS)
 
 
 def test_terminal_controls_are_never_part_of_a_verified_marker(provider):
     host, _, _, _ = provider
     good = host._paired_qa_job_log(REPO, 30)
-    assert _verify_markers(b"\x1b[32munrelated\x1b[0m\n" + good, HEAD, REVIEWED) == ["shared", "distinct"]
+    assert _verify_markers(b"\x1b[32munrelated\x1b[0m\n" + good, HEAD, REVIEWED, **BOUNDS) == ["shared", "distinct"]
     with pytest.raises(PairedQAError):
-        _verify_markers(good.replace(b"mode=shared", b"mode=shared\x1b[0m"), HEAD, REVIEWED)
+        _verify_markers(good.replace(b"mode=shared", b"mode=shared\x1b[0m"), HEAD, REVIEWED, **BOUNDS)
 
 
 def test_provider_preserves_repo_case_in_check_url(provider):
@@ -443,3 +468,106 @@ def test_final_snapshot_rejects_merge_identity_drift(provider, failure):
             **{key: args[key] for key in ("repo", "pr_number", "head", "base")},
             **{key: evidence[key] for key in ("merge_sha", "workflow_id", "run_id", "run_attempt")},
         )
+
+
+@pytest.mark.parametrize("failure", [
+    "missing_steps", "wrong_name", "wrong_number", "duplicate_name", "duplicate_number",
+    "missing_prior_step", "failed_qa", "skipped_qa", "queued_qa", "missing_start", "invalid_end", "reverse_interval",
+    "failed_previous", "overlapping_previous", "missing_post", "wrong_post", "overlapping_post",
+])
+def test_named_successful_rest_step_is_required(provider, failure):
+    host, ep, args, _ = provider
+    job = ep[f"repos/{REPO}/actions/runs/20/attempts/1/jobs?per_page=100"]["jobs"][0]
+    steps = job["steps"]
+    qa = steps[4]
+    if failure == "missing_steps":
+        del job["steps"]
+    elif failure == "wrong_name":
+        qa["name"] = "Generic success"
+    elif failure == "wrong_number":
+        qa["number"] = 9
+        steps[5]["number"] = 10
+    elif failure == "duplicate_name":
+        steps[3]["name"] = QA_STEP
+    elif failure == "duplicate_number":
+        steps[3]["number"] = qa["number"]
+    elif failure == "missing_prior_step":
+        steps.pop(2)
+    elif failure in {"failed_qa", "skipped_qa"}:
+        qa["conclusion"] = "failure" if failure == "failed_qa" else "skipped"
+    elif failure == "queued_qa":
+        qa["status"] = "queued"
+        qa["conclusion"] = None
+    elif failure == "missing_start":
+        qa["started_at"] = None
+    elif failure == "invalid_end":
+        qa["completed_at"] = "2026-13-99T99:99:99Z"
+    elif failure == "reverse_interval":
+        qa["completed_at"] = "2026-12-23T08:17:59Z"
+    elif failure == "failed_previous":
+        steps[3]["conclusion"] = "failure"
+    elif failure == "overlapping_previous":
+        steps[3]["completed_at"] = "2026-12-23T08:18:01Z"
+    elif failure == "missing_post":
+        steps.pop()
+    elif failure == "wrong_post":
+        steps[5]["name"] = "Another shell"
+    elif failure == "overlapping_post":
+        steps[5]["started_at"] = "2026-12-23T08:18:02Z"
+    # The job itself still reports success and its full log has valid markers.
+    with pytest.raises(PairedQAError):
+        host.observe_paired_qa(**args)
+
+
+@pytest.mark.parametrize("failure", [
+    "no_group", "wrong_heading", "duplicate_group", "missing_shared_command",
+    "missing_distinct_command", "wrong_group_time", "missing_endgroup", "no_post",
+    "wrong_post_time", "before_preamble", "after_post_same_second", "early_timestamp",
+    "late_timestamp", "fraction_after_boundary", "intervening_step", "intervening_group",
+    "untimestamped_command", "untimestamped_marker",
+])
+def test_markers_are_bound_to_actual_qa_runner_step(provider, failure):
+    host, _, args, _ = provider
+    original = host._paired_qa_job_log(REPO, 30)
+    lines = original.splitlines(keepends=True)
+    # lines: unrelated, group, shared command, distinct command, endgroup,
+    # shared marker, distinct marker, post cleanup boundary.
+    if failure == "no_group":
+        del lines[1]
+    elif failure == "wrong_heading":
+        lines[1] = lines[1].replace(QA_COMMANDS[0], b"echo success")
+    elif failure == "duplicate_group":
+        lines.insert(1, lines[1])
+    elif failure == "missing_shared_command":
+        del lines[2]
+    elif failure == "missing_distinct_command":
+        del lines[3]
+    elif failure == "wrong_group_time":
+        lines[1] = lines[1].replace(b"T08:18:00.", b"T08:17:59.")
+    elif failure == "missing_endgroup":
+        del lines[4]
+    elif failure == "no_post":
+        del lines[7]
+    elif failure == "wrong_post_time":
+        lines[7] = lines[7].replace(b"T08:18:03.", b"T08:18:04.")
+    elif failure == "before_preamble":
+        lines.insert(1, lines.pop(5))
+    elif failure == "after_post_same_second":
+        lines.append(lines.pop(6))
+    elif failure == "early_timestamp":
+        lines[5] = lines[5].replace(b"T08:18:00.", b"T08:17:59.")
+    elif failure == "late_timestamp":
+        lines[6] = lines[6].replace(b"T08:18:03.", b"T08:18:04.")
+    elif failure == "fraction_after_boundary":
+        lines[6] = lines[6].replace(b".7043169Z", b".8000000Z")
+    elif failure == "intervening_step":
+        lines.insert(6, b"2026-12-23T08:18:02.0000000Z ##[group]Run other-step\n")
+    elif failure == "intervening_group":
+        lines.insert(6, b"2026-12-23T08:18:02.0000000Z ##[endgroup]\n")
+    elif failure == "untimestamped_command":
+        lines[2] = lines[2].split(b" ", 1)[1]
+    else:
+        lines[6] = lines[6].split(b" ", 1)[1]
+    host._paired_qa_job_log = lambda *_a: b"".join(lines)
+    with pytest.raises(PairedQAError):
+        host.observe_paired_qa(**args)

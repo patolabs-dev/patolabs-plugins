@@ -69,7 +69,7 @@ def _companion_coordinates(companion, *, tr, repo, reviewed_head):
 
 def _observe_companion(ch, coordinates):
     """Read the fixed provider port and export only its normalized observation."""
-    from foundry.codehosts.paired_qa import JOB, MODES, PIN, WORKFLOW
+    from foundry.codehosts.paired_qa import JOB, MODES, PIN, QA_STEP, WORKFLOW
     try:
         observation = ch.observe_paired_qa(**coordinates)
     except (Exception, SystemExit):
@@ -82,18 +82,24 @@ def _observe_companion(ch, coordinates):
         "reviewed_repository": "github.com/" + coordinates["reviewed_repo"],
         "reviewed_head": coordinates["reviewed_head"], "pin_path": PIN,
         "workflow_path": WORKFLOW, "job": JOB, "status": "completed",
-        "conclusion": "success", "verified_modes": list(MODES),
+        "conclusion": "success", "step": QA_STEP, "step_status": "completed",
+        "step_conclusion": "success", "verified_modes": list(MODES),
     }
-    identifiers = ("workflow_id", "run_id", "run_attempt", "job_id", "check_id")
+    identifiers = ("workflow_id", "run_id", "run_attempt", "job_id", "check_id", "step_number")
     digests = ("pin_sha256", "workflow_sha256")
     refs = ("head_ref", "base_ref")
+    times = ("step_started_at", "step_completed_at")
     if (not isinstance(observation, dict)
-            or set(observation) != set(expected) | set(identifiers) | set(digests) | set(refs) | {"merge_sha"}
+            or set(observation) != set(expected) | set(identifiers) | set(digests) | set(refs) | set(times) | {"merge_sha"}
             or not isinstance(observation.get("merge_sha"), str)
             or not re.fullmatch(r"[0-9a-f]{40}", observation["merge_sha"])
             or observation["merge_sha"] in {coordinates["head"], coordinates["base"]}
             or any(observation.get(key) != value for key, value in expected.items())
             or any(type(observation.get(key)) is not int or observation[key] < 1 for key in identifiers)
+            or any(not isinstance(observation.get(key), str)
+                   or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", observation[key])
+                   for key in times)
+            or observation["step_started_at"] > observation["step_completed_at"]
             or any(not isinstance(observation.get(key), str)
                    or not re.fullmatch(r"[0-9a-f]{64}", observation[key]) for key in digests)
             or any(not isinstance(observation.get(key), str) or not observation[key]

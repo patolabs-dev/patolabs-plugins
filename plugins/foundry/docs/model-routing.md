@@ -1768,16 +1768,23 @@ match its exact native receipt and technical generation. No new credit, route
 provider override, implementation permission, campaign restart or merge authority
 is created (`routing.py::validate_escalated_rearm`, `escalation.py::claim_fresh_reviewer_authorization`).
 
-**Crash-safe reservation.** Before the Git claim port may publish anything, the issue
-lock commits the single rearm audit as `claim_intent.state=reserved`, with old proof/receipt,
-new diff and exact repository/root/base/HEAD plus SHA-256 attempt token digest; the raw
-attempt token is never stored. `_atomic_claim_state` writes a private temporary file,
-fsyncs it, atomically replaces the state and fsyncs its directory. The second locked phase
-rechecks the prior proof and current receipt counters, uses only the identical reservation,
-and transitions it to `committed` only after observing the exact Git publication and
-generation. Neither a different diff nor attempt may consume the reserved slot. A failure
-before reservation leaves no claim; a failure after reservation but before claim permits
-only normal retry with the original token; an interrupted Git publication while `reserved`
+**Crash-safe reservation and Git CAS.** Before consuming the single rearm slot, the
+native Git ledger lock checks that the exact target diff has **no existing marker** (even
+an active/completed marker from the same attempt or a recovered generation), and verifies
+its immutable HEAD/diff. A preoccupied target is refused without writing any rearm intent;
+while no intent exists, a different eligible correction can still be considered. For a
+free target, under the established issue→Git lock order, `claim_git.before_reserved_publication`
+commits the single audit as `claim_intent.state=reserved` with old proof/receipt, new diff,
+repository/root/base/HEAD and SHA-256 attempt token digest (never the raw token).
+`_atomic_claim_state` writes a private temporary file, fsyncs it, atomically replaces the
+state and fsyncs its directory. The same Git lock spans the absence check, durable
+reservation, renewed HEAD/diff check and actual claim publication, so a competing writer
+cannot enter the normal gap. The issue lock finalizes `committed` only after observing the
+exact publication/generation. Once the durable intent exists, even a later foreign marker,
+HEAD drift or ambiguous interruption never releases it: another eligible diff is not
+admitted and technical closure remains refused. Only the exact original attempt may resume,
+with the prior proof/current counters revalidated. If no Git marker was published yet,
+retry normally with the original token. An interrupted Git publication while `reserved`
 requires the exact token and `--replay-interrupted`. After `committed`, a normal duplicate
 still returns only a capability-free verdict. If stdout was lost after final commitment,
 the explicit replay with the exact original token/diff/HEAD/root/base reconstructs the
@@ -1795,7 +1802,8 @@ Sources:
 `escalation.py::_atomic_claim_state`, `claim_fresh_reviewer_authorization`,
 `_valid_escalated_claim_intent`, `complete_technical_remediation`;
 `routing.py::claim_git`, `reserved_git_claim`, `reserved_active_git_claim`;
-`routing_facades.py::codex_review_plan`. The crash-injection, concurrent exact claim,
+`routing_facades.py::codex_review_plan`. The preoccupied active/completed/recovered
+marker, concurrent foreign claim, retained-after-crash intent, crash-injection,
 real Git same-diff changed-HEAD and packet/active-plan tests in `tests/test_escalation.py`
 exercise the protocol on disposable ledgers and Git fixtures.
 

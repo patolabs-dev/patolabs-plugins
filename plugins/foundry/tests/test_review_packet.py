@@ -452,7 +452,7 @@ def test_read_review_since_with_a_snapshot_consumer_is_refused(packet_case, tmp_
 
 def _companion_fixture(packet_case, monkeypatch):
     from foundry import registry
-    from foundry.codehosts.paired_qa import JOB, PIN, WORKFLOW
+    from foundry.codehosts.paired_qa import JOB, PIN, QA_STEP, WORKFLOW
     case = packet_case
     repo = "github.com/example/dev-hub"
     args = {"repository": repo, "project": "DEVHUB", "pr": 195,
@@ -469,6 +469,8 @@ def _companion_fixture(packet_case, monkeypatch):
         "workflow_path": WORKFLOW, "workflow_sha256": "2" * 64, "job": JOB,
         "workflow_id": 1, "run_id": 2, "run_attempt": 1, "job_id": 3, "check_id": 4,
         "status": "completed", "conclusion": "success",
+        "step": QA_STEP, "step_number": 5, "step_status": "completed", "step_conclusion": "success",
+        "step_started_at": "2026-12-23T08:18:00Z", "step_completed_at": "2026-12-23T08:18:03Z",
         "verified_modes": ["shared", "distinct"],
     }
     calls = []

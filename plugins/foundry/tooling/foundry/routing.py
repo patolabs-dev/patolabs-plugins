@@ -1432,6 +1432,7 @@ class ReviewDeduplicator:
         claim_attempt_token: str | None = None,
         replay_interrupted: bool = False,
         reserved_head: str | None = None,
+        before_reserved_publication: Callable[[], None] | None = None,
     ) -> ReviewClaim:
         """Atomically validate and claim the exact Git diff at fixed coordinates."""
         expected_hash = self._validate_hash(expected_hash)
@@ -1444,6 +1445,9 @@ class ReviewDeduplicator:
                 or re.fullmatch(r"[0-9a-f]{40}", reserved_head) is None
                 or claim_attempt_token is None):
             raise RoutingConfigError("réservation reviewer : HEAD et tentative requis.")
+        if before_reserved_publication is not None and (
+                not callable(before_reserved_publication) or reserved_head is None or replay_interrupted):
+            raise RoutingConfigError("réservation reviewer : publication neuve exacte requise.")
         if type(replay_interrupted) is not bool:
             raise RoutingConfigError("indicateur de rejeu de claim booléen attendu.")
         if replay_interrupted and claim_attempt_token is None:
@@ -1453,6 +1457,12 @@ class ReviewDeduplicator:
         marker = self.directory / expected_hash
         with self._locked():
             legacy_record = None
+            # A new technical-rearm intent must not consume its one slot for an
+            # already occupied digest, even for the same attempt or a completed
+            # marker. Keep this check and the reservation checkpoint under the
+            # same Git ledger lock through the fresh claim publication.
+            if before_reserved_publication is not None and os.path.lexists(marker):
+                raise RoutingConfigError("réservation reviewer : diff Git déjà détenu ; aucun réarm consommé.")
             if marker.is_file():
                 record = self._read_record(
                     marker, expected_hash, migrate_bare_legacy=False,
@@ -1516,6 +1526,15 @@ class ReviewDeduplicator:
                 return ReviewClaim(
                     expected_hash, False, record["state"], record["generation"],
                 )
+            if before_reserved_publication is not None:
+                before_reserved_publication()
+                # The durable intent now exists. Verify current Git again before
+                # the effect; an ambiguous interruption must retain that intent.
+                if (git_head(coordinates["root"]) != claimed_head
+                        or review_diff_hash(git_diff(coordinates["root"], coordinates["base"])) != expected_hash
+                        or git_head(coordinates["root"]) != claimed_head
+                        or os.path.lexists(marker)):
+                    raise RoutingConfigError("réservation reviewer : Git a changé après la réservation durable.")
             legacy_quarantine = None
             if legacy_record is not None:
                 legacy_quarantine = self._quarantine_legacy_claim(
@@ -1547,11 +1566,13 @@ class ReviewDeduplicator:
 
     def reserved_git_claim(self, expected_hash: str, *, coordinates: Mapping[str, object],
                            head: str, attempt_token: str, allow_effect: bool,
-                           replay_interrupted: bool = False) -> ReviewClaim:
+                           replay_interrupted: bool = False,
+                           before_reserved_publication: Callable[[], None] | None = None) -> ReviewClaim:
         """Use or read the exact pre-reserved Git publication, never another owner.
 
-        The escalation reservation already exists durably before allow_effect.
-        A committed reservation takes the read-only branch. A normal duplicate
+        Before any publication effect, a fresh reservation is durably checkpointed
+        by the native Git CAS; a resumed reservation already exists. A committed
+        reservation takes the read-only branch. A normal duplicate
         is capability-free; an explicit interrupted-response replay reconstructs
         the original active capability, never creates another publication.
         """
@@ -1560,11 +1581,14 @@ class ReviewDeduplicator:
         attempt_token = self._validate_claim_attempt_token(attempt_token)
         if git_head(coordinates["root"]) != head:
             raise RoutingConfigError("réservation reviewer : HEAD courant différent.")
+        if before_reserved_publication is not None and not allow_effect:
+            raise RoutingConfigError("réservation reviewer : checkpoint sans publication refusé.")
         claim = None
         if allow_effect:
             claim = self.claim_git(expected_hash, coordinates=coordinates,
                                    claim_attempt_token=attempt_token,
-                                   replay_interrupted=replay_interrupted, reserved_head=head)
+                                   replay_interrupted=replay_interrupted, reserved_head=head,
+                                   before_reserved_publication=before_reserved_publication)
         with self._locked(readonly=True):
             _, record = self._record_for(expected_hash, migrate_bare_legacy=False)
             self._assert_coordinates(record, coordinates)
@@ -3526,6 +3550,16 @@ def main(
                     replay_interrupted=args.replay_interrupted,
                 )
 
+            def validate_intent_reservation(context, publish_intent):
+                if claim_context is None or claim_context != context:
+                    raise RoutingConfigError("réservation reviewer : tentative exacte requise.")
+                return deduplicator.reserved_git_claim(
+                    expected_hash, coordinates=coordinates, head=context["head"],
+                    attempt_token=args.claim_attempt_token, allow_effect=True,
+                    replay_interrupted=args.replay_interrupted,
+                    before_reserved_publication=publish_intent,
+                )
+
             def validate_escalated_rearm(previous_diff_hash: str):
                 # Verify historical coordinates, not current PR base. The Git claim
                 # independently binds current HEAD/diff. Never reinterpret the old proof.
@@ -3550,6 +3584,7 @@ def main(
                 validated_escalated_rearm=validate_escalated_rearm,
                 legacy_escalation_receipt=args.legacy_escalation_receipt,
                 escalated_claim_context=claim_context, validated_intent_claim=validate_intent_claim,
+                validated_intent_reservation=validate_intent_reservation,
                 replay_reserved_claim=args.replay_interrupted,
             )
             print(json.dumps(result.to_dict(), indent=2))

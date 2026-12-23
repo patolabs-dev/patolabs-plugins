@@ -158,9 +158,26 @@ for those run-associated parents, not a direct observation of the runner's
 `id: pin` step reading and validating the pin and publishing it to
 `GITHUB_OUTPUT`, companion checkout consuming the output, and paired QA
 execution step (`paired_qa.py::_verify_workflow`). Comment-only references
-or unrelated commands do not qualify. After the slow job-log read, the tool
-refreshes the newest workflow run and the exact open PR, including branch
-identity (`paired_qa.py::observe`, `verify_pr`).
+or unrelated commands do not qualify. The final declared workflow step must
+be named `Native joint QA on common and distinct targets`. Its GitHub job
+step number (including the implicit setup step), unique name, successful
+completion, UTC start/end and adjacent successful-step bounds are verified
+from the exact job's REST step metadata (`paired_qa.py::_verified_step`).
+The two exact QA command lines must appear in the runner's command preamble
+group inside that step. Only timestamped mode markers after the preamble's
+`##[endgroup]` and before the first literal `Post job cleanup.` boundary
+for the next post step qualify. Whole-second REST bounds, timestamp fractions
+and log order distinguish a final QA marker from following cleanup within
+the same second. Missing, ambiguous or intervening group boundaries and
+markers outside the successful step fail closed
+(`paired_qa.py::_verify_markers`; tests
+`test_named_successful_rest_step_is_required` and
+`test_markers_are_bound_to_actual_qa_runner_step`). The packet carries the
+verified step name, number, status, conclusion and UTC bounds
+(`paired_qa.py::observe`), not the raw preamble or log.
+After the slow job-log read, the tool refreshes the newest workflow run and
+the exact open PR, including branch identity (`paired_qa.py::observe`,
+`verify_pr`).
 After the second complete observation and the final local PR GET, the packet
 producer reads the exact companion PR (including refs and merge identity),
 validates its immutable merge ancestry again, reads the expected run detail

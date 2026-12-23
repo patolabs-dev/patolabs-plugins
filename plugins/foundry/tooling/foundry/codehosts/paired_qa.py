@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -12,6 +13,11 @@ import time
 
 WORKFLOW = ".github/workflows/ci.yml"
 JOB = "tracker-qa-pair"
+QA_STEP = "Native joint QA on common and distinct targets"
+QA_COMMANDS = (
+    b"DEVHUB_QA_PAIR_CASE=shared pnpm exec tsx scripts/run-tracker-ci.ts",
+    b"DEVHUB_QA_PAIR_CASE=distinct pnpm exec tsx scripts/run-tracker-ci.ts",
+)
 PIN = "scripts/qa/plp434/foundry-revision.txt"
 MODES = ("shared", "distinct")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -97,26 +103,116 @@ def read_job_log(host, repo, job_id):
         proc.stdout.close()
 
 
-def _verify_markers(log, companion_head, reviewed_head):
+def _second(value):
+    """The REST job step timestamps have whole-second UTC precision."""
+    require(isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value),
+            "paired QA invalid step timestamp")
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise PairedQAError("paired QA invalid step timestamp") from None
+
+
+def _verified_step(job, number):
+    steps = job.get("steps")
+    require(isinstance(steps, list) and 1 <= len(steps) <= 100
+            and all(isinstance(step, dict) and _posint(step.get("number")) for step in steps),
+            "paired QA job steps missing or outside bound")
+    numbers = [step["number"] for step in steps]
+    require(numbers == sorted(set(numbers)), "paired QA ambiguous job step order")
+    matching = [step for step in steps if step.get("name") == QA_STEP]
+    require(len(matching) == 1, "paired QA named job step missing or ambiguous")
+    step = matching[0]
+    require(step["number"] == number and step.get("status") == "completed"
+            and step.get("conclusion") == "success", "paired QA named job step not successful")
+    start, end = _second(step.get("started_at")), _second(step.get("completed_at"))
+    index = steps.index(step)
+    # This fixed workflow has the QA step last, after the setup/checkout steps.
+    # An immediately following provider post step must bound the tail of its log.
+    require(0 < index < len(steps) - 1 and start <= end
+            and numbers[:index + 1] == list(range(1, number + 1)),
+            "paired QA named step bounds or order unavailable")
+    previous, post = steps[index - 1], steps[index + 1]
+    require(previous.get("status") == "completed" and previous.get("conclusion") == "success"
+            and _second(previous.get("completed_at")) <= start
+            and isinstance(post.get("name"), str) and post["name"].startswith("Post ")
+            and post.get("status") == "completed" and post.get("conclusion") == "success",
+            "paired QA adjacent step bounds unavailable")
+    post_start = _second(post.get("started_at"))
+    require(end <= post_start, "paired QA overlapping step timestamps")
+    return {
+        "step": QA_STEP, "step_number": number, "step_started_at": step["started_at"],
+        "step_completed_at": step["completed_at"], "step_status": "completed",
+        "step_conclusion": "success",
+    }, start, end, post_start
+
+
+def _verify_markers(log, companion_head, reviewed_head, *, start, end, post_start):
     require(isinstance(log, bytes) and len(log) <= MAX_LOG, "paired QA log outside bound")
-    # GitHub's raw step output starts with a UTC timestamp. Do not select substrings
-    # or accept a marker appearing in a quoted shell command, env, or unrelated prose.
+    # GitHub's raw step output uses timestamped lines, and the runner frames each
+    # shell command preamble with a group followed by endgroup. The preamble is
+    # not the end of the step: actual output lies between that endgroup and the
+    # next runner step's "Post job cleanup." line. Step REST timestamps have only
+    # whole-second precision, so use physical log order to distinguish same-second
+    # trailing QA output from the following post-step output.
+    line_pattern = re.compile(rb"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z (.*)$")
     marker = re.compile(
-        rb"^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z )?"
         rb"QA_PAIR_VERIFIED mode=(shared|distinct) devhub=([0-9a-f]{40}) "
-        rb"foundry=([0-9a-f]{40})$"
+        rb"foundry=([0-9a-f]{40})"
     )
-    modes = []
+    lines = []
     for line in log.splitlines():
-        # A log line beginning with the protocol marker but malformed or mismatched
-        # is conflicting evidence, not merely a missing marker.
-        if re.match(rb"^(?:\d{4}-\d{2}-\d{2}T\S+ )?QA_PAIR_VERIFIED(?: |$)", line):
-            match = marker.fullmatch(line)
+        parsed = line_pattern.fullmatch(line)
+        if parsed is None:
+            require(not re.match(rb"^(?:\d{4}-\d{2}-\d{2}T\S+ )?QA_PAIR_VERIFIED(?: |$)", line),
+                    "paired QA marker missing valid UTC timestamp")
+            lines.append((None, None, line))
+            continue
+        second = _second(parsed[1].decode("ascii") + "Z")
+        fractional = int((parsed[2] or b"0").ljust(9, b"0"))
+        lines.append((second, fractional, parsed[3]))
+    group = b"##[group]Run " + QA_COMMANDS[0]
+    positions = [index for index, (_, _, body) in enumerate(lines) if body == group]
+    require(len(positions) == 1, "paired QA exact runner command group missing or ambiguous")
+    begin = positions[0]
+    require(lines[begin][0] == start, "paired QA runner command group outside expected step")
+    close = next((index for index in range(begin + 1, len(lines))
+                  if lines[index][2] == b"##[endgroup]"), None)
+    require(close is not None and lines[close][0] is not None
+            and start <= lines[close][0] <= end, "paired QA runner command preamble not closed in step")
+    commands, command_time = [], (lines[begin][0], lines[begin][1])
+    close_time = (lines[close][0], lines[close][1])
+    for second, fractional, body in lines[begin + 1:close]:
+        plain = re.sub(rb"\x1b\[[0-9;]*m", b"", body)
+        if plain in QA_COMMANDS:
+            require(second is not None and second == start
+                    and command_time <= (second, fractional) <= close_time,
+                    "paired QA runner command outside preamble")
+            commands.append(plain)
+            command_time = (second, fractional)
+        require(not body.startswith(b"##[group]"), "paired QA runner command group ambiguous")
+    require(tuple(commands) == QA_COMMANDS, "paired QA exact runner command preamble missing")
+    post = next((index for index in range(close + 1, len(lines))
+                 if lines[index][2] == b"Post job cleanup."), None)
+    require(post is not None and lines[post][0] == post_start,
+            "paired QA runner post-step boundary unavailable")
+    require(not any(body.startswith((b"##[group]", b"##[endgroup]"))
+                    for _, _, body in lines[close + 1:post]),
+            "paired QA intervening runner step or ambiguous group boundary")
+    modes, last_time = [], (lines[close][0], lines[close][1])
+    post_time = (lines[post][0], lines[post][1])
+    for index, (second, fractional, body) in enumerate(lines):
+        if re.match(rb"^QA_PAIR_VERIFIED(?: |$)", body):
+            match = marker.fullmatch(body)
             require(match is not None, "paired QA malformed marker")
+            require(close < index < post and second is not None and start <= second <= end
+                    and last_time <= (second, fractional) < post_time,
+                    "paired QA marker outside successful runner step")
             mode, head, peer = (value.decode("ascii") for value in match.groups())
             require(head == companion_head and peer == reviewed_head and mode not in modes,
                     "paired QA conflicting marker")
             modes.append(mode)
+            last_time = (second, fractional)
     require(tuple(modes) == MODES, "paired QA both target modes not verified")
     return list(MODES)
 
@@ -190,11 +286,14 @@ def _verify_workflow(workflow_source, reviewed_repo):
     )
     qa_steps = [index for index, block in enumerate(blocks)
                 if len(block) >= 3 and block[-3:] == expected_run
-                and block[0].startswith(b"      - name: ")
+                and block[0] == b"      - name: " + QA_STEP.encode()
                 and not any(line.strip().startswith((b"if:", b"continue-on-error:"))
                             for line in block[:-3])]
-    require(len(qa_steps) == 1 and qa_steps[0] > checked[-1],
-            "paired QA committed execution step missing or out of order")
+    require(len(qa_steps) == 1 and qa_steps[0] > checked[-1] and qa_steps[0] == len(blocks) - 1,
+            "paired QA committed final execution step missing or out of order")
+    require(sum(line.strip() in {b"- name: " + QA_STEP.encode(), b"name: " + QA_STEP.encode()}
+                for line in job) == 1, "paired QA committed execution step name ambiguous")
+    return qa_steps[0] + 2  # implicit GitHub "Set up job" is REST step #1
 
 
 def _verified_pr(host, *, repo, pr_number, head, base):
@@ -315,7 +414,7 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
     # equal immutable workflow bytes at merge and HEAD.
     workflow_source = _content(host, repo, WORKFLOW, merge_sha)
     require(workflow_source == head_workflow, "paired QA executed workflow differs from companion HEAD")
-    _verify_workflow(workflow_source, reviewed_repo)
+    qa_step_number = _verify_workflow(workflow_source, reviewed_repo)
     workflow = _get(host, f"repos/{repo}/actions/workflows/ci.yml")
     workflow_id = workflow.get("id")
     require(_posint(workflow_id) and workflow.get("path") == WORKFLOW
@@ -351,7 +450,9 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
             and check.get("check_suite", {}).get("id") == run.get("check_suite_id")
             and _posint(run.get("check_suite_id")),
             "paired QA check identity or conclusion mismatch")
-    modes = _verify_markers(host._paired_qa_job_log(repo, job["id"]), head, reviewed_head)
+    step, start, end, post_start = _verified_step(job, qa_step_number)
+    modes = _verify_markers(host._paired_qa_job_log(repo, job["id"]), head, reviewed_head,
+                            start=start, end=end, post_start=post_start)
     # The log read can be slow. Reject a rerun / newer run that appeared during it,
     # then perform a final PR read (not a cached read of the immutable commit).
     final_run = _latest_run(host, repo=repo, workflow_id=workflow_id, head=head)
@@ -368,5 +469,5 @@ def observe(host, *, repo, pr_number, head, base, reviewed_repo, reviewed_head):
         "workflow_path": WORKFLOW, "workflow_sha256": hashlib.sha256(workflow_source).hexdigest(),
         "workflow_id": workflow_id, "run_id": run["id"], "run_attempt": run["run_attempt"],
         "job": JOB, "job_id": job["id"], "check_id": int(check_id),
-        "status": "completed", "conclusion": "success", "verified_modes": modes,
+        "status": "completed", "conclusion": "success", **step, "verified_modes": modes,
     }

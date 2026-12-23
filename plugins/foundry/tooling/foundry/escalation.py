@@ -4029,6 +4029,7 @@ class EscalationStore:
         legacy_escalation_receipt: str | None = None,
         escalated_claim_context: Mapping[str, object] | None = None,
         validated_intent_claim: Callable[[Mapping[str, object], bool], object] | None = None,
+        validated_intent_reservation: Callable[[Mapping[str, object], Callable[[], None]], object] | None = None,
         validated_committed_claim: Callable[[Mapping[str, object], int], object] | None = None,
         replay_reserved_claim: bool = False,
         validated_credited_rearm: (
@@ -4039,9 +4040,11 @@ class EscalationStore:
 
         The callback must perform the claim/coordinates/current-diff checks in the
         review ledger.  It runs while the issue lock is held, after the escalation
-        state has proved that this hash may use the reviewer authorization and before
-        that authorization is persisted.  A rejected callback therefore cannot bind
-        ``review_diff_hash``; a competing hash cannot create a review claim.  A
+        state has proved that this hash may use the reviewer authorization. For the
+        escalation-specific rearm, the fresh Git CAS first refuses any preoccupied
+        target, then checkpoints the unique intent under both locks before publication.
+        A refusal before this checkpoint cannot bind the candidate; after it, errors
+        or interruptions retain the same intent and never admit a competing hash.  A
         distinct second diff is possible exactly once, only after a callback has
         verified the terminal structured proof of the first claim. A proof-bound
         deterministic tier escalation may also permit that one rearm, using
@@ -4332,12 +4335,13 @@ class EscalationStore:
                 if not claim_reserves_slot(claim):
                     return ("validated", claim), False
             else:
-                if validated_intent_claim is None or not callable(validated_intent_claim):
-                    raise RoutingConfigError("réservation reviewer : validateur Git exact requis.")
+                if (not callable(validated_intent_claim) or not callable(validated_intent_reservation)):
+                    raise RoutingConfigError("réservation reviewer : CAS Git exact requis.")
                 context = self._validated_escalated_claim_context(
                     escalated_claim_context, escalated_source["blocking_proof"])
-                # Consume the unique rearm *before* calling the Git claim port.
-                # The second locked phase can execute only this exact reservation.
+                # Prepare the exact intent in memory. The Git CAS checks that B
+                # is free under its own lock, then persists this intent before
+                # publication while holding both locks in the established order.
                 escalated_source["claim_intent"] = {"context": context, "state": "reserved",
                                                     "committed_at": None, "claim_generation": None,
                                                     "claim_digest": None}
@@ -4369,14 +4373,30 @@ class EscalationStore:
                 "rearmed_at": rearmed_at,
             })
             if escalated_source is not None:
-                return "technical_reviewer_intent_reserved", True
+                published = False
+                intent = rearm_audit[-1]["claim_intent"]
+                def publish_intent():
+                    nonlocal published
+                    if published:
+                        raise RoutingConfigError("réservation reviewer : checkpoint déjà publié.")
+                    # Called only by the fresh-Git CAS while the issue lock and
+                    # review lock are both held; a prior owner must refuse before
+                    # this write. A subsequent error leaves the reserved intent.
+                    self._atomic_claim_state(self._path(issue_id), self._normalize_state(state, issue_id))
+                    published = True
+                claim = validated_intent_reservation(context, publish_intent)
+                if (not published or not claim_reserves_slot(claim) or not claim.should_run
+                        or claim.diff_hash != diff_hash or type(claim.generation) is not int
+                        or claim.generation < 1 or not isinstance(claim.claim_id, str)
+                        or _DIGEST.fullmatch(claim.claim_id) is None):
+                    raise RoutingConfigError("réservation reviewer : publication Git neuve invalide.")
+                intent["state"] = "committed"
+                intent["committed_at"] = _timestamp_after(self._next_audit_timestamp(state), rearmed_at)
+                intent["claim_generation"] = claim.generation
+                intent["claim_digest"] = hashlib.sha256(claim.claim_id.encode("ascii")).hexdigest()
             return ("validated", claim), True
 
         state, result = self._locked(issue_id, mutate, atomic_claim=True)
-        if result == "technical_reviewer_intent_reserved":
-            # The first atomic replacement and fsync completed before this effect.
-            # If interrupted anywhere here, only the identical reservation can resume.
-            state, result = self._locked(issue_id, mutate, atomic_claim=True)
         if result == "technical_blocked":
             reason_code = self._terminal_outcome(state)["reason_code"]
             raise EscalationTechnicalBlockedError(
