@@ -147,6 +147,23 @@ class SyntheticQAMergeChild:
             raise RuntimeError(str(exc)) from None
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
+    def reconcile_merged(self, *, issue_id, exact, result_sha):
+        from foundry import issue
+
+        def refuse_dispatch(**_kwargs):
+            raise CampaignRevalidationError("qa_promotion_recovery_dispatch_refused")
+
+        try:
+            issue.merge(issue_id, exact["number"],
+                        before_codehost_write=refuse_dispatch,
+                        qa_adapters=(self.tracker, self.codehost),
+                        qa_reconcile_exact={**exact, "merge_sha": result_sha})
+        except SystemExit as exc:
+            raise CampaignRevalidationError("qa_promotion_tracker_reconciliation_unavailable") from exc
+        observed = self.tracker.get_issue(issue_id)
+        if observed.state != "done" or observed.pr_url != exact["url"]:
+            raise CampaignRevalidationError("qa_promotion_tracker_reconciliation_unavailable")
+
 
 def observe_fixture_merge(client, *, read_source, project, command_id, reservation_id,
                           dispatch_id, pr):

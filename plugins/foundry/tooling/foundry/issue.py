@@ -521,7 +521,10 @@ def _proof_data_dir_note() -> str:
 
 
 def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None,
-          ci_effect_id=None, review_effect_id=None, qa_adapters=None):
+          ci_effect_id=None, review_effect_id=None, qa_adapters=None,
+          qa_reconcile_exact=None):
+    if qa_reconcile_exact is not None and qa_adapters is None:
+        raise ValueError("QA reconciliation requires explicit isolated adapters")
     allow_no_ci = "--allow-no-ci" in flags
     if qa_adapters is None:
         tr, ch = foundry.tracker(), foundry.codehost()
@@ -537,6 +540,22 @@ def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None,
     write.preflight_issue_operation(tr, "merge")
     repo = ch.resolve_repo()
     pr = ch.get_pr(repo, int(pr_number))
+    if qa_reconcile_exact is not None:
+        # Private synthetic recovery only: exact merged evidence, no new merge,
+        # no branch deletion (a later PR may already use that branch).
+        expected = qa_reconcile_exact
+        if (pr.merged is not True or pr.state != "closed"
+                or (repo, pr.number, pr.url, pr.sha, pr.base, pr.base_sha, pr.merge_sha)
+                != (expected["repository"], expected["number"], expected["url"],
+                    expected["head_sha"], expected["base"], expected["base_sha"], expected["merge_sha"])
+                or not re.fullmatch(r"[0-9a-f]{40}", str(pr.merge_sha))):
+            raise SystemExit("QA reconciliation requires exact merged PR coordinates")
+        observed = tr.get_issue(issue_id)
+        if observed.pr_url != pr.url or observed.state not in {"review", "done"}:
+            raise SystemExit("QA reconciliation requires linked review or done issue")
+        if observed.state == "done":
+            # Idempotent done readback; never reopen the already closed child.
+            return
     bounded_state_transitions = getattr(tr, "bounded_state_transitions", False)
     bounded_lifecycle = bounded_state_transitions or getattr(
         tr, "bounded_transition_proofs", False,
@@ -1071,6 +1090,9 @@ def merge(issue_id, pr_number, flags=(), *, before_codehost_write=None,
                 "fusionnée indisponibles ou différentes du tracker."
             )
         done_context = TransitionContext(expected_state="review")
+    if qa_reconcile_exact is not None:
+        write.transition(tr, issue_id, "done", context=done_context)
+        return
     if done_context is not None:
         # Preserve the remote branch until the proof-bound tracker receipt is durable.
         # If the tracker is unavailable after the irreversible merge, a retry still

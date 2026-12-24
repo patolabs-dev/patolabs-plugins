@@ -1056,13 +1056,25 @@ class FoundryPrimitiveRunner:
         codehost = (self.qa_codehost if self.qa_codehost is not None
                     else foundry.codehost(cwd=str(self.root)))
         repo = codehost.resolve_repo(str(self.root))
-        candidates = codehost.list_prs(repo, branch)
-        opened = [item for item in candidates if item.state == "open"]
-        usable = opened if len(opened) == 1 else [
-            item for item in candidates if item.state == "open" or item.merged]
-        if len(usable) != 1:
-            raise CampaignError("PR d'issue absente ou ambiguë")
-        pr = codehost.get_pr(repo, usable[0].number)
+        # A durable QA dispatch binds the original PR by number, even if a
+        # later PR on the same branch is open. Never discover a replacement.
+        durable = (self.receipts.qa_coordinate(envelope.effect_id)
+                   if self.qa_promotion is not None and envelope.step == "merge" else None)
+        if durable is not None:
+            if (any(durable["envelope"][key] != value for key, value in asdict(envelope).items()
+                    if key not in {"lease_id", "lease_expires_at"})
+                    or durable["attempt_id"] != self.attempt_id
+                    or durable["payload"]["pr"]["repository"] != repo):
+                raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+            pr = codehost.get_pr(repo, durable["payload"]["pr"]["number"])
+        else:
+            candidates = codehost.list_prs(repo, branch)
+            opened = [item for item in candidates if item.state == "open"]
+            usable = opened if len(opened) == 1 else [
+                item for item in candidates if item.state == "open" or item.merged]
+            if len(usable) != 1:
+                raise CampaignError("PR d'issue absente ou ambiguë")
+            pr = codehost.get_pr(repo, usable[0].number)
         if (pr.head != branch or not isinstance(pr.sha, str)
                 or _SHA.fullmatch(pr.sha) is None or not isinstance(pr.base_sha, str)
                 or _SHA.fullmatch(pr.base_sha) is None):
@@ -1531,6 +1543,11 @@ class FoundryPrimitiveRunner:
                 if not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None:
                     return None
                 self._confirm_qa_merge_result(envelope, result_sha)
+                # The native merge may have stopped before its tracker write.
+                # Reconcile the original merged child via the existing native
+                # issue gate; this path has no codehost dispatch or branch cleanup.
+                self.qa_child.reconcile_merged(issue_id=envelope.issue_id,
+                    exact=durable["payload"]["pr"], result_sha=result_sha)
             receipt = self._receipt(
                 envelope, "completed", [envelope.effect_id, pr.number, result_sha, "reconciled"],
             )

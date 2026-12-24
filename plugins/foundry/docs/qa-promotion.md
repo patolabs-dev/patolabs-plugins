@@ -76,7 +76,7 @@ is triggered by the bridge.
 
 ## Paired qualification
 
-Use a **disposable** checkout of the companion DevHub #195, at the exact
+Use a **disposable** checkout of the companion DevHub #196, at the exact
 revision whose `scripts/qa/plp434/foundry-revision.txt` pins this public Foundry
 checkout. Do not use a live service or a regular application database. The
 versioned runner uses fresh isolated `devhub_ci_*` PostgreSQL databases, actual

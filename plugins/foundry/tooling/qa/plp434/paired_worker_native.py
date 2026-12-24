@@ -59,13 +59,19 @@ def test_native_worker_pair(monkeypatch):
     primitive = CampaignEffectStore(path/'primitive-receipts.sqlite3')
     row = store.campaign(command.id)
     merges = []
+    tracker_state = json.loads((Path(packet['state_dir'])/'synthetic-tracker.json').read_text())
     for child in children(packet):
         effect = store.effect(command.id, child['issue'], 1, 'merge')
         if effect is None:
             continue
         coord = primitive.qa_coordinate(effect[0])
         facts = Path(child['merge_facts'])
-        value = {'issue':child['issue'],'effect_id':effect[0],'coordinator_merge_status':effect[2], 'merge_count':int(facts.exists())}
+        host = provider.qa_fixture.fixture_codehost
+        host.select(child['issue'])
+        branch_prs = host.list_prs(host.resolve_repo(), host.pr.head)
+        value = {'issue':child['issue'],'effect_id':effect[0],'coordinator_merge_status':effect[2],
+                 'merge_count':int(facts.exists()), 'tracker_state':tracker_state['children'][child['issue']]['state'],
+                 'newer_pr_present':any(p.number != child['pr']['number'] and p.state == 'open' for p in branch_prs)}
         if facts.exists():
             info = json.loads(facts.read_text())
             assert info['coordinator_effect_id'] == effect[0] and coord['phase'] == 'armed'

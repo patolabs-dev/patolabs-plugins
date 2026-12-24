@@ -179,8 +179,14 @@ class SyntheticCodehost:
         return self.packet["pr"]["repository"]
 
     def get_pr(self, repo, number):
-        assert repo == self.resolve_repo() and number == self.pr.number
+        assert repo == self.resolve_repo()
         pr = self.pr
+        if (self.packet.get("native_worker") and self.path.exists()
+                and self.current["issue"] == self.packet["issue"] and number == pr.number + 100000):
+            pr.number = number
+            pr.url = pr.url.rsplit("/", 1)[0] + "/" + str(number)
+            return replace_namespace(pr)
+        assert number == pr.number
         if self.path.exists():
             facts = json.loads(self.path.read_text())
             pr.merged, pr.merge_sha, pr.state = True, facts["merge_commit_sha"], "closed"
@@ -188,7 +194,11 @@ class SyntheticCodehost:
 
     def list_prs(self, repo, branch):
         assert branch == self.pr.head
-        return [self.get_pr(repo, self.pr.number)]
+        result = [self.get_pr(repo, self.pr.number)]
+        if (self.packet.get("native_worker") and self.path.exists()
+                and self.current["issue"] == self.packet["issue"]):
+            result.append(self.get_pr(repo, self.pr.number + 100000))
+        return result
 
     def check_runs(self, repo, sha):
         assert repo == self.resolve_repo() and sha == self.pr.sha
@@ -214,6 +224,12 @@ class SyntheticCodehost:
                        "merge_commit_sha": result_sha, "merged_at_ms": int(time.time() * 1000),
                        "artifact_id": "sha256:" + "f" * 64, "ticket_ids": [child["issue"]],
                        "coordinator_effect_id": effect, "coordinator_dispatch_started": True}, stream)
+        if packet.get("native_worker") and packet["mode"] == "lost_merge":
+            # Actual fixture squash exists, but native issue.merge has not yet
+            # observed the merge receipt or transitioned the child to done.
+            (Path(packet["state_dir"]) / "lost-child-response").write_text(
+                "synthetic squash committed; tracker transition not executed\n")
+            raise RuntimeError("synthetic squash reply lost before tracker transition")
         return SimpleNamespace(merged=True, sha=result_sha, head=self.pr.head)
 
     def delete_branch(self, repo, branch):

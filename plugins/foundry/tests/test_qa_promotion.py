@@ -57,8 +57,8 @@ class FixtureAdmission:
         return {**getattr(self, "arm_response", {}), "dispatch_authority": False}
 
 
-@pytest.mark.parametrize("mode", ["ok", "busy", "lost", "lost_merge", "base_drift", "crash_armed"])
-def test_native_qa_boundary(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode,reopen", [(mode, False) for mode in ["ok", "busy", "lost", "lost_merge", "base_drift", "crash_armed"]] + [("lost_merge", True)])
+def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
     events, journal = [], []
     native = {"state": "review"}
     url = "https://github.com/acme/demo/pull/12"
@@ -82,7 +82,7 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
             raise RuntimeError("fixture transport lost after actual merge")
         return SimpleNamespace(merged=True, sha=RESULT, head=pr.head)
     tracker.isolated_qa = True
-    host = SimpleNamespace(isolated_qa=True, name="github", resolve_repo=lambda: "acme/demo", get_pr=read_pr,
+    host = SimpleNamespace(isolated_qa=True, name="github", resolve_repo=lambda *_: "acme/demo", get_pr=read_pr,
                            merge_pr=merge, delete_branch=lambda *_: None)
     def forbidden(*_args, **_kwargs):
         raise AssertionError("configured service or external child reached by QA")
@@ -164,8 +164,20 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
                 recovered.merge_issue(envelope, engage=None)
             assert len(journal) == 1 and events.count("arm") == 1
             promotion.mode = "ok"
+            if reopen:
+                fresh = SimpleNamespace(**{**vars(pr), "number": 13, "url": url.replace("12", "13"),
+                                           "state": "open", "merged": False, "merge_sha": None})
+                host.list_prs = lambda *_: [pr, fresh]
+                host.get_pr = lambda _repo, number: pr if number == 12 else fresh
+                recovered.worktree = lambda *_: tmp_path
+                recovered._git = lambda *_a, **_kw: pr.head
+                recovered._codehost_coordinates = FoundryPrimitiveRunner._codehost_coordinates.__get__(recovered)
+            # Never close the wrong child, or delete a branch now reused by a PR.
+            host.delete_branch = forbidden
+            assert native["state"] == "review"
             recovered.merge_issue(envelope, engage=None)
             assert len(journal) == 1
+            assert native["state"] == "done"
         else:
             with pytest.raises(CampaignRevalidationError, match="dispatch_held"):
                 recovered.merge_issue(envelope, engage=None)
