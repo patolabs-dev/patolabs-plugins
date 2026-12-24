@@ -170,10 +170,12 @@ with a durable unengaged busy merge intent or an armed interrupted merge
 retains that already published running boundary; it never creates another
 resume event or grants new dispatch authority. Local state is suspended and
 the authenticated DevHub lot projects a shared-target or unresolved-proof
-blocker. A lost worker confirmation/status response after the exact local armed squash
-result has been persisted follows the same bounded technical-wait rule: the
-worker replays only the original fact and retains the consumed native boundary.
-A lost arm without a proven local result cannot use this rule. A real human
+blocker. During recovery of an already-dispatched, exactly matched armed PR,
+the distinct squash SHA observed from the codehost is persisted before the
+first DevHub status read. A missing status or confirmation response therefore
+cannot erase the consumed native boundary. Remote status and confirmation
+still gate completion; the worker replays only the original fact. A lost arm
+without a proven local result cannot use this rule. A real human
 pause/cancel and the next named human gate still use the ordinary lifecycle gates. This composition is explicitly isolated QA only;
 no provider/model, real codehost, production target or deployment is qualified.
 

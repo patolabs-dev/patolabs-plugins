@@ -1493,15 +1493,25 @@ class FoundryPrimitiveRunner:
                         if key not in {"lease_id", "lease_expires_at"})
                         or durable["attempt_id"] != self.attempt_id):
                     raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+                exact = durable["payload"]["pr"]
+                exact_pr = (_repo == exact["repository"] and pr.number == exact["number"]
+                            and pr.url == exact["url"] and pr.sha == exact["head_sha"]
+                            and pr.base == exact["base"] and pr.base_sha == exact["base_sha"])
+                # Only recovery of an exact armed squash can persist an observed
+                # local result before the first remote status read can fail. The
+                # remote corroboration still gates completion; all other paths
+                # retain the original dispatch refusal and status checks.
+                if (exact_pr and engage is None and pr.merged
+                        and durable["phase"] == "armed"):
+                    result_sha = getattr(pr, "merge_sha", None)
+                    if isinstance(result_sha, str) and _SHA.fullmatch(result_sha) is not None:
+                        self.receipts.record_qa_merge_result(envelope, result_sha, attempt_id=self.attempt_id)
                 status = self.qa_promotion.status(
                     project=envelope.project, command_id=envelope.command_id,
                     request_id=durable["payload"]["request_id"], reservation_id=durable["cas"]["id"],
                 )
                 reconcile_status(status, durable)
-                exact = durable["payload"]["pr"]
-                if (_repo != exact["repository"] or pr.number != exact["number"]
-                        or pr.url != exact["url"] or pr.sha != exact["head_sha"]
-                        or pr.base != exact["base"] or pr.base_sha != exact["base_sha"]):
+                if not exact_pr:
                     raise CampaignRevalidationError("qa_promotion_coordinate_changed")
                 if engage is not None or not pr.merged:
                     raise CampaignRevalidationError("qa_promotion_dispatch_held")

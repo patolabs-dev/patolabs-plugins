@@ -151,6 +151,14 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode):
         )
         recovered._codehost_coordinates = runner._codehost_coordinates
         if mode == "lost_merge":
+            original_base = pr.base_sha
+            pr.base_sha = "e" * 40
+            before = list(events)
+            with pytest.raises(CampaignRevalidationError, match="coordinate_changed"):
+                recovered.merge_issue(envelope, engage=None)
+            assert not recovered.receipts.qa_coordinate(envelope.effect_id).get("merge_result_sha")
+            assert events.count("confirm-merge") == before.count("confirm-merge")
+            pr.base_sha = original_base
             promotion.mode = "disagreement"
             with pytest.raises(CampaignRevalidationError, match="merge_consensus_unavailable"):
                 recovered.merge_issue(envelope, engage=None)
@@ -595,7 +603,7 @@ def test_explicit_abandon_only_definitive_unarmed_fixture(tmp_path, scenario):
                       if scenario in {"held", "lost_abandon"} else [])
 
 
-@pytest.mark.parametrize("mode", ["ok", "lost_merge", "busy", "lost"])
+@pytest.mark.parametrize("mode", ["ok", "lost_merge", "lost_merge_status", "busy", "lost"])
 def test_native_provider_start_and_restart_reach_parent_proof_boundary(tmp_path, monkeypatch, mode):
     from dataclasses import asdict
     from foundry import devhub_recipe_consent as recipe
@@ -616,7 +624,8 @@ def test_native_provider_start_and_restart_reach_parent_proof_boundary(tmp_path,
         "recipe_testers": {"NRP-2": actor}}
     packet = {"native_command": asdict(item), "project": "NRP", "commandId": item.id,
         "epic": item.epic_id, "issue": "NRP-2", "state_dir": str(tmp_path / "state"),
-        "merge_facts": str(tmp_path / "fake-codehost.json"), "mode": mode, "expires_at": now + 60000,
+        "merge_facts": str(tmp_path / "fake-codehost.json"),
+        "mode": "lost_merge" if mode == "lost_merge_status" else mode, "expires_at": now + 60000,
         "pr": {"repository": "fixture/synthetic", "number": 2, "url": "https://github.com/fixture/synthetic/pull/2",
                "base": "main", "base_sha": "d" * 40, "head_sha": HEAD},
         "recipe_testers": {"NRP-2": actor}, "recipe_plan_digest": _digest(plan_binding),
@@ -663,7 +672,7 @@ def test_native_provider_start_and_restart_reach_parent_proof_boundary(tmp_path,
         assert result.status == "paused"
         assert not (tmp_path / "fake-codehost.json").exists()
         assert not store.issue(item.id, packet["issue"])["merge_dispatch_started"]
-    elif mode == "lost_merge":
+    elif mode in {"lost_merge", "lost_merge_status"}:
         assert result.status == "paused"
         assert store.issue(item.id, packet["issue"])["merge_dispatch_started"] is True
         assert merge[2] == "intent"
@@ -672,6 +681,22 @@ def test_native_provider_start_and_restart_reach_parent_proof_boundary(tmp_path,
     if mode != "ok":
         # A new provider instance must recover exclusively from durable ledgers.
         provider, command, authorization = native_provider(packet, monkeypatch, client)
+        if mode == "lost_merge_status":
+            confirmations_before = events.count("confirm-merge")
+            monkeypatch.setattr(client, "status", lambda **_: None)
+            lost = provider.resume(command, provider.resolve(item.id, _binding_digest(item)), authorization,
+                                   heartbeat=lambda: command, reconcile_capacity=lambda _: None)
+            primitive = CampaignEffectStore(tmp_path / "state" / "campaigns" / item.id / "primitive-receipts.sqlite3")
+            coordinate = primitive.qa_coordinate(merge[0])
+            assert lost.status == "paused"
+            assert coordinate["merge_result_sha"] == RESULT
+            assert coordinate["payload"]["pr"]["head_sha"] == HEAD
+            assert store.effect(item.id, packet["issue"], 1, "merge")[:3] == merge[:3]
+            assert events.count("confirm-merge") == confirmations_before
+            assert events.count("arm") == 1
+            assert provider.retains_qa_running_projection(command, lost)
+            monkeypatch.setattr(client, "status", admission.status)
+            provider, command, authorization = native_provider(packet, monkeypatch, client)
         result = provider.resume(command, provider.resolve(item.id, _binding_digest(item)), authorization,
                                   heartbeat=lambda: command, reconcile_capacity=lambda _: None)
     if mode == "lost":
