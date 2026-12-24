@@ -1542,12 +1542,13 @@ class FoundryPrimitiveRunner:
                 result_sha = getattr(pr, "merge_sha", None)
                 if not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None:
                     return None
-                self._confirm_qa_merge_result(envelope, result_sha)
                 # The native merge may have stopped before its tracker write.
                 # Reconcile the original merged child via the existing native
-                # issue gate; this path has no codehost dispatch or branch cleanup.
+                # issue gate before admitting worker proof at DevHub. No
+                # codehost dispatch or branch cleanup is possible here.
                 self.qa_child.reconcile_merged(issue_id=envelope.issue_id,
                     exact=durable["payload"]["pr"], result_sha=result_sha)
+                self._confirm_qa_merge_result(envelope, result_sha)
             receipt = self._receipt(
                 envelope, "completed", [envelope.effect_id, pr.number, result_sha, "reconciled"],
             )
@@ -2974,7 +2975,8 @@ class CampaignCommandEffectProvider:
         try:
             store = CampaignStore(root / "campaign.sqlite3")
             row = store.campaign(command.id)
-            consensus_wait = row.reason in {"qa_promotion_dispatch_unknown", "qa_promotion_merge_consensus_unavailable"}
+            consensus_wait = row.reason in {"qa_promotion_dispatch_unknown", "qa_promotion_merge_consensus_unavailable",
+                                            "qa_promotion_tracker_reconciliation_unavailable"}
             if row.state != "suspended" or (not consensus_wait and row.reason not in {"qa_promotion_busy", "host_or_effect_failure"}):
                 return False
             spec = store.campaign_spec(command.id)

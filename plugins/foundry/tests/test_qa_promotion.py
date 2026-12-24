@@ -160,10 +160,6 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
             assert events.count("confirm-merge") == before.count("confirm-merge")
             pr.base_sha = original_base
             promotion.mode = "disagreement"
-            with pytest.raises(CampaignRevalidationError, match="merge_consensus_unavailable"):
-                recovered.merge_issue(envelope, engage=None)
-            assert len(journal) == 1 and events.count("arm") == 1
-            promotion.mode = "ok"
             if reopen:
                 fresh = SimpleNamespace(**{**vars(pr), "number": 13, "url": url.replace("12", "13"),
                                            "state": "open", "merged": False, "merge_sha": None})
@@ -175,6 +171,16 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
             # Never close the wrong child, or delete a branch now reused by a PR.
             host.delete_branch = forbidden
             assert native["state"] == "review"
+            original_confirm = promotion.confirm_merge
+            def confirm_after_tracker(**request):
+                assert native["state"] == "done"
+                return original_confirm(**request)
+            promotion.confirm_merge = confirm_after_tracker
+            with pytest.raises(CampaignRevalidationError, match="merge_consensus_unavailable"):
+                recovered.merge_issue(envelope, engage=None)
+            assert len(journal) == 1 and events.count("arm") == 1
+            assert native["state"] == "done"
+            promotion.mode = "ok"
             recovered.merge_issue(envelope, engage=None)
             assert len(journal) == 1
             assert native["state"] == "done"
@@ -849,6 +855,10 @@ def test_qa_wait_never_hides_human_control_or_ordinary_pause(tmp_path, monkeypat
 @pytest.mark.parametrize("reason,sha,attempt,expected", [
     ("qa_promotion_dispatch_unknown", RESULT, "attempt-1", True),
     ("qa_promotion_merge_consensus_unavailable", RESULT, "attempt-1", True),
+    ("qa_promotion_tracker_reconciliation_unavailable", RESULT, "attempt-1", True),
+    ("qa_promotion_tracker_reconciliation_unavailable", None, "attempt-1", False),
+    ("qa_promotion_tracker_reconciliation_unavailable", HEAD, "attempt-1", False),
+    ("qa_promotion_tracker_reconciliation_unavailable", RESULT, "other", False),
     ("qa_promotion_dispatch_unknown", None, "attempt-1", False),
     ("qa_promotion_merge_consensus_unavailable", HEAD, "attempt-1", False),
     ("qa_promotion_merge_consensus_unavailable", RESULT, "other", False),
