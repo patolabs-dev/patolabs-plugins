@@ -717,6 +717,29 @@ def test_native_provider_start_and_restart_reach_parent_proof_boundary(tmp_path,
         provider, command, authorization = native_provider(packet, monkeypatch, client)
         if mode == "lost_merge_status":
             confirmations_before = events.count("confirm-merge")
+            for observation in ("unavailable", "open", "missing_sha"):
+                host = provider.qa_fixture.fixture_codehost
+                original = host.get_pr
+                injected = []
+                def transient_get(*args):
+                    value = original(*args)
+                    if value.merged and not injected:
+                        injected.append(True)
+                        if observation == "unavailable":
+                            raise OSError("temporary synthetic codehost read unavailable")
+                        return SimpleNamespace(**{**vars(value), "merged": observation == "missing_sha",
+                            "state": "closed" if observation == "missing_sha" else "open", "merge_sha": None})
+                    return value
+                monkeypatch.setattr(host, "get_pr", transient_get)
+                waiting = provider.resume(command, provider.resolve(item.id, _binding_digest(item)), authorization,
+                                          heartbeat=lambda: command, reconcile_capacity=lambda _: None)
+                primitive = CampaignEffectStore(tmp_path / "state" / "campaigns" / item.id / "primitive-receipts.sqlite3")
+                coordinate = primitive.qa_coordinate(merge[0])
+                assert injected and waiting.status == "paused"
+                assert provider.retains_qa_running_projection(command, waiting)
+                assert not coordinate.get("merge_result_sha") and events.count("confirm-merge") == confirmations_before
+                assert events.count("arm") == 1 and store.effect(item.id, packet["issue"], 1, "merge")[:3] == merge[:3]
+                provider, command, authorization = native_provider(packet, monkeypatch, client)
             monkeypatch.setattr(client, "status", lambda **_: None)
             lost = provider.resume(command, provider.resolve(item.id, _binding_digest(item)), authorization,
                                    heartbeat=lambda: command, reconcile_capacity=lambda _: None)
