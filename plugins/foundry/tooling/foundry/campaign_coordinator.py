@@ -3784,6 +3784,29 @@ class CampaignCoordinator:
             resume_reason = "host_recovered"
         elif row.state == "suspended" and row.reason in _REVALIDATABLE_GATE_REASONS:
             resume_reason = "proof_available"
+        elif row.state == "suspended" and row.reason == "qa_promotion_busy":
+            # Admission busy happens before engage. Revalidate only this durable,
+            # unengaged merge intent; the next normal scan retries reservation.
+            candidates = []
+            for wave in spec.waves:
+                for issue_id in wave:
+                    issue = self.store.issue(spec.campaign_id, issue_id)
+                    if issue["next_step"] != "merge" or issue["state"] == "merged":
+                        continue
+                    effect = self.store.effect(spec.campaign_id, issue_id, issue["attempt"], "merge")
+                    # A sibling may have completed its pre-merge gates after
+                    # this campaign suspended but not created a merge intent.
+                    # No effect record means it has not entered this boundary.
+                    if effect is None:
+                        continue
+                    envelope = self._envelope(spec, issue_id, issue["attempt"], "merge")
+                    if (effect[:3] != (envelope.effect_id, envelope.work_id, "intent")
+                            or effect[3:] != (None, 0, None, None, None)):
+                        return False
+                    candidates.append(issue_id)
+            if not candidates or self.store.engaged_merge_issues(spec.campaign_id):
+                return False
+            resume_reason = "campaign_revalidated"
         elif row.state == "suspended" and row.reason == "parent_acceptance_failure":
             advancement_record = self.store.parent_snapshot_advancement(
                 spec.campaign_id,

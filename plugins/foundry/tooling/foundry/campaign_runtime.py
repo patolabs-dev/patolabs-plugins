@@ -58,6 +58,10 @@ from foundry.campaign_coordinator import (
     _sqlite_identity_window,
     _verify_new_sqlite_descriptor,
 )
+from foundry.qa_promotion import (
+    QAPromotionPort, QAPromotionFixture, SyntheticQAMergeChild,
+    held_cas, armed_deadline, reconcile_status,
+)
 from foundry.command_worker import (
     RecipeResumeAuthority,
     MAX_RECEIPT_BYTES,
@@ -196,6 +200,9 @@ class CampaignEffectStore:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS qa_promotion_coordinates (
+                  effect_id TEXT PRIMARY KEY, record_json TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS primitive_receipts (
                   effect_id TEXT PRIMARY KEY, binding_digest TEXT NOT NULL,
                   campaign_id TEXT NOT NULL, issue_id TEXT NOT NULL,
@@ -241,6 +248,65 @@ class CampaignEffectStore:
             )
         if connection_guard is None:
             self.path.chmod(0o600)
+
+    def qa_coordinate(self, effect_id: str) -> dict | None:
+        """Independent observers may read coordinates, never source evidence."""
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT record_json FROM qa_promotion_coordinates WHERE effect_id = ?",
+                (effect_id,),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def record_qa_coordinate(self, envelope, *, payload, cas, phase, attempt_id, armed=None):
+        record = {"envelope": asdict(envelope), "attempt_id": attempt_id,
+                  "payload": payload, "cas": cas, "phase": phase, "armed": armed}
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT record_json FROM qa_promotion_coordinates WHERE effect_id = ?",
+                (envelope.effect_id,),
+            ).fetchone()
+            prior = json.loads(row[0]) if row else None
+            if prior is not None:
+                immutable = ("envelope", "attempt_id", "payload", "cas")
+                allowed = {("held", "arm_intent"), ("arm_intent", "armed")}
+                if (any(prior[k] != record[k] for k in immutable)
+                        or ((prior["phase"], phase) not in allowed and prior != record)):
+                    raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+            elif phase != "held":
+                raise CampaignRevalidationError("qa_promotion_coordinate_missing")
+            connection.execute(
+                "INSERT OR REPLACE INTO qa_promotion_coordinates VALUES (?, ?)",
+                (envelope.effect_id, _canonical(record).decode()),
+            )
+        return record
+
+    def record_qa_merge_result(self, envelope, result_sha, *, attempt_id):
+        """Persist the exact observed result of an already armed synthetic merge."""
+        if not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None:
+            raise CampaignRevalidationError("qa_promotion_merge_result_unknown")
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT record_json FROM qa_promotion_coordinates WHERE effect_id = ?",
+                (envelope.effect_id,),
+            ).fetchone()
+            if row is None:
+                raise CampaignRevalidationError("qa_promotion_coordinate_missing")
+            record = json.loads(row[0])
+            if (record.get("phase") != "armed" or not isinstance(record.get("armed"), dict)
+                    or record.get("attempt_id") != attempt_id
+                    or any(record["envelope"].get(key) != value for key, value in asdict(envelope).items()
+                           if key not in {"lease_id", "lease_expires_at"})
+                    or result_sha == record["payload"]["pr"]["head_sha"]
+                    or record.get("merge_result_sha", result_sha) != result_sha):
+                raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+            record["merge_result_sha"] = result_sha
+            connection.execute(
+                "UPDATE qa_promotion_coordinates SET record_json = ? WHERE effect_id = ?",
+                (_canonical(record).decode(), envelope.effect_id),
+            )
 
     def _connect(self) -> sqlite3.Connection:
         with _sqlite_identity_window(
@@ -367,9 +433,9 @@ class CampaignEffectStore:
         """Corroborate every parent-proof child with the primitive merge journal."""
         with self._lock, self._connect() as connection:
             rows = connection.execute(
-                "SELECT effect_id, binding_digest, campaign_id, issue_id, attempt, "
-                "step, status, proof_digest, pr_number, head_sha, base_sha, updated_at "
-                "FROM primitive_receipts "
+                "SELECT r.effect_id, binding_digest, campaign_id, issue_id, attempt, "
+                "step, status, proof_digest, pr_number, head_sha, base_sha, updated_at, q.record_json "
+                "FROM primitive_receipts r LEFT JOIN qa_promotion_coordinates q ON q.effect_id = r.effect_id "
                 "WHERE campaign_id = ? AND step = 'merge' ORDER BY issue_id, attempt",
                 (proof.campaign_id,),
             ).fetchall()
@@ -383,7 +449,7 @@ class CampaignEffectStore:
         for row in rows:
             (
                 effect_id, binding_digest, campaign_id, issue_id, attempt,
-                step, status, proof_digest, pr_number, head_sha, base_sha, updated_at,
+                step, status, proof_digest, pr_number, head_sha, base_sha, updated_at, qa_record,
             ) = row
             if (type(attempt) is not int or attempt < 1
                     or type(pr_number) is not int or pr_number < 1
@@ -394,9 +460,25 @@ class CampaignEffectStore:
             material = _digest([
                 proof.binding_digest, issue_id, attempt, "merge",
             ])
+            result_sha = head_sha
+            if qa_record is not None:
+                try:
+                    record = json.loads(qa_record)
+                    envelope, pr = record["envelope"], record["payload"]["pr"]
+                    result_sha = record["merge_result_sha"]
+                    if (record["phase"] != "armed" or not isinstance(record["armed"], dict)
+                            or (envelope["effect_id"], envelope["binding_digest"], envelope["campaign_id"],
+                                envelope["issue_id"], envelope["attempt"], envelope["step"])
+                            != (effect_id, binding_digest, campaign_id, issue_id, attempt, step)
+                            or (pr["number"], pr["head_sha"], pr["base_sha"]) != (pr_number, head_sha, base_sha)
+                            or not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None
+                            or result_sha == head_sha):
+                        raise ValueError
+                except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+                    raise CampaignError("reçu primitive merge parent contradictoire") from None
             receipt_proofs = {
-                _digest([effect_id, pr_number, head_sha]),
-                _digest([effect_id, pr_number, head_sha, "reconciled"]),
+                _digest([effect_id, pr_number, result_sha]),
+                _digest([effect_id, pr_number, result_sha, "reconciled"]),
             }
             if ((effect_id, proof_digest) != expected.get(issue_id)
                     or effect_id != f"effect-{material[:32]}"
@@ -784,7 +866,24 @@ class FoundryPrimitiveRunner:
         execution_receipts: ExecutionReceiptStore | None = None,
         attempt_id: str | None = None,
         devhub_consent: DevHubConsentPort | None = None,
+        qa_promotion: QAPromotionPort | None = None,
+        qa_codehost: object | None = None,
+        qa_child: SyntheticQAMergeChild | None = None,
+        qa_native_lease_id: str | None = None,
     ):
+        if qa_promotion is not None and devhub_consent is None:
+            raise ValueError("QA promotion requires the native named consent boundary")
+        if qa_codehost is not None and (qa_promotion is None
+                or getattr(qa_codehost, "isolated_qa", False) is not True):
+            raise ValueError("explicit QA codehost required")
+        if ((qa_promotion is not None and (type(qa_child) is not SyntheticQAMergeChild
+                or qa_child.codehost is not qa_codehost))
+                or (qa_promotion is None and qa_child is not None)):
+            raise ValueError("explicit synthetic QA child required")
+        self.qa_codehost = qa_codehost
+        self.qa_child = qa_child
+        self.qa_native_lease_id = qa_native_lease_id
+        self.qa_promotion = qa_promotion
         self.devhub_consent = devhub_consent
         self.root = Path(root).expanduser().resolve()
         if not self.root.is_dir():
@@ -793,7 +892,7 @@ class FoundryPrimitiveRunner:
         self.worktree_directory.mkdir(parents=True, exist_ok=True)
         self.worktree_directory.chmod(0o700)
         self.receipts = receipts
-        self.runner = runner
+        self.runner = self._forbidden_qa_child if qa_promotion is not None else runner
         self.now_ms = now_ms or (lambda: int(time.time() * 1000))
         if attempt_id is not None and _IDENTIFIER.fullmatch(attempt_id) is None:
             raise ValueError("identité de tentative campagne invalide")
@@ -802,7 +901,13 @@ class FoundryPrimitiveRunner:
         self.tooling_root = Path(__file__).resolve().parents[1]
         self._worktree_lock = threading.RLock()
 
+    @staticmethod
+    def _forbidden_qa_child(*_args, **_kwargs):
+        raise CampaignRevalidationError("qa_promotion_external_child_forbidden")
+
     def _run(self, argv: list[str], *, cwd: Path, operation: str, env=None, pass_fds=()):
+        if self.qa_promotion is not None:
+            raise CampaignRevalidationError("qa_promotion_external_child_forbidden")
         try:
             completed = self.runner(
                 argv, cwd=cwd, capture_output=True, text=True,
@@ -836,6 +941,8 @@ class FoundryPrimitiveRunner:
         return tree_sha
 
     def worktree(self, campaign_id: str, issue_id: str) -> Path:
+        if self.qa_promotion is not None:
+            raise CampaignRevalidationError("qa_promotion_synthetic_worktree_required")
         if (_IDENTIFIER.fullmatch(campaign_id) is None
                 or re.fullmatch(r"[A-Z][A-Z0-9]{1,15}-[1-9][0-9]*", issue_id) is None):
             raise CampaignError("identité de worktree campagne invalide")
@@ -863,6 +970,8 @@ class FoundryPrimitiveRunner:
         ci_effect_id: str | None = None,
         review_effect_id: str | None = None,
     ) -> object:
+        if self.qa_promotion is not None and (merge_boundary_check is None or action != "merge"):
+            raise CampaignRevalidationError("qa_promotion_synthetic_primitive_required")
         cwd = (
             self.root if action == "close-epic"
             else self.worktree(envelope.campaign_id, envelope.issue_id)
@@ -906,11 +1015,19 @@ class FoundryPrimitiveRunner:
             environment["PATH"] = os.pathsep.join(trusted_path)
             try:
                 with bridge(merge_boundary_check) as (descriptor, invoked, failure, not_dispatched):
-                    result = self._run(
-                        [sys.executable, "-I", "-S", str(entry), review_effect_id,
-                         envelope.issue_id, extra[0], str(descriptor), ci_effect_id], cwd=cwd, operation=action, env=environment,
-                        pass_fds=(descriptor,),
-                    )
+                    if self.qa_promotion is not None:
+                        if type(self.qa_child) is not SyntheticQAMergeChild:
+                            raise CampaignRevalidationError("qa_promotion_synthetic_child_required")
+                        result = self.qa_child.merge(
+                            review_effect_id=review_effect_id, issue_id=envelope.issue_id,
+                            number=extra[0], descriptor=descriptor, ci_effect_id=ci_effect_id,
+                        )
+                    else:
+                        result = self._run(
+                            [sys.executable, "-I", "-S", str(entry), review_effect_id,
+                             envelope.issue_id, extra[0], str(descriptor), ci_effect_id], cwd=cwd, operation=action, env=environment,
+                            pass_fds=(descriptor,),
+                        )
             except RuntimeError:
                 if invoked and not_dispatched:
                     raise KnownMergeNotDispatched("named_merge_certainly_unsent") from None
@@ -936,15 +1053,28 @@ class FoundryPrimitiveRunner:
         branch = self._git("branch", "--show-current", cwd=worktree)
         if not branch:
             raise CampaignError("branche d'issue absente")
-        codehost = foundry.codehost(cwd=str(self.root))
+        codehost = (self.qa_codehost if self.qa_codehost is not None
+                    else foundry.codehost(cwd=str(self.root)))
         repo = codehost.resolve_repo(str(self.root))
-        candidates = codehost.list_prs(repo, branch)
-        opened = [item for item in candidates if item.state == "open"]
-        usable = opened if len(opened) == 1 else [
-            item for item in candidates if item.state == "open" or item.merged]
-        if len(usable) != 1:
-            raise CampaignError("PR d'issue absente ou ambiguë")
-        pr = codehost.get_pr(repo, usable[0].number)
+        # A durable QA dispatch binds the original PR by number, even if a
+        # later PR on the same branch is open. Never discover a replacement.
+        durable = (self.receipts.qa_coordinate(envelope.effect_id)
+                   if self.qa_promotion is not None and envelope.step == "merge" else None)
+        if durable is not None:
+            if (any(durable["envelope"][key] != value for key, value in asdict(envelope).items()
+                    if key not in {"lease_id", "lease_expires_at"})
+                    or durable["attempt_id"] != self.attempt_id
+                    or durable["payload"]["pr"]["repository"] != repo):
+                raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+            pr = codehost.get_pr(repo, durable["payload"]["pr"]["number"])
+        else:
+            candidates = codehost.list_prs(repo, branch)
+            opened = [item for item in candidates if item.state == "open"]
+            usable = opened if len(opened) == 1 else [
+                item for item in candidates if item.state == "open" or item.merged]
+            if len(usable) != 1:
+                raise CampaignError("PR d'issue absente ou ambiguë")
+            pr = codehost.get_pr(repo, usable[0].number)
         if (pr.head != branch or not isinstance(pr.sha, str)
                 or _SHA.fullmatch(pr.sha) is None or not isinstance(pr.base_sha, str)
                 or _SHA.fullmatch(pr.base_sha) is None):
@@ -1347,11 +1477,79 @@ class FoundryPrimitiveRunner:
         except (CampaignRevalidationError, RoutingConfigError):
             return persist(None)
 
+    def _require_qa_pr_coordinate(self, envelope, durable, repo, pr):
+        if (durable is None or durable["attempt_id"] != self.attempt_id
+                or any(durable["envelope"][key] != value for key, value in asdict(envelope).items()
+                       if key not in {"lease_id", "lease_expires_at"})):
+            raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+        exact = durable["payload"]["pr"]
+        if (repo, pr.number, pr.url, pr.sha, pr.base, pr.base_sha) != (
+                exact["repository"], exact["number"], exact["url"], exact["head_sha"],
+                exact["base"], exact["base_sha"]):
+            raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+        return exact
+
+    def _record_qa_squash_observation(self, envelope, durable, repo, pr):
+        """One observation gate for the first post-dispatch GET and all recovery GETs."""
+        exact = self._require_qa_pr_coordinate(envelope, durable, repo, pr)
+        if durable["phase"] != "armed" or not isinstance(durable.get("armed"), dict):
+            raise CampaignRevalidationError("qa_promotion_dispatch_held")
+        result_sha = getattr(pr, "merge_sha", None)
+        # GitHub can expose a provisional test-merge SHA on an open PR, or
+        # inconsistent merged/state metadata while the observation catches up.
+        # Neither is authority to record a result or repeat the spent dispatch.
+        if pr.state == "closed" and pr.merged is False:
+            raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+        if pr.state != "closed" or pr.merged is not True or result_sha in (None, ""):
+            raise CampaignRevalidationError("qa_promotion_merge_observation_pending")
+        if (not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None
+                or result_sha in (exact["head_sha"], exact["base_sha"])):
+            raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+        # The store rechecks the immutable dispatch and refuses a different
+        # result once a positive observation has been persisted.
+        self.receipts.record_qa_merge_result(envelope, result_sha, attempt_id=self.attempt_id)
+        return result_sha
+
+    def _confirm_qa_merge_result(self, envelope, result_sha):
+        """Corroborate only a worker fact recorded by the shared observation gate."""
+        record = self.receipts.qa_coordinate(envelope.effect_id)
+        if record is None or record.get("merge_result_sha") != result_sha:
+            raise CampaignRevalidationError("qa_promotion_merge_result_unknown")
+        response = self.qa_promotion.confirm_merge(project=envelope.project, command_id=envelope.command_id,
+            payload={"reservation_id": record["cas"]["id"], "dispatch_id": record["armed"]["dispatch_id"],
+                     "request_id": record["payload"]["request_id"], "merge_commit_sha": result_sha})
+        try:
+            reconcile_status(response, record)
+        except CampaignRevalidationError:
+            # This is after the exact local result has been persisted, not an
+            # ambiguous first arm. The same confirmation can be replayed safely.
+            raise CampaignRevalidationError("qa_promotion_merge_consensus_unavailable") from None
+        if response.get("merge_result_sha") != result_sha:
+            raise CampaignRevalidationError("qa_promotion_merge_consensus_unavailable")
+
     def merge_issue(
         self, envelope: EffectEnvelope, *,
         engage: Callable[[], None] | None = None,
     ) -> StepReceipt | None:
         _worktree, _codehost, _repo, pr = self._codehost_coordinates(envelope)
+        qa_result_sha = None
+        if self.qa_promotion is not None:
+            durable = self.receipts.qa_coordinate(envelope.effect_id)
+            if durable is not None:
+                self._require_qa_pr_coordinate(envelope, durable, _repo, pr)
+                if engage is None and durable["phase"] == "armed" and isinstance(durable.get("armed"), dict):
+                    # Persist the exact positive local observation before DevHub
+                    # status can fail. The same gate validates initial and resumed reads.
+                    qa_result_sha = self._record_qa_squash_observation(envelope, durable, _repo, pr)
+                status = self.qa_promotion.status(
+                    project=envelope.project, command_id=envelope.command_id,
+                    request_id=durable["payload"]["request_id"], reservation_id=durable["cas"]["id"],
+                )
+                reconcile_status(status, durable)
+                if engage is not None or not pr.merged:
+                    raise CampaignRevalidationError("qa_promotion_dispatch_held")
+            elif engage is None or pr.merged:
+                raise CampaignRevalidationError("qa_promotion_coordinate_missing")
         if getattr(pr, "merged", False):
             # Reconciliation after a crash must observe the already-merged exact
             # PR before asking whether a now-expired approval can authorize a new
@@ -1360,8 +1558,20 @@ class FoundryPrimitiveRunner:
             # convenient fast-path for an independently merged PR.
             if engage is not None:
                 raise CampaignError("merge observé sans engagement durable")
+            result_sha = pr.sha
+            if self.qa_promotion is not None:
+                if qa_result_sha is None:
+                    raise CampaignRevalidationError("qa_promotion_dispatch_held")
+                result_sha = qa_result_sha
+                # The native merge may have stopped before its tracker write.
+                # Reconcile the original merged child via the existing native
+                # issue gate before admitting worker proof at DevHub. No
+                # codehost dispatch or branch cleanup is possible here.
+                self.qa_child.reconcile_merged(issue_id=envelope.issue_id,
+                    exact=durable["payload"]["pr"], result_sha=result_sha)
+                self._confirm_qa_merge_result(envelope, result_sha)
             receipt = self._receipt(
-                envelope, "completed", [envelope.effect_id, pr.number, pr.sha, "reconciled"],
+                envelope, "completed", [envelope.effect_id, pr.number, result_sha, "reconciled"],
             )
             return self.receipts.record(
                 envelope, receipt, pr_number=pr.number, head_sha=pr.sha,
@@ -1410,6 +1620,29 @@ class FoundryPrimitiveRunner:
                 if coordinates.get("review_digest") != expected["review_digest"]:
                     raise CampaignRevalidationError("merge_recipe_review_changed")
 
+                promotion_payload = None
+                promotion_cas = None
+                if self.qa_promotion is not None:
+                    # The coordinator journal's lease is local. DevHub's
+                    # admission CAS requires the exact native worker lease.
+                    if (not isinstance(self.qa_native_lease_id, str)
+                            or _IDENTIFIER.fullmatch(self.qa_native_lease_id) is None):
+                        raise CampaignRevalidationError("qa_promotion_native_lease_missing")
+                    promotion_payload = {
+                        "request_id": human[0].effect_id, "lease_id": self.qa_native_lease_id,
+                        "pr": {"repository": _repo, "number": pr.number, "url": pr.url,
+                               "base": pr.base, "base_sha": pr.base_sha, "head_sha": pr.sha,
+                               "review_digest": review[0].proof_digest,
+                               "ci_digest": ci[0].proof_digest},
+                    }
+                    promotion_cas = held_cas(self.qa_promotion.reserve(
+                        project=envelope.project, command_id=envelope.command_id,
+                        payload=promotion_payload,
+                    ))
+                    self.receipts.record_qa_coordinate(
+                        envelope, payload=promotion_payload, cas=promotion_cas,
+                        phase="held", attempt_id=self.attempt_id,
+                    )
                 issue_version = None
 
                 def final_authority() -> int:
@@ -1420,6 +1653,26 @@ class FoundryPrimitiveRunner:
                     if observed is None or observed[0] <= self.now_ms():
                         raise CampaignRevalidationError("human_gate_expired")
                     deadline, issue_version = observed
+                    if self.qa_promotion is not None:
+                        # The server consumes arm authority once. Lost responses and
+                        # replays cannot authorize dispatch, even before local marking.
+                        self.receipts.record_qa_coordinate(
+                            envelope, payload=promotion_payload, cas=promotion_cas,
+                            phase="arm_intent", attempt_id=self.attempt_id,
+                        )
+                        armed = self.qa_promotion.arm(
+                            project=envelope.project, command_id=envelope.command_id,
+                            payload={**promotion_payload, "cas": promotion_cas},
+                        )
+                        deadline = min(deadline, envelope.lease_expires_at, armed_deadline(
+                            armed, promotion_cas, now_ms=self.now_ms(),
+                        ))
+                        self.receipts.record_qa_coordinate(
+                            envelope, payload=promotion_payload, cas=promotion_cas,
+                            phase="armed", attempt_id=self.attempt_id,
+                            armed={key: armed[key] for key in
+                                   ("id", "version", "context_digest", "dispatch_id", "deadline_ms")},
+                        )
                     return deadline
 
                 # Coordinator adds the authority observation, local approval,
@@ -1433,8 +1686,15 @@ class FoundryPrimitiveRunner:
                 envelope, "merge", str(pr.number), merge_boundary_check=before_write,
                 ci_effect_id=ci[0].effect_id, review_effect_id=review[0].effect_id,
             )
+        result_sha = pr.sha
+        if self.qa_promotion is not None:
+            observed_pr = _codehost.get_pr(_repo, pr.number)
+            result_sha = self._record_qa_squash_observation(
+                envelope, self.receipts.qa_coordinate(envelope.effect_id), _repo, observed_pr,
+            )
+            self._confirm_qa_merge_result(envelope, result_sha)
         receipt = self._receipt(
-            envelope, "completed", [envelope.effect_id, pr.number, pr.sha],
+            envelope, "completed", [envelope.effect_id, pr.number, result_sha],
         )
         return self.receipts.record(
             envelope, receipt, pr_number=pr.number, head_sha=pr.sha,
@@ -2538,7 +2798,20 @@ class CampaignCommandEffectProvider:
         consent_port_factory: Callable[[DevHubCommand], DevHubConsentPort] | None = None,
         consent_resume_reader: Callable[[DevHubCommand, EffectReceipt], RecipeResumeAuthority | None] | None = None,
         recipe_client: DevHubCommandClient | None = None,
+        qa_fixture: QAPromotionFixture | None = None,
     ):
+        if qa_fixture is not None:
+            if (not isinstance(qa_fixture, QAPromotionFixture) or recipe_client is None
+                    or consent_port_factory is not None
+                    or primitive_runner is not FoundryPrimitiveRunner
+                    or executor_factory is not IsolatedClaudeIssueExecutor
+                    or qa_fixture.primitive_runner is FoundryPrimitiveRunner
+                    or qa_fixture.executor_factory is IsolatedClaudeIssueExecutor):
+                raise ValueError("explicit native QA fixture composition required")
+            primitive_runner = qa_fixture.primitive_runner
+            executor_factory = qa_fixture.executor_factory
+            implementation_runner = FoundryPrimitiveRunner._forbidden_qa_child
+        self.qa_fixture = qa_fixture
         self.recipe_client = recipe_client
         if consent_resume_reader is not None and consent_port_factory is None:
             raise ValueError("lecteur de reprise sans port de recette")
@@ -2700,6 +2973,80 @@ class CampaignCommandEffectProvider:
         _store, issue, _attempt, _effect_id, _binding = checkpoint
         return {"issue_id": issue, "attempt_id": effect.attempt_id,
                 "receipts": dict.fromkeys(("pr", "review", "ci", "merge", "epic_closure"))}
+
+    def retains_qa_running_projection(self, command: DevHubCommand, effect: EffectReceipt) -> bool:
+        """Keep the already-consumed named resume while QA promotion is in flight.
+
+        A technical target wait is not a new human gate. Publishing a second
+        untyped pause would invalidate the exact consumed named recipe and strand
+        subsequent waves. The independent DevHub QA reservation/target projection
+        exposes the wait as blocked. No new event, receipt or dispatch authority is
+        created here. Ordinary campaigns and explicit human controls are excluded.
+        """
+        if (self.qa_fixture is None or command.state != "running" or command.projection_stale
+                or command.lease is None or effect.status != "paused" or effect.effect_id != command.id
+                or not self.qa_fixture.permits(command, _binding_digest(command))
+                or effect.attempt_id is None or effect.attempt_id != self._persisted_attempt_id(command)):
+            return False
+        root = self.state / "campaigns" / command.id
+        try:
+            store = CampaignStore(root / "campaign.sqlite3")
+            row = store.campaign(command.id)
+            consensus_wait = row.reason in {"qa_promotion_dispatch_unknown", "qa_promotion_merge_consensus_unavailable",
+                                            "qa_promotion_tracker_reconciliation_unavailable"}
+            observation_wait = row.reason == "qa_promotion_merge_observation_pending"
+            if row.state != "suspended" or (not consensus_wait and not observation_wait
+                    and row.reason not in {"qa_promotion_busy", "host_or_effect_failure"}):
+                return False
+            spec = store.campaign_spec(command.id)
+            engaged = store.engaged_merge_issues(command.id)
+            candidates = []
+            for wave in spec.waves:
+                for issue_id in wave:
+                    child = store.issue(command.id, issue_id)
+                    intent = store.effect(command.id, issue_id, child["attempt"], "merge")
+                    if child["next_step"] == "merge" and intent is not None and intent[2] == "intent":
+                        candidates.append((issue_id, child["attempt"], intent[0]))
+            if row.reason == "qa_promotion_busy":
+                return bool(candidates) and not engaged
+            primitive = CampaignEffectStore(root / "primitive-receipts.sqlite3")
+            def exact_armed_result(issue_id, attempt, effect_id):
+                coordinate = primitive.qa_coordinate(effect_id)
+                if (not coordinate or coordinate.get("phase") != "armed"
+                        or coordinate.get("attempt_id") != effect.attempt_id):
+                    return False
+                envelope, armed, cas = coordinate.get("envelope"), coordinate.get("armed"), coordinate.get("cas")
+                # Every retained post-dispatch wait must bind the same effect,
+                # command, project and attempt. A merely held/unknown first arm
+                # never becomes an observation wait. This grants no authority.
+                if (not isinstance(envelope, dict) or not isinstance(armed, dict) or not isinstance(cas, dict)
+                        or any(envelope.get(k) != v for k, v in {
+                            "campaign_id": command.id, "command_id": command.id, "project": command.project,
+                            "issue_id": issue_id, "attempt": attempt, "step": "merge", "effect_id": effect_id,
+                            "binding_digest": spec.binding_digest,
+                        }.items())
+                        or not isinstance(armed.get("dispatch_id"), str)
+                        or _IDENTIFIER.fullmatch(armed["dispatch_id"]) is None
+                        or not isinstance(cas.get("id"), str) or _IDENTIFIER.fullmatch(cas["id"]) is None
+                        or not isinstance(cas.get("context_digest"), str) or re.fullmatch(r"[0-9a-f]{64}", cas["context_digest"]) is None
+                        or any(armed.get(k) != cas.get(k) for k in ("id", "context_digest"))
+                        or type(cas.get("version")) is not int or type(armed.get("version")) is not int
+                        or armed["version"] <= cas["version"] or type(armed.get("deadline_ms")) is not int):
+                    return False
+                if not consensus_wait:
+                    return True
+                # Only a proven local squash result on this exact dispatched
+                # merge may preserve a consumed running boundary after a lost
+                # status/confirmation response. Never treat a lost first arm
+                # or a coincidental merged PR as a resumable confirmation.
+                sha = coordinate.get("merge_result_sha")
+                return (isinstance(sha, str) and _SHA.fullmatch(sha) is not None
+                        and sha != coordinate["payload"]["pr"]["head_sha"])
+            return bool(engaged) and all(
+                any(issue_id == child_id and exact_armed_result(issue_id, attempt, effect_id)
+                    for issue_id, attempt, effect_id in candidates) for child_id in engaged)
+        except (CampaignError, OSError, sqlite3.Error):
+            return False
 
     def read_recipe_resume_provenance(self, command: DevHubCommand, effect: EffectReceipt):
         if (effect.effect_id != command.id or effect.attempt_id is None
@@ -3399,12 +3746,32 @@ class CampaignCommandEffectProvider:
             if not isinstance(port, DevHubConsentPort):
                 raise CampaignRevalidationError("devhub_recipe_authority_unavailable")
             consent_options["devhub_consent"] = port
+        if self.qa_fixture is not None:
+            transport = RecipeConsentHttpReader.from_scoped_client(self.recipe_client)
+            if (not self.qa_fixture.permits(command, _binding_digest(command))
+                    or transport.mode(command=command) != "named-v2"
+                    or "devhub_consent" not in consent_options
+                    or self._verified_recipe_plan(command, authority, transport) is None):
+                raise CampaignRevalidationError("qa_promotion_fixture_scope_unknown")
+            consent_options["qa_promotion"] = self.qa_fixture.client
+            consent_options["qa_codehost"] = self.qa_fixture.fixture_codehost
+            consent_options["qa_child"] = self.qa_fixture.synthetic_child
+            if command.lease is None:
+                raise CampaignRevalidationError("qa_promotion_native_lease_missing")
+            consent_options["qa_native_lease_id"] = command.lease.id
         primitives = self.primitive_runner_factory(
             self.root, worktree_directory=self.state / "worktrees",
             receipts=effects, now_ms=self.source.now_ms,
             execution_receipts=self.execution_receipts,
             attempt_id=attempt_id, **consent_options,
         )
+        if self.qa_fixture is not None and (
+                not isinstance(primitives, FoundryPrimitiveRunner)
+                or primitives.qa_promotion is not self.qa_fixture.client
+                or primitives.qa_codehost is not self.qa_fixture.fixture_codehost
+                or primitives.qa_child is not self.qa_fixture.synthetic_child
+                or primitives.qa_native_lease_id != command.lease.id):
+            raise CampaignRevalidationError("qa_promotion_synthetic_primitive_required")
         store = CampaignStore(campaign_dir / "campaign.sqlite3")
         pipeline = TrustedCampaignPipeline(
             command, self.source, primitives,
@@ -3427,6 +3794,8 @@ class CampaignCommandEffectProvider:
             cost_ceiling_cents=profile.provider_invocation_ceiling_cents,
             runner=self.implementation_runner,
         )
+        if self.qa_fixture is not None and isinstance(executor, IsolatedClaudeIssueExecutor):
+            raise CampaignRevalidationError("qa_promotion_synthetic_executor_required")
         def control(_spec: CampaignSpec) -> str | None:
             latest = heartbeat()
             state = getattr(latest, "state", command.state)

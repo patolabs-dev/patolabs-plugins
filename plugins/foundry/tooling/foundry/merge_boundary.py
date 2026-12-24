@@ -117,7 +117,7 @@ def require_live_deadline(approved, *, checked=None):
         raise BoundaryRefused("named merge boundary deadline unavailable or elapsed")
 
 
-def main(argv=None):
+def main(argv=None, *, qa_adapters=None):
     """Called only by the campaign runner for a named merge."""
     from foundry import issue
 
@@ -145,8 +145,9 @@ def main(argv=None):
             return approved
 
         try:
+            kwargs = {"qa_adapters": qa_adapters} if qa_adapters is not None else {}
             issue.merge(args[1], args[2], before_codehost_write=before_write,
-                        ci_effect_id=args[4], review_effect_id=args[0])
+                        ci_effect_id=args[4], review_effect_id=args[0], **kwargs)
         except BoundaryRefused:
             if admitted:
                 with suppress(OSError):

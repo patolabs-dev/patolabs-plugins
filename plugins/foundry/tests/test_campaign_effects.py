@@ -969,7 +969,7 @@ def _coordinates_runner(monkeypatch, prs):
 
     monkeypatch.setattr(cr.foundry, "codehost", lambda cwd=None: Host())
     runner = SimpleNamespace(
-        root="/repo", worktree=lambda campaign, issue: "/wt",
+        root="/repo", worktree=lambda campaign, issue: "/wt", qa_codehost=None, qa_promotion=None,
         _git=lambda *args, **kwargs: "fix/demo-7",
     )
     envelope = SimpleNamespace(campaign_id="c", issue_id="APP-2")
