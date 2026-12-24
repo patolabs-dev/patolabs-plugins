@@ -171,11 +171,16 @@ retains that already published running boundary; it never creates another
 resume event or grants new dispatch authority. Local state is suspended and
 the authenticated DevHub lot projects a shared-target or unresolved-proof
 blocker. During recovery of an already-dispatched, exactly matched armed PR,
-the distinct squash SHA observed from the codehost is persisted before the
-first DevHub status read. A missing status or confirmation response therefore
-cannot erase the consumed native boundary. Remote status and confirmation
-still gate completion; the worker replays only the original fact. A lost arm
-without a proven local result cannot use this rule. A real human
+an unavailable codehost read, a stale open PR or a merged PR without its squash
+SHA is an observation-only wait. The exact local arm and durable coordinator
+dispatch must still match the original command, attempt and effect. No result,
+tracker completion or worker confirmation is written from an incomplete read.
+Once the distinct squash SHA is observed it is persisted before the first
+DevHub status read, and the original linked child closes before worker
+confirmation. A missing status or confirmation cannot erase the consumed
+native boundary. Remote status and confirmation still gate completion; no
+inconclusive observation grants a retry, release or change of identity. An
+unconfirmed first arm and contradictory coordinates cannot use this rule. A real human
 pause/cancel and the next named human gate still use the ordinary lifecycle gates. This composition is explicitly isolated QA only;
 no provider/model, real codehost, production target or deployment is qualified.
 

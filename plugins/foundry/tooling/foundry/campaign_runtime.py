@@ -1509,22 +1509,29 @@ class FoundryPrimitiveRunner:
                 exact_pr = (_repo == exact["repository"] and pr.number == exact["number"]
                             and pr.url == exact["url"] and pr.sha == exact["head_sha"]
                             and pr.base == exact["base"] and pr.base_sha == exact["base_sha"])
-                # Only recovery of an exact armed squash can persist an observed
-                # local result before the first remote status read can fail. The
-                # remote corroboration still gates completion; all other paths
-                # retain the original dispatch refusal and status checks.
-                if (exact_pr and engage is None and pr.merged
-                        and durable["phase"] == "armed"):
+                if not exact_pr:
+                    raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+                # A spent, exactly armed dispatch may have an inconclusive
+                # codehost observation. This is observation-only waiting, not
+                # authority to retry the write, abandon the lane, or finish it.
+                # Keep the original named boundary until the sealed PR yields a
+                # distinct squash SHA (or a real contradictory observation).
+                if engage is None and durable["phase"] == "armed" and isinstance(durable.get("armed"), dict):
                     result_sha = getattr(pr, "merge_sha", None)
-                    if isinstance(result_sha, str) and _SHA.fullmatch(result_sha) is not None:
-                        self.receipts.record_qa_merge_result(envelope, result_sha, attempt_id=self.attempt_id)
+                    if ((pr.merged is False and pr.state == "open")
+                            or (pr.merged is True and pr.state == "closed")) and result_sha in (None, ""):
+                        raise CampaignRevalidationError("qa_promotion_merge_observation_pending")
+                    if (pr.merged is not True or pr.state != "closed"
+                            or not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None):
+                        raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+                    # Persist the positive local observation before the first
+                    # DevHub status read can fail; consensus still gates completion.
+                    self.receipts.record_qa_merge_result(envelope, result_sha, attempt_id=self.attempt_id)
                 status = self.qa_promotion.status(
                     project=envelope.project, command_id=envelope.command_id,
                     request_id=durable["payload"]["request_id"], reservation_id=durable["cas"]["id"],
                 )
                 reconcile_status(status, durable)
-                if not exact_pr:
-                    raise CampaignRevalidationError("qa_promotion_coordinate_changed")
                 if engage is not None or not pr.merged:
                     raise CampaignRevalidationError("qa_promotion_dispatch_held")
             elif engage is None or pr.merged:
@@ -2977,7 +2984,9 @@ class CampaignCommandEffectProvider:
             row = store.campaign(command.id)
             consensus_wait = row.reason in {"qa_promotion_dispatch_unknown", "qa_promotion_merge_consensus_unavailable",
                                             "qa_promotion_tracker_reconciliation_unavailable"}
-            if row.state != "suspended" or (not consensus_wait and row.reason not in {"qa_promotion_busy", "host_or_effect_failure"}):
+            observation_wait = row.reason == "qa_promotion_merge_observation_pending"
+            if row.state != "suspended" or (not consensus_wait and not observation_wait
+                    and row.reason not in {"qa_promotion_busy", "host_or_effect_failure"}):
                 return False
             spec = store.campaign_spec(command.id)
             engaged = store.engaged_merge_issues(command.id)
@@ -2987,14 +2996,32 @@ class CampaignCommandEffectProvider:
                     child = store.issue(command.id, issue_id)
                     intent = store.effect(command.id, issue_id, child["attempt"], "merge")
                     if child["next_step"] == "merge" and intent is not None and intent[2] == "intent":
-                        candidates.append((issue_id, intent[0]))
+                        candidates.append((issue_id, child["attempt"], intent[0]))
             if row.reason == "qa_promotion_busy":
                 return bool(candidates) and not engaged
             primitive = CampaignEffectStore(root / "primitive-receipts.sqlite3")
-            def exact_armed_result(effect_id):
+            def exact_armed_result(issue_id, attempt, effect_id):
                 coordinate = primitive.qa_coordinate(effect_id)
                 if (not coordinate or coordinate.get("phase") != "armed"
                         or coordinate.get("attempt_id") != effect.attempt_id):
+                    return False
+                envelope, armed, cas = coordinate.get("envelope"), coordinate.get("armed"), coordinate.get("cas")
+                # Every retained post-dispatch wait must bind the same effect,
+                # command, project and attempt. A merely held/unknown first arm
+                # never becomes an observation wait. This grants no authority.
+                if (not isinstance(envelope, dict) or not isinstance(armed, dict) or not isinstance(cas, dict)
+                        or any(envelope.get(k) != v for k, v in {
+                            "campaign_id": command.id, "command_id": command.id, "project": command.project,
+                            "issue_id": issue_id, "attempt": attempt, "step": "merge", "effect_id": effect_id,
+                            "binding_digest": spec.binding_digest,
+                        }.items())
+                        or not isinstance(armed.get("dispatch_id"), str)
+                        or _IDENTIFIER.fullmatch(armed["dispatch_id"]) is None
+                        or not isinstance(cas.get("id"), str) or _IDENTIFIER.fullmatch(cas["id"]) is None
+                        or not isinstance(cas.get("context_digest"), str) or re.fullmatch(r"[0-9a-f]{64}", cas["context_digest"]) is None
+                        or any(armed.get(k) != cas.get(k) for k in ("id", "context_digest"))
+                        or type(cas.get("version")) is not int or type(armed.get("version")) is not int
+                        or armed["version"] <= cas["version"] or type(armed.get("deadline_ms")) is not int):
                     return False
                 if not consensus_wait:
                     return True
@@ -3006,8 +3033,8 @@ class CampaignCommandEffectProvider:
                 return (isinstance(sha, str) and _SHA.fullmatch(sha) is not None
                         and sha != coordinate["payload"]["pr"]["head_sha"])
             return bool(engaged) and all(
-                any(issue_id == child_id and exact_armed_result(effect_id)
-                    for issue_id, effect_id in candidates) for child_id in engaged)
+                any(issue_id == child_id and exact_armed_result(issue_id, attempt, effect_id)
+                    for issue_id, attempt, effect_id in candidates) for child_id in engaged)
         except (CampaignError, OSError, sqlite3.Error):
             return False
 

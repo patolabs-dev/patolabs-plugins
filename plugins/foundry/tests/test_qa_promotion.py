@@ -159,6 +159,22 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
             assert not recovered.receipts.qa_coordinate(envelope.effect_id).get("merge_result_sha")
             assert events.count("confirm-merge") == before.count("confirm-merge")
             pr.base_sha = original_base
+            # Provider visibility can lag the actual squash. No confirmation,
+            # tracker write or new dispatch before exact positive observation.
+            for merged, state in ((False, "open"), (True, "closed")):
+                pr.merged, pr.state, pr.merge_sha = merged, state, None
+                before = list(events)
+                with pytest.raises(CampaignRevalidationError, match="qa_promotion_merge_observation_pending"):
+                    recovered.merge_issue(envelope, engage=None)
+                assert native["state"] == "review" and len(journal) == 1
+                assert not recovered.receipts.qa_coordinate(envelope.effect_id).get("merge_result_sha")
+                assert events.count("confirm-merge") == before.count("confirm-merge")
+            for merged, state, sha in ((False, "closed", None), (True, "closed", HEAD), (True, "closed", "invalid")):
+                pr.merged, pr.state, pr.merge_sha = merged, state, sha
+                with pytest.raises(CampaignRevalidationError, match="coordinate_changed"):
+                    recovered.merge_issue(envelope, engage=None)
+                assert native["state"] == "review" and len(journal) == 1
+            pr.merged, pr.state, pr.merge_sha = True, "closed", RESULT
             promotion.mode = "disagreement"
             if reopen:
                 fresh = SimpleNamespace(**{**vars(pr), "number": 13, "url": url.replace("12", "13"),
@@ -185,7 +201,7 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
             assert len(journal) == 1
             assert native["state"] == "done"
         else:
-            with pytest.raises(CampaignRevalidationError, match="dispatch_held"):
+            with pytest.raises(CampaignRevalidationError, match="merge_observation_pending"):
                 recovered.merge_issue(envelope, engage=None)
             assert not journal
         assert events.count("arm") == 1
@@ -853,6 +869,12 @@ def test_qa_wait_never_hides_human_control_or_ordinary_pause(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("reason,sha,attempt,expected", [
+    ("qa_promotion_merge_observation_pending", None, "attempt-1", True),
+    ("qa_promotion_merge_observation_pending", RESULT, "attempt-1", True),
+    ("qa_promotion_merge_observation_pending", None, "other", False),
+    ("qa_promotion_dispatch_held", None, "attempt-1", False),
+    ("merge_ambiguous", None, "attempt-1", False),
+    ("host_or_effect_failure", None, "attempt-1", True),
     ("qa_promotion_dispatch_unknown", RESULT, "attempt-1", True),
     ("qa_promotion_merge_consensus_unavailable", RESULT, "attempt-1", True),
     ("qa_promotion_tracker_reconciliation_unavailable", RESULT, "attempt-1", True),
@@ -876,10 +898,30 @@ def test_qa_confirmation_wait_requires_exact_armed_result(tmp_path, monkeypatch,
     provider._persisted_attempt_id = lambda _: "attempt-1"
     effect = EffectReceipt(c.id, "paused", "a"*64, 0, 0, "attempt-1", 1)
     store=SimpleNamespace(campaign=lambda _:SimpleNamespace(state="suspended",reason=reason),
-        campaign_spec=lambda _:SimpleNamespace(waves=(("NRP-2",),)), engaged_merge_issues=lambda _:("NRP-2",),
+        campaign_spec=lambda _:SimpleNamespace(waves=(("NRP-2",),),binding_digest="f"*64), engaged_merge_issues=lambda _:("NRP-2",),
         issue=lambda *_:{"attempt":1,"next_step":"merge"},effect=lambda *_:("exact-effect","work","intent"))
-    primitive=SimpleNamespace(qa_coordinate=lambda _:{"phase":"armed","attempt_id":attempt,
-        "merge_result_sha":sha,"payload":{"pr":{"head_sha":HEAD}}})
+    coordinate={"phase":"armed","attempt_id":attempt,"merge_result_sha":sha,
+        "payload":{"pr":{"head_sha":HEAD}},
+        "envelope":{"campaign_id":c.id,"command_id":c.id,"project":c.project,"issue_id":"NRP-2",
+                    "attempt":1,"step":"merge","effect_id":"exact-effect","binding_digest":"f"*64},
+        "cas":{"id":"reservation-1","context_digest":"e"*64,"version":1},
+        "armed":{"id":"reservation-1","context_digest":"e"*64,"dispatch_id":"dispatch-1","version":2,"deadline_ms":1000}}
+    primitive=SimpleNamespace(qa_coordinate=lambda _:coordinate)
     monkeypatch.setattr(runtime,"CampaignStore",lambda _:store)
     monkeypatch.setattr(runtime,"CampaignEffectStore",lambda _:primitive)
     assert provider.retains_qa_running_projection(c,effect) is expected
+    if reason == "qa_promotion_merge_observation_pending" and expected:
+        for key in coordinate["envelope"]:
+            with monkeypatch.context() as m:
+                m.setitem(coordinate["envelope"],key,"wrong")
+                assert not provider.retains_qa_running_projection(c,effect)
+        for phase in ("held", "arm_intent"):
+            with monkeypatch.context() as m:
+                m.setitem(coordinate,"phase",phase)
+                assert not provider.retains_qa_running_projection(c,effect)
+        with monkeypatch.context() as m:
+            m.setitem(coordinate,"armed",None)
+            assert not provider.retains_qa_running_projection(c,effect)
+        with monkeypatch.context() as m:
+            m.setattr(store,"engaged_merge_issues",lambda _:())
+            assert not provider.retains_qa_running_projection(c,effect)
