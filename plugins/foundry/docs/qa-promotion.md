@@ -63,8 +63,15 @@ The existing private SQLite `CampaignEffectStore` persists the exact immutable
 effect envelope, attempt, request, PR/gates, held CAS, arm intent and armed
 dispatch ID/deadline. An interrupted merge is reconciled via **GET**, exact stored
 identity and independently observed squash-result SHA; it is never dispatched
-a second time. An absent, changed or ambiguous response does not release a
-lane. The fixture-only `abandon_stored_unarmed_fixture` helper is an explicit
+a second time. The first GET after dispatch and every subsequent recovery GET
+pass the same exact PR/attempt/armed-dispatch gate before a squash result is
+recorded. Only a closed, merged PR with the exact sealed coordinates and a valid
+result distinct from its head and base can attest the squash. Open PRs (including
+provisional SHAs or inconsistent merged/state observations) and a missing result
+on a closed merged PR wait without recording a result, publishing a second
+named pause or dispatching again. True identity or terminal result conflicts
+fail closed. An absent, changed or ambiguous response does not release a lane.
+The fixture-only `abandon_stored_unarmed_fixture` helper is an explicit
 reconciliation action, not an automatic retry: it requires the locally held
 phase and exact server status before the native unarmed CAS. It can read back a
 previous completed abandon without another mutation; an arm intent, unknown
@@ -89,7 +96,11 @@ QA_PAIR_PYTHON=/absolute/path/to/python-with-pytest scripts/qa/plp434/run-local.
 ```
 
 The DevHub CI `tracker-qa-pair` job runs both native shared/distinct cases
-against the exact PR head and public Foundry pin. The native worker harness is
+against the exact PR head and public Foundry pin; its canonical protocol remains
+unchanged. The separate `paired-qa-legacy` workflow (job `tracker-qa-legacy`)
+qualifies both legacy shared/distinct cases on that same exact pair, using
+fresh owned databases and distinct proof markers. All four cases are required
+by DEVHUB-239. The native worker harness is
 `tooling/qa/plp434/paired_worker_native.py`; the legacy single-child matrix is
 `tooling/qa/plp434/paired_worker.py`. Two Epics with two waves use synthetic
 implementation and codehost facts; no provider/model or real deployment.

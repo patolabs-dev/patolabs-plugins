@@ -57,7 +57,7 @@ class FixtureAdmission:
         return {**getattr(self, "arm_response", {}), "dispatch_authority": False}
 
 
-@pytest.mark.parametrize("mode,reopen", [(mode, False) for mode in ["ok", "busy", "lost", "lost_merge", "base_drift", "crash_armed"]] + [("lost_merge", True)])
+@pytest.mark.parametrize("mode,reopen", [(mode, False) for mode in ["ok", "busy", "lost", "lost_merge", "base_drift", "crash_armed"]] + [("lost_merge", True)] + [("post_" + kind, False) for kind in ("mixed", "open", "missing", "unknown_state", "unknown_merged", "wrong_number", "wrong_head", "wrong_base", "wrong_url", "closed_unmerged", "head_result", "base_result", "invalid_result")])
 def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
     events, journal = [], []
     native = {"state": "review"}
@@ -71,6 +71,20 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
         events.append("read")
         if mode == "base_drift" and "arm" in events:
             return SimpleNamespace(**{**vars(pr), "base_sha": "e" * 40})
+        if mode.startswith("post_") and journal and "initial-observation" not in events:
+            events.append("initial-observation")
+            changes = {
+                "post_mixed": {"merged": True, "state": "open", "merge_sha": "9" * 40},
+                "post_open": {"merged": False, "state": "open", "merge_sha": "9" * 40},
+                "post_missing": {"merged": True, "state": "closed", "merge_sha": None},
+                "post_unknown_state": {"state": None}, "post_unknown_merged": {"merged": None},
+                "post_wrong_number": {"number": 13}, "post_wrong_head": {"sha": "e" * 40},
+                "post_wrong_base": {"base_sha": "e" * 40}, "post_wrong_url": {"url": url + "x"},
+                "post_closed_unmerged": {"merged": False, "state": "closed"},
+                "post_head_result": {"merge_sha": HEAD}, "post_base_result": {"merge_sha": BASE},
+                "post_invalid_result": {"merge_sha": "invalid"},
+            }[mode]
+            return SimpleNamespace(**{**vars(pr), **changes})
         return pr
     def merge(*_, **kwargs):
         assert events[-1] == "read"  # No network admission after final native read.
@@ -132,11 +146,22 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
     if mode == "ok":
         receipt = runner.merge_issue(envelope, engage=engage)
         assert receipt.proof_digest == runner._receipt(envelope, "completed", [envelope.effect_id, 12, RESULT]).proof_digest
+    elif mode.startswith("post_"):
+        reason = ("qa_promotion_merge_observation_pending" if mode in {"post_mixed", "post_open", "post_missing", "post_unknown_state", "post_unknown_merged"}
+                  else "qa_promotion_coordinate_changed")
+        with pytest.raises(CampaignRevalidationError, match=reason):
+            runner.merge_issue(envelope, engage=engage)
+        assert runner.receipts.qa_coordinate(envelope.effect_id).get("merge_result_sha") is None
+        assert events.count("confirm-merge") == 0 and not records
+        assert len(journal) == events.count("arm") == 1
+        runner.merge_issue(envelope, engage=None)
+        assert runner.receipts.qa_coordinate(envelope.effect_id)["merge_result_sha"] == RESULT
+        assert len(journal) == events.count("arm") == events.count("confirm-merge") == 1
     else:
         with pytest.raises((CampaignRevalidationError, RuntimeError)):
             runner.merge_issue(envelope, engage=engage)
-    assert len(journal) == (1 if mode in {"ok", "lost_merge"} else 0)
-    assert markers == ([True] if mode in {"ok", "lost_merge", "base_drift", "crash_armed"} else [])
+    assert len(journal) == (1 if mode in {"ok", "lost_merge"} or mode.startswith("post_") else 0)
+    assert markers == ([True] if mode in {"ok", "lost_merge", "base_drift", "crash_armed"} or mode.startswith("post_") else [])
     if mode == "lost":
         with pytest.raises(CampaignRevalidationError, match="dispatch_unknown"):
             runner.merge_issue(envelope, engage=engage)
@@ -162,7 +187,8 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
             # Provider visibility can lag the actual squash. No confirmation,
             # tracker write or new dispatch before exact positive observation.
             for merged, state, sha in ((False, "open", None), (False, "open", "9" * 40),
-                                       (False, "open", HEAD), (True, "closed", None)):
+                                       (False, "open", HEAD), (True, "open", "9" * 40), (True, "closed", None),
+                                       (True, None, RESULT), (None, "closed", RESULT)):
                 pr.merged, pr.state, pr.merge_sha = merged, state, sha
                 before = list(events)
                 with pytest.raises(CampaignRevalidationError, match="qa_promotion_merge_observation_pending"):
@@ -170,7 +196,7 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
                 assert native["state"] == "review" and len(journal) == 1
                 assert not recovered.receipts.qa_coordinate(envelope.effect_id).get("merge_result_sha")
                 assert events.count("confirm-merge") == before.count("confirm-merge")
-            for merged, state, sha in ((False, "closed", None), (True, "closed", HEAD), (True, "closed", "invalid")):
+            for merged, state, sha in ((False, "closed", None), (True, "closed", HEAD), (True, "closed", BASE), (True, "closed", "invalid")):
                 pr.merged, pr.state, pr.merge_sha = merged, state, sha
                 with pytest.raises(CampaignRevalidationError, match="coordinate_changed"):
                     recovered.merge_issue(envelope, engage=None)

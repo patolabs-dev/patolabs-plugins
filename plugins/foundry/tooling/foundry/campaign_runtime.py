@@ -1477,10 +1477,44 @@ class FoundryPrimitiveRunner:
         except (CampaignRevalidationError, RoutingConfigError):
             return persist(None)
 
-    def _confirm_qa_merge_result(self, envelope, result_sha):
-        """Record worker fact durably before corroboration; never re-dispatch."""
+    def _require_qa_pr_coordinate(self, envelope, durable, repo, pr):
+        if (durable is None or durable["attempt_id"] != self.attempt_id
+                or any(durable["envelope"][key] != value for key, value in asdict(envelope).items()
+                       if key not in {"lease_id", "lease_expires_at"})):
+            raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+        exact = durable["payload"]["pr"]
+        if (repo, pr.number, pr.url, pr.sha, pr.base, pr.base_sha) != (
+                exact["repository"], exact["number"], exact["url"], exact["head_sha"],
+                exact["base"], exact["base_sha"]):
+            raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+        return exact
+
+    def _record_qa_squash_observation(self, envelope, durable, repo, pr):
+        """One observation gate for the first post-dispatch GET and all recovery GETs."""
+        exact = self._require_qa_pr_coordinate(envelope, durable, repo, pr)
+        if durable["phase"] != "armed" or not isinstance(durable.get("armed"), dict):
+            raise CampaignRevalidationError("qa_promotion_dispatch_held")
+        result_sha = getattr(pr, "merge_sha", None)
+        # GitHub can expose a provisional test-merge SHA on an open PR, or
+        # inconsistent merged/state metadata while the observation catches up.
+        # Neither is authority to record a result or repeat the spent dispatch.
+        if pr.state == "closed" and pr.merged is False:
+            raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+        if pr.state != "closed" or pr.merged is not True or result_sha in (None, ""):
+            raise CampaignRevalidationError("qa_promotion_merge_observation_pending")
+        if (not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None
+                or result_sha in (exact["head_sha"], exact["base_sha"])):
+            raise CampaignRevalidationError("qa_promotion_coordinate_changed")
+        # The store rechecks the immutable dispatch and refuses a different
+        # result once a positive observation has been persisted.
         self.receipts.record_qa_merge_result(envelope, result_sha, attempt_id=self.attempt_id)
+        return result_sha
+
+    def _confirm_qa_merge_result(self, envelope, result_sha):
+        """Corroborate only a worker fact recorded by the shared observation gate."""
         record = self.receipts.qa_coordinate(envelope.effect_id)
+        if record is None or record.get("merge_result_sha") != result_sha:
+            raise CampaignRevalidationError("qa_promotion_merge_result_unknown")
         response = self.qa_promotion.confirm_merge(project=envelope.project, command_id=envelope.command_id,
             payload={"reservation_id": record["cas"]["id"], "dispatch_id": record["armed"]["dispatch_id"],
                      "request_id": record["payload"]["request_id"], "merge_commit_sha": result_sha})
@@ -1498,37 +1532,15 @@ class FoundryPrimitiveRunner:
         engage: Callable[[], None] | None = None,
     ) -> StepReceipt | None:
         _worktree, _codehost, _repo, pr = self._codehost_coordinates(envelope)
+        qa_result_sha = None
         if self.qa_promotion is not None:
             durable = self.receipts.qa_coordinate(envelope.effect_id)
             if durable is not None:
-                if (any(durable["envelope"][key] != value for key, value in asdict(envelope).items()
-                        if key not in {"lease_id", "lease_expires_at"})
-                        or durable["attempt_id"] != self.attempt_id):
-                    raise CampaignRevalidationError("qa_promotion_coordinate_changed")
-                exact = durable["payload"]["pr"]
-                exact_pr = (_repo == exact["repository"] and pr.number == exact["number"]
-                            and pr.url == exact["url"] and pr.sha == exact["head_sha"]
-                            and pr.base == exact["base"] and pr.base_sha == exact["base_sha"])
-                if not exact_pr:
-                    raise CampaignRevalidationError("qa_promotion_coordinate_changed")
-                # A spent, exactly armed dispatch may have an inconclusive
-                # codehost observation. This is observation-only waiting, not
-                # authority to retry the write, abandon the lane, or finish it.
-                # Keep the original named boundary until the sealed PR yields a
-                # distinct squash SHA (or a real contradictory observation).
+                self._require_qa_pr_coordinate(envelope, durable, _repo, pr)
                 if engage is None and durable["phase"] == "armed" and isinstance(durable.get("armed"), dict):
-                    result_sha = getattr(pr, "merge_sha", None)
-                    # GitHub may expose a provisional test-merge SHA for an
-                    # open PR. Only merged=True / closed can attest a squash.
-                    if (pr.merged is False and pr.state == "open") or (
-                            pr.merged is True and pr.state == "closed" and result_sha in (None, "")):
-                        raise CampaignRevalidationError("qa_promotion_merge_observation_pending")
-                    if (pr.merged is not True or pr.state != "closed"
-                            or not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None):
-                        raise CampaignRevalidationError("qa_promotion_coordinate_changed")
-                    # Persist the positive local observation before the first
-                    # DevHub status read can fail; consensus still gates completion.
-                    self.receipts.record_qa_merge_result(envelope, result_sha, attempt_id=self.attempt_id)
+                    # Persist the exact positive local observation before DevHub
+                    # status can fail. The same gate validates initial and resumed reads.
+                    qa_result_sha = self._record_qa_squash_observation(envelope, durable, _repo, pr)
                 status = self.qa_promotion.status(
                     project=envelope.project, command_id=envelope.command_id,
                     request_id=durable["payload"]["request_id"], reservation_id=durable["cas"]["id"],
@@ -1548,9 +1560,9 @@ class FoundryPrimitiveRunner:
                 raise CampaignError("merge observé sans engagement durable")
             result_sha = pr.sha
             if self.qa_promotion is not None:
-                result_sha = getattr(pr, "merge_sha", None)
-                if not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None:
-                    return None
+                if qa_result_sha is None:
+                    raise CampaignRevalidationError("qa_promotion_dispatch_held")
+                result_sha = qa_result_sha
                 # The native merge may have stopped before its tracker write.
                 # Reconcile the original merged child via the existing native
                 # issue gate before admitting worker proof at DevHub. No
@@ -1677,13 +1689,9 @@ class FoundryPrimitiveRunner:
         result_sha = pr.sha
         if self.qa_promotion is not None:
             observed_pr = _codehost.get_pr(_repo, pr.number)
-            if (not observed_pr.merged or observed_pr.sha != pr.sha
-                    or observed_pr.base != pr.base or observed_pr.base_sha != pr.base_sha
-                    or observed_pr.url != pr.url
-                    or not isinstance(observed_pr.merge_sha, str)
-                    or _SHA.fullmatch(observed_pr.merge_sha) is None):
-                return None
-            result_sha = observed_pr.merge_sha
+            result_sha = self._record_qa_squash_observation(
+                envelope, self.receipts.qa_coordinate(envelope.effect_id), _repo, observed_pr,
+            )
             self._confirm_qa_merge_result(envelope, result_sha)
         receipt = self._receipt(
             envelope, "completed", [envelope.effect_id, pr.number, result_sha],
