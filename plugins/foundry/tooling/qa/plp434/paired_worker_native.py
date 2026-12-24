@@ -85,4 +85,5 @@ def test_native_worker_pair(monkeypatch):
         'lost_first_status_reply':(Path(packet['state_dir'])/'lost-first-status-response').is_file(),
         'read_unavailable_observed':(Path(packet['state_dir'])/'codehost-observation-read_unavailable').is_file(),
         'stale_open_observed':(Path(packet['state_dir'])/'codehost-observation-stale_open').is_file(),
+        'stale_open_sha_observed':(Path(packet['state_dir'])/'codehost-observation-stale_open_sha').is_file(),
         'missing_result_observed':(Path(packet['state_dir'])/'codehost-observation-missing_result').is_file()}))

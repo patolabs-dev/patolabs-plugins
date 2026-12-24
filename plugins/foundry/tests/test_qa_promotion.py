@@ -161,8 +161,9 @@ def test_native_qa_boundary(tmp_path, monkeypatch, mode, reopen):
             pr.base_sha = original_base
             # Provider visibility can lag the actual squash. No confirmation,
             # tracker write or new dispatch before exact positive observation.
-            for merged, state in ((False, "open"), (True, "closed")):
-                pr.merged, pr.state, pr.merge_sha = merged, state, None
+            for merged, state, sha in ((False, "open", None), (False, "open", "9" * 40),
+                                       (False, "open", HEAD), (True, "closed", None)):
+                pr.merged, pr.state, pr.merge_sha = merged, state, sha
                 before = list(events)
                 with pytest.raises(CampaignRevalidationError, match="qa_promotion_merge_observation_pending"):
                     recovered.merge_issue(envelope, engage=None)
@@ -717,7 +718,7 @@ def test_native_provider_start_and_restart_reach_parent_proof_boundary(tmp_path,
         provider, command, authorization = native_provider(packet, monkeypatch, client)
         if mode == "lost_merge_status":
             confirmations_before = events.count("confirm-merge")
-            for observation in ("unavailable", "open", "missing_sha"):
+            for observation in ("unavailable", "open", "open_sha", "missing_sha"):
                 host = provider.qa_fixture.fixture_codehost
                 original = host.get_pr
                 injected = []
@@ -728,7 +729,8 @@ def test_native_provider_start_and_restart_reach_parent_proof_boundary(tmp_path,
                         if observation == "unavailable":
                             raise OSError("temporary synthetic codehost read unavailable")
                         return SimpleNamespace(**{**vars(value), "merged": observation == "missing_sha",
-                            "state": "closed" if observation == "missing_sha" else "open", "merge_sha": None})
+                            "state": "closed" if observation == "missing_sha" else "open",
+                            "merge_sha": "9" * 40 if observation == "open_sha" else None})
                     return value
                 monkeypatch.setattr(host, "get_pr", transient_get)
                 waiting = provider.resume(command, provider.resolve(item.id, _binding_digest(item)), authorization,

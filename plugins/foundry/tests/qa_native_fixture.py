@@ -191,11 +191,13 @@ class SyntheticCodehost:
             facts = json.loads(self.path.read_text())
             mode = self.packet.get("mode")
             marker = Path(self.packet["state_dir"]) / ("codehost-observation-" + str(mode))
-            if self.packet.get("native_worker") and mode in {"stale_open", "missing_result", "read_unavailable"} and not marker.exists():
+            if self.packet.get("native_worker") and mode in {"stale_open", "stale_open_sha", "missing_result", "read_unavailable"} and not marker.exists():
                 marker.write_text("exact original squash visible only after transient codehost GET\n")
                 if mode == "read_unavailable":
                     raise OSError("synthetic codehost GET temporarily unavailable")
-                if mode == "stale_open":
+                if mode in {"stale_open", "stale_open_sha"}:
+                    pr.merged, pr.state = False, "open"
+                    pr.merge_sha = "9" * 40 if mode == "stale_open_sha" else None
                     return replace_namespace(pr)
                 pr.merged, pr.merge_sha, pr.state = True, None, "closed"
                 return replace_namespace(pr)

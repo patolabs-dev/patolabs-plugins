@@ -1518,8 +1518,10 @@ class FoundryPrimitiveRunner:
                 # distinct squash SHA (or a real contradictory observation).
                 if engage is None and durable["phase"] == "armed" and isinstance(durable.get("armed"), dict):
                     result_sha = getattr(pr, "merge_sha", None)
-                    if ((pr.merged is False and pr.state == "open")
-                            or (pr.merged is True and pr.state == "closed")) and result_sha in (None, ""):
+                    # GitHub may expose a provisional test-merge SHA for an
+                    # open PR. Only merged=True / closed can attest a squash.
+                    if (pr.merged is False and pr.state == "open") or (
+                            pr.merged is True and pr.state == "closed" and result_sha in (None, "")):
                         raise CampaignRevalidationError("qa_promotion_merge_observation_pending")
                     if (pr.merged is not True or pr.state != "closed"
                             or not isinstance(result_sha, str) or _SHA.fullmatch(result_sha) is None):
