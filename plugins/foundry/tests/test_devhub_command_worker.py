@@ -43,6 +43,12 @@ from foundry.devhub_commands import (
 )
 from foundry.devhub_events import PassiveEventPublisher
 from foundry.execution_receipts import ExecutionReceiptStore
+from foundry.merge_boundary import AuthorityDeadline, sample_authority_clock
+
+
+def fixture_deadline(end, now=10_000):
+    sampled = sample_authority_clock(lambda: now)
+    return AuthorityDeadline.sampled(end, sampled, sampled)
 
 
 DIGEST_A = "a" * 64
@@ -2243,7 +2249,7 @@ def test_named_recipe_running_uses_exact_existing_attempt(tmp_path, consent, del
             if consent == "absent":
                 return None
             return RecipeResumeAuthority(item.id, effect.attempt_id if consent == "verified" else "foreign",
-                                         "DEVHUB-21", claimed.lease.id, claimed.next_event_sequence, 12_000)
+                                         "DEVHUB-21", claimed.lease.id, claimed.next_event_sequence, fixture_deadline(12_000))
 
     provider = Provider()
     controller = worker(tmp_path, client, provider)
@@ -2302,7 +2308,7 @@ def test_expired_lease_late_terminal_scopes_authority_exception(tmp_path, mode, 
     assert c.claim_calls == c.heartbeat_calls == p.launches == p.resumes == 0
 
 
-@pytest.mark.parametrize("scenario", ["receipt_elapsed","authority_rewind","monotonic_elapsed","send_elapsed","legacy_dict"])
+@pytest.mark.parametrize("scenario", ["receipt_elapsed","authority_rewind","monotonic_elapsed","send_elapsed","legacy_dict","internal_rollback_send","missing_witness"])
 def test_named_running_keeps_proof_live_through_observation_and_actual_dispatch(tmp_path, monkeypatch, scenario):
     from foundry import merge_boundary
 
@@ -2320,6 +2326,10 @@ def test_named_running_keeps_proof_live_through_observation_and_actual_dispatch(
             if scenario == "send_elapsed" and kwargs.get("before_send"):
                 wall[0] += 1_500
                 monotonic[0] += 1_500_000_000
+            if scenario == "internal_rollback_send" and kwargs.get("before_send"):
+                # The outer samples still read 10_000; the earlier provider
+                # bound established only 49ms of authority remained.
+                monotonic[0] += 60_000_000
             return super().append_event(claimed, **kwargs)
 
     class Provider(WakeProvider):
@@ -2338,8 +2348,18 @@ def test_named_running_keeps_proof_live_through_observation_and_actual_dispatch(
             elif scenario == "monotonic_elapsed":
                 wall[0] += 10
                 monotonic[0] += 1_500_000_000
+            witness = fixture_deadline(11_000, wall[0])
+            if scenario == "internal_rollback_send":
+                from foundry.authority_producer import _AuthorityClock
+                inner = _AuthorityClock()
+                inner.record(10_950, monotonic[0])
+                # Civil clock rolls back before the observed return; the
+                # internal provider witness must survive through HTTP.
+                witness = inner.deadline(11_000)
+            elif scenario == "missing_witness":
+                witness = 11_000
             return RecipeResumeAuthority(claimed.id, effect.attempt_id, "DEVHUB-21", claimed.lease.id,
-                                         claimed.next_event_sequence, 11_000)
+                                         claimed.next_event_sequence, witness)
 
     client = Client(item)
     provider = Provider()
@@ -2347,7 +2367,7 @@ def test_named_running_keeps_proof_live_through_observation_and_actual_dispatch(
                                lease_seconds=60, now_ms=lambda: wall[0])
     outcome = controller.run_once(item.project)[0]
     assert outcome.status == "paused"
-    assert outcome.detail == ("named_recipe_not_verified" if scenario == "legacy_dict"
+    assert outcome.detail == ("named_recipe_not_verified" if scenario in {"legacy_dict", "missing_witness"}
                               else "named_recipe_authority_expired")
     assert client.event_evidence == [] and client.launch_events == []
     assert provider.resumes == provider.launches == 0
@@ -2425,7 +2445,7 @@ def test_wake_rechecks_exact_proofs_after_native_receipt_before_running(tmp_path
             current["ci"] = replace(ci, status="waiting")
         elif changed == "new-ci-fingerprint":
             current["ci"] = replace(ci, proof_digest="e"*64)
-        return VerifiedRecipeAuthority("receipt", 12_000, 3)
+        return VerifiedRecipeAuthority("receipt", 12_000, 3, fixture_deadline(12_000))
 
     def observe_review(_, *, expected_issue_version):
         assert expected_issue_version == 3
@@ -2500,3 +2520,117 @@ def test_native_named_pause_serializes_child_attempt_and_empty_receipts(monkeypa
         "attempt_id": "attempt-0123456789abcdef01234567", "source": "foundry",
     }
     assert outbound[0]["receipts"] == empty
+
+
+@pytest.mark.parametrize("hidden_pending,delay_send", [(1, False), (1, True), (2, True)])
+def test_provider_pending_deadline_reaches_native_running_send(tmp_path, monkeypatch, hidden_pending, delay_send):
+    """The real provider/port/runner contract retains either inner clock witness."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from foundry.authority_producer import _AuthorityClock
+    from foundry.campaign_coordinator import StepReceipt
+    from foundry.campaign_runtime import CampaignCommandEffectProvider, FoundryPrimitiveRunner
+    from foundry.command_runtime import RuntimeAuthority
+    from foundry.command_worker import _digest
+    from foundry.devhub_recipe_consent import PLAN_SCHEMA, SCHEMA, RecipeConsentHttpReader
+
+    monotonic = [20_000_000_000]
+    monkeypatch.setattr("time.monotonic_ns", lambda: monotonic[0])
+    item = command(state="paused", next_event_sequence=4)
+    store = ReceiptStore(tmp_path / "receipts.sqlite3")
+    durable = EffectReceipt(item.id, "paused", DIGEST_A, 0, 0, "existing-attempt", 9_000)
+    store.record(item, _binding_digest(item), "effect-proven", lease_id="old-lease",
+                 effect=durable, now_ms=9_000)
+
+    class Client(FakeClient):
+        def append_event(self, claimed, **kwargs):
+            if delay_send and kwargs.get("before_send"):
+                monotonic[0] += 60_000_000
+            return super().append_event(claimed, **kwargs)
+
+    client = Client(item)
+    tester = "human:00000000-0000-0000-0000-000000000001"
+    issue, effect_id = "DEVHUB-21", "effect-human"
+    plan = {"schema_version": PLAN_SCHEMA, "project": item.project, "preview_id": item.preview_id,
+            "preview_version": 1, "preview_digest": item.preview_digest,
+            "snapshot_digest": item.snapshot_digest, "policy_digest": item.policy_digest,
+            "plan_digest": "f" * 64, "access_epoch": 1, "governance_version": 2,
+            "approver": tester, "expires_at": 11_000, "recipe_testers": {issue: tester}}
+    plan_payload = {"schema_version": PLAN_SCHEMA, "approved": {
+        "digest": _digest(plan), "approval_id": "00000000-0000-0000-0000-000000000002",
+        "approved_at": 9_000, "binding": plan,
+    }}
+    loads = []
+
+    def load(_command):
+        loads.append(len(loads))
+        clock = _AuthorityClock()
+        # First load is the independent provider plan; the two subsequent
+        # loads belong to BoundPending. The inner sample can see 10_950 ms
+        # before returning to the worker's unchanged 10_000 ms wall clock.
+        clock.record(10_950 if loads[-1] == hidden_pending else 10_000, monotonic[0])
+        return RuntimeAuthority(observation(), ((issue,),), (),
+                                recipe_testers=((issue, tester),), recipe_plan_digest=_digest(plan),
+                                native_plan_digest=plan["plan_digest"], _clock=clock)
+
+    source = SimpleNamespace(load=load, now_ms=lambda: 10_000)
+    pr = SimpleNamespace(number=1, sha="a" * 40, base_sha="b" * 40,
+                         url="https://example.invalid/pr/1", state="open", merged=False,
+                         head="fixture", base="main")
+    review = StepReceipt("effect-review", "completed", "c" * 64)
+    ci = StepReceipt("effect-ci", "completed", "d" * 64)
+    review_proof = (review, pr.number, pr.sha, pr.base_sha)
+    ci_proof = (ci, pr.number, pr.sha, pr.base_sha)
+    native_store = Mock()
+    native_store.coordinates.side_effect = lambda _cmd, _issue, _attempt, step: {
+        "review": review_proof, "ci": ci_proof,
+    }[step]
+
+    def binding():
+        return {"project": item.project, "command_id": item.id, "command_version": client.item.version,
+                "campaign_id": item.id, "attempt_id": durable.attempt_id, "attempt": 1, "issue": issue,
+                "issue_version": 3, "pause_sequence": client.item.next_event_sequence, "pr_url": pr.url,
+                "head_sha": pr.sha, "review_digest": review.proof_digest, "ci_digest": ci.proof_digest,
+                "effect_id": effect_id, "binding_digest": _binding_digest(item), "request_id": effect_id,
+                "requested_actor": tester, "expires_at": 11_000, "access_epoch": 1, "governance_version": 2}
+
+    transport = Mock()
+    transport.plan.return_value = plan_payload
+    transport.pending.side_effect = lambda **_kwargs: binding()
+    transport.get.side_effect = lambda **_kwargs: {"schema_version": SCHEMA, "receipt_id": "exact-receipt",
+                                                    "actor": tester, "accepted_at": 9_500, "binding": binding()}
+    monkeypatch.setattr(RecipeConsentHttpReader, "from_scoped_client", lambda _client: transport)
+
+    def runner_factory(*args, **kwargs):
+        runner = FoundryPrimitiveRunner(*args, **kwargs)
+        runner._review_observation = lambda _env, **_kw: (review, pr, True)
+        runner._ci_observation = lambda _env: (ci, pr)
+        runner._codehost_coordinates = lambda _env: (tmp_path, None, "qa/fixture", pr)
+        return runner
+
+    actual = CampaignCommandEffectProvider(source, root=tmp_path, state_directory=tmp_path / "native",
+                                          owner_id="worker-1", recipe_client=client,
+                                          primitive_runner=runner_factory)
+    actual._named_waiting_checkpoint = lambda _cmd: (native_store, issue, 1, effect_id, _binding_digest(item))
+    actual._persisted_attempt_id = lambda _cmd: durable.attempt_id
+
+    class Provider(WakeProvider):
+        recipe_resume_enabled = True
+
+        def read_recipe_resume_provenance(self, claimed, effect):
+            return actual.read_recipe_resume_provenance(claimed, effect)
+
+    provider = Provider()
+    result = worker(tmp_path, client, provider).run_once(item.project)[0]
+    assert loads == [0, 1, 2]
+    assert transport.pending.call_count == 3 and transport.get.call_count == 1
+    assert transport.plan.call_count == 3
+    if delay_send:
+        assert result.status == "paused" and result.detail == "named_recipe_authority_expired"
+        assert client.launch_events == [] and client.event_evidence == []
+        assert store.get(item.id).effect == durable
+    else:
+        assert result.status == "running"
+        assert [event[2] for event in client.launch_events] == ["running"]
+    assert provider.launches == provider.resumes == 0

@@ -392,3 +392,131 @@ project authority, Foundry checks the same proof under the lease lock and
 again at transport dispatch for the `running` event. In case of expiry or
 drift, it emits no event and preserves the exact waiting journal; DevHub
 independently checks the current receipt when accepting an event.
+
+## Host authority producer (PLP-433)
+
+`authority_producer.py::AuthorityProducer` is an opt-in library, not a running
+host service. A trusted caller supplies independent canonical, availability,
+capacity, quota, budget and policy adapters (`SENSOR_FIELDS`) plus the current
+HEAD reader. Source identifiers pin the configured adapter names; a string is
+not proof that an adapter is independent or operationally qualified. An unknown
+or mismatched adapter, unavailable host, or revoked approval aborts publication.
+
+`authority_producer.py::_bounded_read` runs trusted, fork-safe, read-only adapters
+in disposable child processes under a separate watchdog; callbacks must not start
+background work. `ADAPTER_TIMEOUT_SECONDS` sets a two-second deadline per read batch,
+including HEAD and clock reads; the watchdog kills and reaps a stalled adapter
+independently of adapter cooperation, including after worker death. Only JSON
+observations reach the parent, which alone publishes snapshots. A failed refresh
+returns a command-level revalidation refusal so `CommandWorker.run_once` can
+continue scanning other commands (`RefreshingAuthoritySource.load`). Per-command
+nonblocking locks reject concurrent refreshes of the same command while allowing
+other commands to progress (`AuthorityProducer._locked_snapshot`). Fixed staging
+and pending paths are cleaned on exceptions or the next refresh after a crash
+(`AuthorityProducer._locked_snapshot`, `AuthorityProducer._publish`). Lock files
+remain as stable coordination inodes; the adapter processes inherit no producer
+lock or directory descriptor (`_bounded_read`). The watchdog freezes inherited
+Python cyclic objects in its disposable child before closing inherited OS
+descriptors. Otherwise a stale inherited socket finalizer could close a new
+adapter socket that reused the same descriptor number (EBADF). Even explicit
+collection in the adapter does not collect the frozen inherited cycles; the
+worker's garbage collector and the watchdog deadline remain unchanged.
+
+For an already claimed command, trusted code can use
+`command_runtime.py::LiveRecipeAuthoritySource.for_claimed_producer`. Its
+`RefreshingAuthoritySource.load` first invalidates any old positive and requires
+a new publication; there is no fallback to cached authority. The snapshot binds
+the command, active lease and independently supplied HEAD, and expires no later
+than the lease, preview, approval or any input observation. The reader ties
+validation to the file descriptor and checks the named generation before
+returning (`FileAuthoritySource.load`). A simultaneous external revocation
+after that final read is not atomic with a remote write. Named V2 still uses
+the existing live DevHub sidecar and exact receipt checks; this source creates
+no approval or effect authorization.
+
+`command_runtime.py::main` does not instantiate the producer or select host
+adapters. Its normal file-source and V1 path are unchanged. `CommandWorker.run_once`
+is a bounded scan, not a scheduled or permanent runner. Disposable tests exercise
+process recovery and invalidation with synthetic adapter inputs
+(`tests/test_authority_producer.py`). The paired native HTTP and disposable
+PostgreSQL receipts are in [PLP-433 qualification](qualification/plp-433-native-qa.md);
+neither demonstrates an unattended operating host or a real quota observation. No qualified host availability or pre-effect quota
+source is configured here.
+
+Rollout remains separate from qualification: first DevHub compatible with named
+mode and V2 OFF, then Foundry without producer activation. Commissioning remains
+blocked until independently obtained host availability, capacity, quota, budget
+and canonical authority are demonstrated on the actual operating host, and
+activation is explicitly approved. Do not rely on a process listing or fixture
+values as a substitute.
+
+The injected refreshing reader consumes only the exact published generation:
+the producer captures directory identity/private metadata and the fresh file
+inode, metadata and byte digest under the publication lock after rename and
+fsync. The reader matches those coordinates to its own open descriptors and
+actual bytes, not a separately resolved pathname, before accepting the
+observation. Before and after rename, the configured path must still identify
+the locked directory. The refreshing reader also compares its initially pinned
+directory with the current configured path at initial and final generation
+checks, including after the last live DevHub read. The final file observation
+uses the configured filename itself, rather than a descriptor that might
+outlive a parent alias change between filesystem checks. Any post-rename
+metadata/stat failure revokes only the publication under the held directory
+descriptor. One private in-memory wall/monotonic projection
+(`authority_producer.py::_AuthorityClock`) starts before the first source
+observation and spans staging validation, temporary-file fsync, rename,
+directory fsync and the final filename witness. Each raw wall sample is
+anchored before its callback and can only tighten that projection. The
+producer samples fresh bounded clock and HEAD after rename and fsync; neither
+a clock rollback nor a slow observation can extend the original validity bound.
+The refreshing reader retains the same projection across the exact file read
+and all live DevHub reads (`RefreshingAuthoritySource.load`,
+`FileAuthoritySource.load`, `LiveRecipeAuthoritySource.load`). The named V2
+plan's potentially shorter expiry uses that same projection, including the
+time spent waiting for the mode and plan responses; the final generation
+witness still checks the exact configured name and HEAD. The independent
+second named-plan read by the native campaign provider retains the projection
+through the plan check and pending binding or resume decision
+(`campaign_runtime.py::_verified_recipe_plan`, `_recipe_clock_deadline`).
+When that decision subsequently refreshes the pending binding, the earlier
+lifetime still bounds the result but its deliberately superseded snapshot
+is not reused as the fresh observation. The private in-process
+`AuthorityDeadline` carries both the civil expiry and its monotonic bound from
+the producer into each `BoundPending` read. Both reads, the receipt/lease,
+runner's final native proof observation, earlier plan and independent host
+observation can only shorten the witness. Restricting to an earlier civil expiry
+also subtracts the difference from the monotonic deadline; it never creates
+fresh lifetime by sampling a rolled-back wall clock. `RecipeResumeAuthority`
+requires the full witness; the worker intersects it with its own samples and
+checks it at the final `running` request dispatch callback. A stale or missing
+witness cannot emit that event. This private witness is not persisted, included
+in HTTP payloads or used in the V1 local recipe contract. A changed binding,
+HEAD or expired authority revokes the publication when detected by the producer
+and refuses the refresh at the reader. A detected parent path
+change or same-content file replacement refuses the refresh; standalone
+historical readers retain their original contract.
+Staging creation, file read/validation and cleanup use only directory
+descriptors anchored to the command lock; a parent alias change during
+validation cannot redirect a temporary write/deletion to a different lock
+holder. Staging validation borrows an open descriptor and never returns
+an authority that outlives that descriptor.
+
+For a produced snapshot composed with live DevHub recipe mode/plan, the final
+HEAD, inode/generation and expiry witness belongs to the original local read.
+It executes after the last DevHub response, also bounding the shorter approved
+recipe-plan lifetime. Replacement, disappearance, HEAD drift or expiry fails
+closed; no second publication is used to mask the change. The same final
+witness also enforces owner-private directory and file metadata. Produced
+snapshots require a current quota-bearing authority contract and distinct
+source provenance; standalone legacy V1 handling is unaffected. The watchdog
+closes unrelated inherited descriptors before the adapter fork, preserving only
+its own control pipes and command lock. Owned handles occupying descriptor
+numbers 0–2 are relocated; the child gets private null streams instead of
+retaining parent descriptor numbers that may belong to another command.
+Adapters open their trusted read-only sources themselves; inherited open handles
+are not supported. Descriptor isolation failure refuses the refresh. Admission is
+serialized in the parent and counts pending/live watchdog slots plus quarantined
+unreaped watchdogs, with capacity reserved before fork; a timed-out watchdog
+remains counted until reaped. The default total cap is 16. The admission lock
+is never held across a fork or a wait. This is a conservative process-local
+bound, not a production concurrency or quota authority.

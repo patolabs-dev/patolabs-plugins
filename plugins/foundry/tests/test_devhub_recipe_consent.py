@@ -388,3 +388,43 @@ def test_private_merge_bridge_clock_rewinds_inside_remote_authorization(monkeypa
         with pytest.raises(merge_boundary.BoundaryRefused, match="deadline"):
             merge_boundary.main(cli)
     assert invoked and not failed and unsent
+
+
+@pytest.mark.parametrize("which,elapsed", [(1, False), (1, True), (2, True)])
+def test_pending_clock_remains_bounded_when_receipt_deadline_is_shorter(receipt, monkeypatch, which, elapsed):
+    from types import SimpleNamespace
+
+    from foundry.authority_producer import _AuthorityClock
+    from foundry.devhub_recipe_consent import BoundPending, leased_consent_port
+
+    monotonic = [20_000_000_000]
+    monkeypatch.setattr("time.monotonic_ns", lambda: monotonic[0])
+    binding = dict(receipt["binding"], request_id="effect")
+    receipt["binding"] = binding
+    calls = []
+
+    def read_binding(_local):
+        calls.append(len(calls) + 1)
+        clock = _AuthorityClock()
+        clock.record(5_950 if calls[-1] == which else 5_000, monotonic[0])
+        # Inner authority expires at 7000; receipt's earlier 6000 expiry
+        # must preserve the same offset rather than having a new lifetime.
+        return BoundPending(binding, clock.deadline(7_000))
+
+    def get_command(_identifier):
+        if len(calls) == 2 and elapsed:
+            monotonic[0] += 60_000_000
+        return SimpleNamespace(id="cmd", project="FAKE", state="paused", projection_stale=False,
+                               version=4, next_event_sequence=8,
+                               lease=SimpleNamespace(id="own", worker_id="worker", expires_at=8_000))
+
+    port = leased_consent_port(project="FAKE", command_id="cmd", lease_id="own", worker_id="worker",
+                               now_ms=lambda: 5_000, read_command=get_command, read_binding=read_binding,
+                               read_receipt=lambda **_kw: receipt)
+    observed = port.read_verified_authority(now_ms=5_000, effect_id="effect")
+    assert calls == [1, 2]
+    if elapsed:
+        assert observed is None
+    else:
+        assert observed.deadline_ms == 6_000
+        assert observed.deadline.monotonic_ns == 20_049_000_001

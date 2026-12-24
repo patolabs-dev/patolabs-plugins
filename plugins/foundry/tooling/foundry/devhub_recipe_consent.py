@@ -11,6 +11,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from foundry.merge_boundary import AuthorityDeadline, sample_authority_clock
+
 SCHEMA = "devhub-foundry-recipe-consent.v2"
 MODE_SCHEMA = "devhub-foundry-recipe-mode.v2"
 PLAN_SCHEMA = "devhub-foundry-recipe-plan.v2"
@@ -70,6 +72,7 @@ class VerifiedRecipeAuthority:
     receipt_id: str
     deadline_ms: int
     issue_version: int
+    deadline: AuthorityDeadline | None = None
 
 
 @dataclass(frozen=True)
@@ -103,12 +106,16 @@ class DevHubConsentPort:
         if checked is None:
             return None
         receipt_id, binding, lease = checked
-        if len(lease) != 1 or type(lease[0]) is not int:
+        if len(lease) != 1 or (not isinstance(lease[0], AuthorityDeadline) and type(lease[0]) is not int):
             return None
         version = binding["issue_version"]
-        if type(version) is not int or version <= 0 or now_ms >= lease[0]:
+        witness = lease[0] if isinstance(lease[0], AuthorityDeadline) else None
+        end = witness.deadline_ms if witness is not None else lease[0]
+        if type(version) is not int or version <= 0 or now_ms >= end:
             return None
-        return VerifiedRecipeAuthority(receipt_id, min(binding["expires_at"], lease[0]), version)
+        end = min(binding["expires_at"], end)
+        return VerifiedRecipeAuthority(receipt_id, end, version,
+                                       witness.restrict(end) if witness is not None else None)
 
 
 def _no_duplicate_keys(pairs):
@@ -245,7 +252,7 @@ class RecipeConsentHttpReader:
 @dataclass(frozen=True)
 class BoundPending:
     binding: Mapping[str, Any]
-    authority_expires_at: int
+    deadline: AuthorityDeadline
 
 
 def leased_consent_port(
@@ -256,18 +263,20 @@ def leased_consent_port(
 ) -> DevHubConsentPort:
     """Bind QA port to an already-held lease and independent pending snapshot."""
 
-    def guard(command):
+    def guard(command, sample):
         lease = command.lease
         return (
             command.id == command_id and command.project == project
             and not command.projection_stale and command.state in {"paused", "running"}
             and lease is not None and lease.id == lease_id and lease.worker_id == worker_id
-            and lease.expires_at > now_ms()
+            and lease.expires_at * 1_000_000 > sample[1]
         )
 
     def fresh(local):
+        opened = sample_authority_clock(now_ms)
         before = read_command(command_id)
-        if not guard(before):
+        before_sample = sample_authority_clock(now_ms)
+        if not guard(before, before_sample):
             return None
         read = read_binding(local)
         expected = read.binding if isinstance(read, BoundPending) else read
@@ -288,19 +297,28 @@ def leased_consent_port(
         reread = read_binding(local)
         current_binding = reread.binding if isinstance(reread, BoundPending) else reread
         after = read_command(command_id)
-        if (current_binding != expected or not guard(after) or before.version != after.version
+        after_sample = sample_authority_clock(now_ms)
+        if (current_binding != expected or not guard(after, after_sample) or before.version != after.version
                 or before.state != after.state
                 or before.next_event_sequence != after.next_event_sequence):
             return None
-        now = now_ms()
-        bounds = [after.lease.expires_at]
+        final = sample_authority_clock(now_ms)
+        if type(expected.get("expires_at")) is not int:
+            return None
+        end = min(before.lease.expires_at, after.lease.expires_at, expected["expires_at"])
+        bounds = [AuthorityDeadline.sampled(end, opened, before_sample),
+                  AuthorityDeadline.sampled(end, before_sample, after_sample),
+                  AuthorityDeadline.sampled(end, after_sample, final)]
+        if any(bound is None for bound in bounds):
+            return None
+        deadline = bounds[0].intersect(bounds[1]).intersect(bounds[2])
         if isinstance(read, BoundPending) or isinstance(reread, BoundPending):
             if (not isinstance(read, BoundPending) or not isinstance(reread, BoundPending)
-                    or any(type(item.authority_expires_at) is not int for item in (read, reread))):
+                    or any(not isinstance(item.deadline, AuthorityDeadline) for item in (read, reread))):
                 return None
-            bounds.extend([read.authority_expires_at, reread.authority_expires_at])
-        deadline = min(bounds)
-        if now >= deadline or verified_receipt_id(payload, authoritative=expected, now_ms=now) is None:
+            deadline = deadline.intersect(read.deadline).intersect(reread.deadline)
+        now = final[1] // 1_000_000
+        if not deadline.live(final) or verified_receipt_id(payload, authoritative=expected, now_ms=now) is None:
             return None
         return payload, expected, deadline
 
