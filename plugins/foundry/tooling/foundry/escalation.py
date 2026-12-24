@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -108,7 +109,22 @@ _LEDGER_OPTIONAL_KEYS = {
 _COORDINATOR_AUDIT_KEYS = {"at", "role", "from_tier", "to_tier", "reason"}
 _FAILURE_RECEIPT_KEYS = {"role", "kind", "current_tier", "decision"}
 # PLP-326: observed UTC time of an escalated decision; absent from older receipts.
-_FAILURE_RECEIPT_OPTIONAL_KEYS = {"decided_at"}
+_FAILURE_RECEIPT_OPTIONAL_KEYS = {"decided_at", "blocking_proof"}
+# Separate causal witness: captured during the native transition, never derived
+# from the PLP-326 KPI timestamp or constructed retrospectively from a receipt key.
+_FAILURE_RECEIPT_CAUSAL_KEYS = {"review_escalation_attestation"}
+# The maintainer's explicit historical migration is confined to receipts already
+# present before the 2026-12-23 10:59:19 CET arbitration (09:59:19 UTC). A new receipt
+# missing its modern witness cannot be reclassified as historical.
+_LEGACY_ESCALATION_RECEIPT_CUTOFF = "2026-12-23T09:59:19Z"
+_LEGACY_ESCALATION_ATTESTATION_KEYS = {
+    "code", "halt_generation", "proof_id", "diff_hash", "review_claimed_at",
+    "receipt_audit_at", "receipt_digest", "attested_at",
+}
+_ESCALATION_ATTESTATION_KEYS = {
+    "code", "halt_generation", "proof_id", "diff_hash", "review_claimed_at",
+    "proof_observed_at", "escalation_recorded_at",
+}
 _DECISION_REQUIRED_KEYS = {
     "issue_id", "role", "action", "initial_tier", "final_tier",
     "issue_escalations", "role_escalations", "deterministic_failures",
@@ -187,6 +203,12 @@ _TECHNICAL_REVIEW_REARM_AUDIT_KEYS = (
     _LEGACY_TECHNICAL_REVIEW_REARM_AUDIT_KEYS
     | {"terminal_completed_at", "terminal_quality", "repair_kind"}
 )
+_ESCALATED_REARM_AUDIT_KEYS = _TECHNICAL_REVIEW_REARM_AUDIT_KEYS | {
+    "escalation_receipt", "blocking_proof", "review_escalation_attestation",
+}
+_ESCALATED_REARM_INTENT_AUDIT_KEYS = _ESCALATED_REARM_AUDIT_KEYS | {"claim_intent"}
+_ESCALATED_CLAIM_CONTEXT_KEYS = {"repository", "coordinates", "head", "attempt_digest"}
+_ESCALATED_CLAIM_INTENT_KEYS = {"context", "state", "committed_at", "claim_generation", "claim_digest"}
 _TECHNICAL_REVIEW_REARM_BINDING_KEYS = {
     "proof_id", "completed_at", "quality", "all_pass",
 }
@@ -977,17 +999,20 @@ def _normalize_consumption_event(
     return normalized, at
 
 
-def _normalize_blocking_proof(value: object, issue_id: str) -> dict:
+def _normalize_blocking_proof(value: object, issue_id: str, *, allow_quality_only=False) -> dict:
+    # Existing credited corrections retain their narrower historical contract.
+    # The PLP-435 deterministic escalation accepts native quality BLOCK even
+    # if all acceptance criteria passed.
     if (
         not isinstance(value, dict)
         or not _BLOCKING_PROOF_KEYS.issubset(value)
         or not set(value).issubset(_BLOCKING_PROOF_KEYS | _BLOCKING_PROOF_OPTIONAL_KEYS)
-        or _DIGEST.fullmatch(value.get("proof_id", "")) is None
-        or _DIGEST.fullmatch(value.get("diff_hash", "")) is None
-        or _DIGEST.fullmatch(value.get("claim_digest", "")) is None
+        or any(not isinstance(value.get(key), str) or _DIGEST.fullmatch(value[key]) is None
+               for key in ("proof_id", "diff_hash", "claim_digest"))
         or type(value.get("generation")) is not int or value["generation"] < 1
         or _utc_timestamp(value.get("completed_at")) is None
-        or value.get("quality") != "blocked" or value.get("all_pass") is not False
+        or value.get("quality") != "blocked" or type(value.get("all_pass")) is not bool
+        or (not allow_quality_only and value["all_pass"] is not False)
         or not isinstance(value.get("coordinates"), dict)
         or (
             "repository" in value
@@ -1719,7 +1744,8 @@ class EscalationStore:
                     or _FAILURE_IDEMPOTENCY.fullmatch(idempotency_key) is None
                     or not isinstance(receipt, dict)
                     or not _FAILURE_RECEIPT_KEYS <= set(receipt)
-                    or not set(receipt) <= _FAILURE_RECEIPT_KEYS | _FAILURE_RECEIPT_OPTIONAL_KEYS):
+                    or not set(receipt) <= (_FAILURE_RECEIPT_KEYS | _FAILURE_RECEIPT_OPTIONAL_KEYS
+                                            | _FAILURE_RECEIPT_CAUSAL_KEYS)):
                 raise _invalid_ledger(issue_id)
             role = receipt.get("role")
             kind = receipt.get("kind")
@@ -1842,6 +1868,18 @@ class EscalationStore:
             }
             if "decided_at" in receipt:
                 failure_receipts[idempotency_key]["decided_at"] = decided_at
+            if "blocking_proof" in receipt:
+                proof = _normalize_blocking_proof(receipt["blocking_proof"], issue_id, allow_quality_only=True)
+                if (kind != "review_blocking_after_fix" or decision.action != "escalated"
+                        or "repository" not in proof):
+                    raise _invalid_ledger(issue_id)
+                failure_receipts[idempotency_key]["blocking_proof"] = proof
+            if "review_escalation_attestation" in receipt:
+                attestation = receipt["review_escalation_attestation"]
+                if not self._valid_escalation_attestation(
+                        attestation, failure_receipts[idempotency_key].get("blocking_proof")):
+                    raise _invalid_ledger(issue_id)
+                failure_receipts[idempotency_key]["review_escalation_attestation"] = attestation
 
         campaign_receipts_raw = raw.get("campaign_review_retry_receipts", {})
         if (not isinstance(campaign_receipts_raw, dict)
@@ -2111,7 +2149,8 @@ class EscalationStore:
                 )
                 current_rearm = (
                     isinstance(rearm, dict)
-                    and set(rearm) == _TECHNICAL_REVIEW_REARM_AUDIT_KEYS
+                    and set(rearm) in (_TECHNICAL_REVIEW_REARM_AUDIT_KEYS,
+                                       _ESCALATED_REARM_AUDIT_KEYS, _ESCALATED_REARM_INTENT_AUDIT_KEYS)
                 )
                 terminal_completed_at = (
                     _utc_timestamp(rearm.get("terminal_completed_at"))
@@ -2149,6 +2188,7 @@ class EscalationStore:
                                 "mergeable_terminal_rearm",
                                 "terminal_before_binding_reconciliation",
                                 "credited_correction_blocked_rearm",
+                                "escalated_blocking_rearm",
                             }
                             or (
                                 rearm.get("code")
@@ -2174,6 +2214,37 @@ class EscalationStore:
                         )
                     )
                 ):
+                    raise _invalid_ledger(issue_id)
+                if rearm.get("repair_kind") == "escalated_blocking_rearm":
+                    if set(rearm) not in (_ESCALATED_REARM_AUDIT_KEYS, _ESCALATED_REARM_INTENT_AUDIT_KEYS):
+                        raise _invalid_ledger(issue_id)
+                    proof = _normalize_blocking_proof(rearm["blocking_proof"], issue_id, allow_quality_only=True)
+                    if (not isinstance(rearm["escalation_receipt"], str)
+                            or _FAILURE_IDEMPOTENCY.fullmatch(rearm["escalation_receipt"]) is None):
+                        raise _invalid_ledger(issue_id)
+                    receipt = failure_receipts.get(rearm["escalation_receipt"])
+                    attestation = rearm["review_escalation_attestation"]
+                    if not isinstance(attestation, dict):
+                        raise _invalid_ledger(issue_id)
+                    legacy = attestation.get("code") == "historical_blocked_proof_receipt_attested"
+                    if (not self._escalated_rearm_matches(
+                            receipt, event["role"], rearm["previous_diff_hash"],
+                            rearm["previous_claimed_at"], proof, event["halt_generation"],
+                            receipt_key=rearm["escalation_receipt"], legacy_attestation=attestation if legacy else None)
+                            or proof["proof_id"] != rearm["terminal_proof_id"]
+                            or proof["completed_at"] != rearm["terminal_completed_at"]
+                            or rearm["terminal_quality"] != "blocked"
+                            or (legacy and proof["repository"] != self._repository)
+                            or (not legacy and (receipt.get("blocking_proof") != proof
+                                or receipt.get("review_escalation_attestation") != attestation))
+                            or _utc_timestamp(attestation.get("attested_at") if legacy else
+                                              attestation.get("escalation_recorded_at"))
+                                >= _utc_timestamp(rearm["rearmed_at"])):
+                        raise _invalid_ledger(issue_id)
+                    if "claim_intent" in rearm and not self._valid_escalated_claim_intent(
+                            rearm["claim_intent"], proof, rearm["rearmed_at"]):
+                        raise _invalid_ledger(issue_id)
+                elif set(rearm) in (_ESCALATED_REARM_AUDIT_KEYS, _ESCALATED_REARM_INTENT_AUDIT_KEYS):
                     raise _invalid_ledger(issue_id)
             if (
                 event_time is None
@@ -2895,7 +2966,37 @@ class EscalationStore:
         }
         return state
 
-    def _locked(self, issue_id: str, mutate) -> tuple[dict, object]:
+    @staticmethod
+    def _atomic_claim_state(path: Path, state: dict) -> None:
+        """Commit a claim reservation or reconciliation under the stable issue lock.
+
+        Fsync the replacement and containing directory before any Git claim effect.
+        A crash exposes either the previous record or the whole replacement, never
+        a partial intent. The stable issue lock remains held across replacement;
+        callers of normal state and status cannot observe an unlocked transition.
+        """
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(_persisted_state(state), handle, ensure_ascii=False,
+                          indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+    def _locked(self, issue_id: str, mutate, *, atomic_claim=False) -> tuple[dict, object]:
         path = self._path(issue_id)
         with self._issue_lock(issue_id, fcntl.LOCK_EX):
             while True:
@@ -2968,15 +3069,18 @@ class EscalationStore:
                     raise
                 if changed or created:
                     state = self._normalize_state(state, issue_id)
-                    handle.seek(0)
-                    json.dump(
-                        _persisted_state(state), handle, ensure_ascii=False,
-                        indent=2, sort_keys=True,
-                    )
-                    handle.write("\n")
-                    handle.truncate()
-                    handle.flush()
-                    os.fsync(handle.fileno())
+                    if atomic_claim:
+                        self._atomic_claim_state(path, state)
+                    else:
+                        handle.seek(0)
+                        json.dump(
+                            _persisted_state(state), handle, ensure_ascii=False,
+                            indent=2, sort_keys=True,
+                        )
+                        handle.write("\n")
+                        handle.truncate()
+                        handle.flush()
+                        os.fsync(handle.fileno())
                 return state, result
 
     def status(self, issue_id: str) -> dict:
@@ -3361,6 +3465,11 @@ class EscalationStore:
                 )
             audit = state["technical_remediation_audit"]
             technical = audit[-1] if audit else None
+            if technical is not None and any(
+                rearm.get("claim_intent", {}).get("state") == "reserved"
+                for rearm in technical.get("review_rearm_audit", [])
+            ):
+                raise EscalationTechnicalBlockedError("clôture technique : claim reviewer encore réservé.")
             if (
                 technical is None
                 or technical["halt_generation"] != halt_generation
@@ -3786,6 +3895,133 @@ class EscalationStore:
             raise EscalationTechnicalBlockedError(f"{issue_id} {messages[result]}")
         return result
 
+    @staticmethod
+    def _valid_escalation_attestation(attestation, proof):
+        if (not isinstance(attestation, dict) or set(attestation) != _ESCALATION_ATTESTATION_KEYS
+                or not isinstance(proof, dict)
+                or attestation.get("code") != "native_blocked_proof_before_escalation"
+                or type(attestation.get("halt_generation")) is not int
+                or attestation["halt_generation"] < 1
+                or attestation.get("proof_id") != proof.get("proof_id")
+                or attestation.get("diff_hash") != proof.get("diff_hash")):
+            return False
+        claimed = _utc_timestamp(attestation.get("review_claimed_at"))
+        completed = _utc_timestamp(proof.get("completed_at"))
+        observed = _utc_timestamp(attestation.get("proof_observed_at"))
+        escalated = _utc_timestamp(attestation.get("escalation_recorded_at"))
+        return (all(value is not None for value in (claimed, completed, observed, escalated))
+                and claimed <= completed < observed < escalated)
+
+    @staticmethod
+    def _legacy_escalation_receipt_audit(receipt, receipt_key, proof, claimed_at):
+        """PLP-435 maintainer-approved historical migration exception to PLP-326.
+
+        This is the only causal use of the historic KPI audit stamp: corroborate
+        the ordering of an already-existing *exact proof-id keyed* receipt and
+        a verified terminal proof. It never grants or recomputes a tier decision.
+        An undated, proof-bound or previously attested receipt is not legacy.
+        """
+        if (not isinstance(receipt, dict) or not isinstance(proof, dict)
+                or receipt_key != proof.get("proof_id")
+                or "blocking_proof" in receipt or "review_escalation_attestation" in receipt):
+            return None
+        audit_at = receipt.get("decided_at")
+        claimed = _utc_timestamp(claimed_at)
+        completed = _utc_timestamp(proof.get("completed_at"))
+        audit = _utc_timestamp(audit_at)
+        if (claimed is None or completed is None or audit is None
+                or not claimed < completed <= audit < _utc_timestamp(_LEGACY_ESCALATION_RECEIPT_CUTOFF)):
+            return None
+        digest = hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=False).encode("utf-8")).hexdigest()
+        return audit_at, digest
+
+    @classmethod
+    def _valid_legacy_escalation_attestation(cls, attestation, receipt, receipt_key, proof, claimed_at):
+        if (not isinstance(attestation, dict) or set(attestation) != _LEGACY_ESCALATION_ATTESTATION_KEYS
+                or attestation.get("code") != "historical_blocked_proof_receipt_attested"
+                or type(attestation.get("halt_generation")) is not int
+                or attestation["halt_generation"] < 1
+                or attestation.get("proof_id") != proof.get("proof_id")
+                or attestation.get("diff_hash") != proof.get("diff_hash")
+                or attestation.get("review_claimed_at") != claimed_at):
+            return False
+        source = cls._legacy_escalation_receipt_audit(receipt, receipt_key, proof, claimed_at)
+        attested = _utc_timestamp(attestation.get("attested_at"))
+        return (source is not None and (attestation["receipt_audit_at"], attestation["receipt_digest"]) == source
+                and attested is not None and _utc_timestamp(source[0]) < attested)
+
+    @classmethod
+    def _escalated_rearm_matches(cls, receipt, role, previous_diff, claimed_at, proof, halt_generation,
+                                 *, receipt_key=None, legacy_attestation=None):
+        """Immutable receipt and historical proof must describe the same transition."""
+        if not isinstance(receipt, dict) or not isinstance(proof, dict):
+            return False
+        decision = receipt.get("decision", {})
+        if legacy_attestation is None:
+            attestation = receipt.get("review_escalation_attestation")
+            if (not cls._valid_escalation_attestation(attestation, proof)
+                    or attestation["halt_generation"] != halt_generation
+                    or attestation["review_claimed_at"] != claimed_at
+                    or receipt.get("blocking_proof") != proof):
+                return False
+        else:
+            if (not cls._valid_legacy_escalation_attestation(
+                    legacy_attestation, receipt, receipt_key, proof, claimed_at)
+                    or legacy_attestation["halt_generation"] != halt_generation):
+                return False
+        started = _utc_timestamp(claimed_at)
+        completed = _utc_timestamp(proof.get("completed_at"))
+        return (
+            receipt.get("role") == role
+            and receipt.get("kind") == "review_blocking_after_fix"
+            and decision.get("action") == "escalated"
+            and decision.get("role") == role
+            and decision.get("signal") == "review_blocking_after_fix"
+            and decision.get("human_required") is False
+            and decision.get("initial_tier") in LEVELS
+            and decision.get("final_tier") in LEVELS
+            and LEVELS.index(decision["final_tier"]) == LEVELS.index(decision["initial_tier"]) + 1
+            and proof.get("diff_hash") == previous_diff
+            and proof.get("quality") == "blocked" and type(proof.get("all_pass")) is bool
+            and "repository" in proof
+            and started is not None and completed is not None
+            and started <= completed
+        )
+
+    @staticmethod
+    def _validated_escalated_claim_context(context, proof):
+        if (not isinstance(context, dict) or set(context) != _ESCALATED_CLAIM_CONTEXT_KEYS
+                or context.get("repository") != proof.get("repository")
+                or not isinstance(context.get("head"), str)
+                or re.fullmatch(r"[0-9a-f]{40}", context["head"]) is None
+                or not isinstance(context.get("attempt_digest"), str)
+                or _DIGEST.fullmatch(context["attempt_digest"]) is None):
+            raise RoutingConfigError("réservation reviewer : coordonnées et tentative exactes requises.")
+        coordinates = ReviewDeduplicator._validate_coordinates(context.get("coordinates"))
+        if (coordinates["root"] != proof["coordinates"]["root"]
+                or re.fullmatch(r"[0-9a-f]{40}", coordinates["base"]) is None):
+            raise RoutingConfigError("réservation reviewer : racine historique ou base invalide.")
+        return {**context, "coordinates": coordinates}
+
+    @classmethod
+    def _valid_escalated_claim_intent(cls, intent, proof, reserved_at):
+        if not isinstance(intent, dict) or set(intent) != _ESCALATED_CLAIM_INTENT_KEYS:
+            return False
+        try:
+            cls._validated_escalated_claim_context(intent["context"], proof)
+        except RoutingConfigError:
+            return False
+        if intent["state"] == "reserved":
+            return (intent["committed_at"] is None and intent["claim_generation"] is None
+                    and intent["claim_digest"] is None)
+        if intent["state"] != "committed":
+            return False
+        committed = _utc_timestamp(intent["committed_at"])
+        return (committed is not None and committed > _utc_timestamp(reserved_at)
+                and type(intent["claim_generation"]) is int and intent["claim_generation"] >= 1
+                and isinstance(intent["claim_digest"], str) and _DIGEST.fullmatch(intent["claim_digest"]) is not None)
+
     def claim_fresh_reviewer_authorization(
         self,
         issue_id: str,
@@ -3793,6 +4029,14 @@ class EscalationStore:
         *,
         validated_claim: Callable[[], object],
         validated_rearm: Callable[[str], object | None] | None = None,
+        validated_escalated_rearm: Callable[[str], object | None] | None = None,
+        legacy_escalation_receipt: str | None = None,
+        escalated_claim_context: Mapping[str, object] | None = None,
+        validated_intent_claim: Callable[[Mapping[str, object], bool], object] | None = None,
+        validated_intent_reservation: Callable[[Mapping[str, object], Callable[[], None]], object] | None = None,
+        validated_committed_claim: Callable[[Mapping[str, object], int, str, str], object] | None = None,
+        validated_committed_duplicate: Callable[[Mapping[str, object], int, str, str], object] | None = None,
+        replay_reserved_claim: bool = False,
         validated_credited_rearm: (
             Callable[[str, Mapping[str, object]], object | None] | None
         ) = None,
@@ -3801,17 +4045,28 @@ class EscalationStore:
 
         The callback must perform the claim/coordinates/current-diff checks in the
         review ledger.  It runs while the issue lock is held, after the escalation
-        state has proved that this hash may use the reviewer authorization and before
-        that authorization is persisted.  A rejected callback therefore cannot bind
-        ``review_diff_hash``; a competing hash cannot create a review claim.  A
+        state has proved that this hash may use the reviewer authorization. For the
+        escalation-specific rearm, the fresh Git CAS first refuses any preoccupied
+        target, then checkpoints the unique intent under both locks before publication.
+        A refusal before this checkpoint cannot bind the candidate; after it, errors
+        or interruptions retain the same intent and never admit a competing hash.  A
         distinct second diff is possible exactly once, only after a callback has
-        verified the terminal structured proof of the first claim.  The separate
+        verified the terminal structured proof of the first claim. A proof-bound
+        deterministic tier escalation may also permit that one rearm, using
+        ``validated_escalated_rearm`` and an attestation from the native escalation
+        transition itself. The explicit maintainer-approved legacy migration uses
+        the exact proof-id-keyed receipt and historical audit chronology; no old
+        receipt is rewritten, no failure recounted. The separate
         ``validated_credited_rearm`` callback receives the exact already-claimed
         PAT-22 generation-9 blocked-proof binding; it is never used for generic
         mergeable rearm.  A
         completed claim whose public verdict has
         ``should_run=false`` is returned idempotently and never binds or replaces
-        the technical review slot.  An in-progress duplicate still reserves the
+        an ordinary technical review slot. An escalated intent is already bound
+        before Git publication; a committed one returns a capability-free normal
+        duplicate or the exact same active capability on explicit lost-response
+        replay, never a new publication. Read-only planning also accepts that
+        existing capability.  An in-progress duplicate still reserves the
         slot: it represents an already-active reviewer even though this caller does
         not receive another launch capability.
         """
@@ -3833,9 +4088,20 @@ class EscalationStore:
             raise RoutingConfigError(
                 "réarm de correction créditée : validation atomique requise."
             )
+        if type(replay_reserved_claim) is not bool:
+            raise RoutingConfigError("réservation reviewer : indicateur de rejeu invalide.")
+        if validated_escalated_rearm is not None and not callable(validated_escalated_rearm):
+            raise RoutingConfigError("réarm escaladé : validation atomique requise.")
+        if legacy_escalation_receipt is not None and (
+                not isinstance(legacy_escalation_receipt, str)
+                or _DIGEST.fullmatch(legacy_escalation_receipt) is None
+                or validated_escalated_rearm is None):
+            raise RoutingConfigError("réarm historique : reçu exact et validation requise.")
         try:
             os.lstat(self._path(issue_id))
         except FileNotFoundError:
+            if legacy_escalation_receipt is not None:
+                raise RoutingConfigError("réarm historique : aucun état d'escalade.")
             return validated_claim()
         except OSError as exc:
             raise RoutingConfigError(
@@ -3856,6 +4122,20 @@ class EscalationStore:
             return claim_state == "in_progress"
 
         def mutate(state):
+            technical_event = self._technical_remediation_event(state)
+            # The explicit migration receipt is solely an authority for an
+            # authenticated historical rearm, never an ordinary claim or a
+            # replay of an unrelated (native or credited) rearm.
+            if legacy_escalation_receipt is not None:
+                if technical_event is None or technical_event["review_diff_hash"] is None:
+                    return "technical_reviewer_terminal_proof_required", False
+                if technical_event["review_diff_hash"] == diff_hash:
+                    audit = technical_event["review_rearm_audit"]
+                    if (not audit or audit[0].get("repair_kind") != "escalated_blocking_rearm"
+                            or audit[0].get("escalation_receipt") != legacy_escalation_receipt
+                            or audit[0].get("review_escalation_attestation", {}).get("code")
+                            != "historical_blocked_proof_receipt_attested"):
+                        return "technical_reviewer_terminal_proof_required", False
             remediation = self._remediation(state)
             if remediation["state"] == "invalid":
                 self._halt(
@@ -3869,7 +4149,6 @@ class EscalationStore:
                 return "technical_blocked", True
             if state["halted"]:
                 return self._terminal_outcome(state)["action"], False
-            technical_event = self._technical_remediation_event(state)
             if technical_event is None:
                 return ("validated", validated_claim()), False
             if (
@@ -3887,18 +4166,175 @@ class EscalationStore:
                 technical_event["review_claimed_at"] = self._next_audit_timestamp(state)
                 return ("validated", claim), True
             if claimed_diff == diff_hash:
+                rearm_audit = technical_event["review_rearm_audit"]
+                if rearm_audit and rearm_audit[0].get("repair_kind") == "escalated_blocking_rearm":
+                    rearm = rearm_audit[0]
+                    intent = rearm.get("claim_intent")
+                    if intent is None:
+                        return "technical_reviewer_rearm_consumed", False
+                    if validated_committed_claim is not None:
+                        if intent["state"] != "committed":
+                            return "technical_reviewer_intent_replay_required", False
+                        # Existing capability planning is not publication/replay.
+                        # This callback must verify the exact active owner read-only.
+                        claim = validated_committed_claim(
+                            intent["context"], intent["claim_generation"], intent["claim_digest"], intent["committed_at"])
+                        # A later generation is valid only when the read-only
+                        # port verifies the active capability and its native
+                        # recover-review lineage anchored to this original digest.
+                        if (not claim_reserves_slot(claim) or not claim.should_run
+                                or claim.diff_hash != diff_hash or type(claim.generation) is not int
+                                or claim.generation < intent["claim_generation"]
+                                or not isinstance(claim.claim_id, str) or _DIGEST.fullmatch(claim.claim_id) is None
+                                or (claim.generation == intent["claim_generation"] and hashlib.sha256(
+                                    claim.claim_id.encode("ascii")).hexdigest() != intent["claim_digest"])):
+                            raise RoutingConfigError("réservation reviewer : capability d'origine requise.")
+                        return ("validated", claim), False
+                    if intent["state"] == "committed" and not replay_reserved_claim:
+                        # Normal duplicates disclose no capability. A distinct or
+                        # absent attempt token is not proof of ownership and does
+                        # not need to be: the read-only port independently checks
+                        # exact coordinates and the original publication lineage.
+                        if validated_committed_duplicate is None:
+                            return "technical_reviewer_rearm_consumed", False
+                        claim = validated_committed_duplicate(
+                            intent["context"], intent["claim_generation"], intent["claim_digest"], intent["committed_at"])
+                        claim_reserves_slot(claim)
+                        if (claim.should_run or claim.diff_hash != diff_hash
+                                or type(claim.generation) is not int or claim.generation < intent["claim_generation"]
+                                or claim.claim_id is not None):
+                            raise RoutingConfigError("réservation reviewer : verdict de doublon invalide.")
+                        return ("validated", claim), False
+                    if validated_intent_claim is None:
+                        return "technical_reviewer_rearm_consumed", False
+                    if legacy_escalation_receipt is not None and legacy_escalation_receipt != rearm["escalation_receipt"]:
+                        return "technical_reviewer_intent_mismatch", False
+                    proof = rearm["blocking_proof"]
+                    context = self._validated_escalated_claim_context(escalated_claim_context, proof)
+                    if context != intent["context"]:
+                        return "technical_reviewer_intent_mismatch", False
+                    if intent["state"] == "committed":
+                        claim = validated_intent_claim(context, False)
+                        # A normal duplicate remains capability-free. An explicit
+                        # lost-response replay can reconstruct only the SAME active
+                        # capability: exact attempt, digest, generation and diff.
+                        # No Git publication, new claim, launch or state write.
+                        if (getattr(claim, "should_run", None) is not replay_reserved_claim
+                                or claim.generation != intent["claim_generation"] or claim.diff_hash != diff_hash
+                                or (replay_reserved_claim and (claim.state != "in_progress"
+                                    or not isinstance(claim.claim_id, str) or _DIGEST.fullmatch(claim.claim_id) is None
+                                    or hashlib.sha256(claim.claim_id.encode("ascii")).hexdigest() != intent["claim_digest"]))):
+                            raise RoutingConfigError("réservation reviewer : rejeu de la capability d'origine refusé.")
+                        return ("validated", claim), False
+                    # The reservation has already been durably published. Recheck
+                    # the original proof and current receipt counters before the
+                    # only permitted Git effect, even on a recovery invocation.
+                    if (validated_escalated_rearm is None or _normalize_blocking_proof(
+                            validated_escalated_rearm(rearm["previous_diff_hash"]), issue_id, allow_quality_only=True) != proof):
+                        return "technical_reviewer_terminal_proof_required", False
+                    receipt = state["failure_receipts"][rearm["escalation_receipt"]]
+                    role_state = self._role_state_view(state, technical_event["role"])
+                    decision = receipt["decision"]
+                    if (decision["issue_escalations"] != state["total_escalations"]
+                            or decision["role_escalations"] != role_state["escalations"]
+                            or decision["deterministic_failures"] != role_state["deterministic_failures"]
+                            or decision["final_tier"] != role_state["minimum_tier"]):
+                        return "technical_reviewer_terminal_proof_required", False
+                    claim = validated_intent_claim(context, True)
+                    claim_reserves_slot(claim)  # validate both possible public states
+                    if (getattr(claim, "diff_hash", None) != diff_hash
+                            or type(getattr(claim, "generation", None)) is not int
+                            or claim.generation < 1):
+                        raise RoutingConfigError("réservation reviewer : claim Git incompatible.")
+                    if not claim.should_run:
+                        # A lost active publication needs explicit exact-token replay.
+                        # An already-terminal duplicate is not a new reviewer owner;
+                        # preserve the reservation and fail closed for diagnosis.
+                        return "technical_reviewer_intent_replay_required", False
+                    if not isinstance(claim.claim_id, str) or _DIGEST.fullmatch(claim.claim_id) is None:
+                        raise RoutingConfigError("réservation reviewer : capability Git invalide.")
+                    intent["state"] = "committed"
+                    intent["committed_at"] = _timestamp_after(self._next_audit_timestamp(state), rearm["rearmed_at"])
+                    intent["claim_generation"] = claim.generation
+                    intent["claim_digest"] = hashlib.sha256(claim.claim_id.encode("ascii")).hexdigest()
+                    return ("validated", claim), True
                 return ("validated", validated_claim()), False
             rearm_audit = technical_event["review_rearm_audit"]
             if rearm_audit:
                 return "technical_reviewer_rearm_consumed", False
             previous_claimed_at = technical_event["review_claimed_at"]
             credited = self._claimed_credited_correction_source(state, technical_event)
+            # Escalation has no human remediation credit. Only one exact, current
+            # deterministic escalation receipt can authorize the replacement review.
+            # Missing native attestation is refused by default. The maintainer's
+            # explicit historical migration exception is confined to the exact
+            # proof-id receipt and corroborated historic audit chronology.
+            escalated_source = None
+            if validated_escalated_rearm is not None:
+                candidates = [
+                    (key, receipt) for key, receipt in state["failure_receipts"].items()
+                    if receipt.get("kind") == "review_blocking_after_fix"
+                    and receipt.get("role") == technical_event["role"]
+                    and receipt["decision"].get("action") == "escalated"
+                    and ((legacy_escalation_receipt is None
+                          and receipt.get("blocking_proof", {}).get("diff_hash") == claimed_diff
+                          and "review_escalation_attestation" in receipt)
+                         or (legacy_escalation_receipt == key
+                             and "blocking_proof" not in receipt
+                             and "review_escalation_attestation" not in receipt))
+                ]
+                if candidates:
+                    proof = _normalize_blocking_proof(validated_escalated_rearm(claimed_diff), issue_id, allow_quality_only=True)
+                    role_state = self._role_state_view(state, technical_event["role"])
+                    legacy_attestation = None
+                    if legacy_escalation_receipt is not None and len(candidates) == 1:
+                        key, receipt = candidates[0]
+                        source = self._legacy_escalation_receipt_audit(receipt, key, proof, previous_claimed_at)
+                        # Require the true wall-clock audit to have occurred already;
+                        # monotonic audit ordering must not manufacture a future receipt.
+                        conflicting = any(
+                            other_key != key and other.get("blocking_proof", {}).get("proof_id") == proof["proof_id"]
+                            for other_key, other in state["failure_receipts"].items()
+                        )
+                        if (source is not None and not conflicting and proof["repository"] == self._repository
+                                and _utc_timestamp(source[0]) <= _utc_timestamp(_now_utc())):
+                            legacy_attestation = {
+                                "code": "historical_blocked_proof_receipt_attested",
+                                "halt_generation": technical_event["halt_generation"],
+                                "proof_id": proof["proof_id"], "diff_hash": claimed_diff,
+                                "review_claimed_at": previous_claimed_at,
+                                "receipt_audit_at": source[0], "receipt_digest": source[1],
+                                "attested_at": _timestamp_after(self._next_audit_timestamp(state), source[0]),
+                            }
+                    matching = [
+                        (key, receipt) for key, receipt in candidates
+                        if (legacy_escalation_receipt is None or legacy_attestation is not None)
+                        and self._escalated_rearm_matches(receipt, technical_event["role"],
+                                                       claimed_diff, previous_claimed_at, proof,
+                                                       technical_event["halt_generation"], receipt_key=key,
+                                                       legacy_attestation=legacy_attestation)
+                        and receipt["decision"]["issue_escalations"] == state["total_escalations"]
+                        and receipt["decision"]["role_escalations"] == role_state["escalations"]
+                        and receipt["decision"]["deterministic_failures"] == role_state["deterministic_failures"]
+                        and receipt["decision"]["final_tier"] == role_state["minimum_tier"]
+                        and (legacy_attestation is not None or receipt.get("blocking_proof") == proof)
+                    ]
+                    if len(matching) == 1:
+                        key, receipt = matching[0]
+                        escalated_source = {"escalation_receipt": key, "blocking_proof": proof,
+                                            "review_escalation_attestation": (legacy_attestation or
+                                                receipt["review_escalation_attestation"])}
+            if legacy_escalation_receipt is not None and escalated_source is None:
+                return "technical_reviewer_terminal_proof_required", False
             historical_pat22 = (
                 issue_id == "PAT-22"
                 and technical_event["halt_generation"] == 9
                 and credited is not None
             )
-            if historical_pat22 and validated_credited_rearm is not None:
+            if escalated_source is not None:
+                binding = {key: escalated_source["blocking_proof"][key]
+                           for key in _TECHNICAL_REVIEW_REARM_BINDING_KEYS}
+            elif historical_pat22 and validated_credited_rearm is not None:
                 binding = validated_credited_rearm(claimed_diff, credited[1])
             elif validated_rearm is not None:
                 binding = validated_rearm(claimed_diff)
@@ -3931,12 +4367,28 @@ class EscalationStore:
                 and credited[1]["diff_hash"] == claimed_diff
                 and credited[1]["completed_at"] == binding["completed_at"]
             )
-            if not polluted and not mergeable and not credited_blocked:
+            if not polluted and not mergeable and not credited_blocked and escalated_source is None:
                 return "technical_reviewer_terminal_proof_required", False
-            claim = validated_claim()
-            if not claim_reserves_slot(claim):
-                return ("validated", claim), False
+            if escalated_source is None:
+                claim = validated_claim()
+                if not claim_reserves_slot(claim):
+                    return ("validated", claim), False
+            else:
+                if (not callable(validated_intent_claim) or not callable(validated_intent_reservation)):
+                    raise RoutingConfigError("réservation reviewer : CAS Git exact requis.")
+                context = self._validated_escalated_claim_context(
+                    escalated_claim_context, escalated_source["blocking_proof"])
+                # Prepare the exact intent in memory. The Git CAS checks that B
+                # is free under its own lock, then persists this intent before
+                # publication while holding both locks in the established order.
+                escalated_source["claim_intent"] = {"context": context, "state": "reserved",
+                                                    "committed_at": None, "claim_generation": None,
+                                                    "claim_digest": None}
             rearmed_at = self._next_audit_timestamp(state)
+            if escalated_source is not None:
+                attestation = escalated_source["review_escalation_attestation"]
+                rearmed_at = _timestamp_after(rearmed_at, attestation.get("attested_at")
+                                              or attestation.get("escalation_recorded_at"))
             technical_event["review_diff_hash"] = diff_hash
             technical_event["review_claimed_at"] = rearmed_at
             rearm_audit.append({
@@ -3952,14 +4404,38 @@ class EscalationStore:
                 "repair_kind": (
                     "terminal_before_binding_reconciliation"
                     if polluted else "mergeable_terminal_rearm"
-                    if mergeable else "credited_correction_blocked_rearm"
+                    if mergeable else "escalated_blocking_rearm"
+                    if escalated_source is not None else "credited_correction_blocked_rearm"
                 ),
+                **(escalated_source or {}),
                 "new_diff_hash": diff_hash,
                 "rearmed_at": rearmed_at,
             })
+            if escalated_source is not None:
+                published = False
+                intent = rearm_audit[-1]["claim_intent"]
+                def publish_intent():
+                    nonlocal published
+                    if published:
+                        raise RoutingConfigError("réservation reviewer : checkpoint déjà publié.")
+                    # Called only by the fresh-Git CAS while the issue lock and
+                    # review lock are both held; a prior owner must refuse before
+                    # this write. A subsequent error leaves the reserved intent.
+                    self._atomic_claim_state(self._path(issue_id), self._normalize_state(state, issue_id))
+                    published = True
+                claim = validated_intent_reservation(context, publish_intent)
+                if (not published or not claim_reserves_slot(claim) or not claim.should_run
+                        or claim.diff_hash != diff_hash or type(claim.generation) is not int
+                        or claim.generation < 1 or not isinstance(claim.claim_id, str)
+                        or _DIGEST.fullmatch(claim.claim_id) is None):
+                    raise RoutingConfigError("réservation reviewer : publication Git neuve invalide.")
+                intent["state"] = "committed"
+                intent["committed_at"] = _timestamp_after(self._next_audit_timestamp(state), rearmed_at)
+                intent["claim_generation"] = claim.generation
+                intent["claim_digest"] = hashlib.sha256(claim.claim_id.encode("ascii")).hexdigest()
             return ("validated", claim), True
 
-        state, result = self._locked(issue_id, mutate)
+        state, result = self._locked(issue_id, mutate, atomic_claim=True)
         if result == "technical_blocked":
             reason_code = self._terminal_outcome(state)["reason_code"]
             raise EscalationTechnicalBlockedError(
@@ -3991,6 +4467,12 @@ class EscalationStore:
             ),
             "technical_reviewer_rearm_consumed": (
                 "a déjà consommé son unique réarm de review technique."
+            ),
+            "technical_reviewer_intent_mismatch": (
+                "refuse une tentative ou des coordonnées différentes de la réservation reviewer."
+            ),
+            "technical_reviewer_intent_replay_required": (
+                "attend le rejeu explicite de la publication interrompue avec la tentative d'origine."
             ),
         }
         if isinstance(result, str) and result in messages:
@@ -4392,6 +4874,8 @@ class EscalationStore:
                     ),
                 ), False
 
+            escalation_proof = None
+            escalation_attestation = None
             def remembered(decision: EscalationDecision, changed: bool):
                 if receipt_key is None:
                     return decision, changed
@@ -4404,8 +4888,19 @@ class EscalationStore:
                     "decision": decision.to_dict(),
                 }
                 if decision.action == "escalated":
-                    # Audit time only: no routing or escalation decision reads it (PLP-326).
+                    # PLP-326: audit time only; no routing decision reads it.
                     state["failure_receipts"][receipt_key]["decided_at"] = _now_utc()
+                    if escalation_proof is not None:
+                        state["failure_receipts"][receipt_key]["blocking_proof"] = escalation_proof
+                    if escalation_attestation is not None:
+                        # `_escalate` has just returned within the issue lock. Its
+                        # decision and the earlier proof observation are committed
+                        # atomically. These logical audit instants are not KPI times.
+                        state["failure_receipts"][receipt_key]["review_escalation_attestation"] = {
+                            **escalation_attestation,
+                            "escalation_recorded_at": _timestamp_after(
+                                escalation_attestation["proof_observed_at"]),
+                        }
                 return decision, True
 
             role_state = self._role_state_view(state, role)
@@ -4514,6 +5009,34 @@ class EscalationStore:
                 "Correction de review à nouveau bloquée."
                 if immediate else "Deux échecs déterministes atteints pour ce rôle."
             )
+            if kind == "review_blocking_after_fix" and validated_blocking_proof is not None:
+                escalation_proof = _normalize_blocking_proof(validated_blocking_proof(), issue_id, allow_quality_only=True)
+                if "repository" not in escalation_proof:
+                    raise RoutingConfigError("preuve bloquante escaladée : dépôt exact requis.")
+                technical = self._technical_remediation_event(state)
+                if technical is not None and (
+                        technical["role"] != role
+                        or technical["route_consumed_at"] is None
+                        or technical["review_diff_hash"] != escalation_proof["diff_hash"]
+                        or _utc_timestamp(technical["review_claimed_at"]) is None
+                        or _utc_timestamp(escalation_proof["completed_at"]) < _utc_timestamp(technical["review_claimed_at"])):
+                    raise RoutingConfigError("preuve escaladée : route technique ou diff historique différent.")
+                if technical is not None:
+                    escalation_attestation = {
+                        "code": "native_blocked_proof_before_escalation",
+                        "halt_generation": technical["halt_generation"],
+                        "proof_id": escalation_proof["proof_id"],
+                        "diff_hash": escalation_proof["diff_hash"],
+                        "review_claimed_at": technical["review_claimed_at"],
+                        "proof_observed_at": _timestamp_after(
+                            self._next_audit_timestamp(state), escalation_proof["completed_at"]),
+                    }
+                if any(
+                    entry.get("blocking_proof", {}).get("proof_id") == escalation_proof["proof_id"]
+                    or key == escalation_proof["proof_id"]
+                    for key, entry in state["failure_receipts"].items()
+                ):
+                    raise RoutingConfigError("preuve escaladée déjà enregistrée.")
             return remembered(self._escalate(
                 state, role, role_state, current, LEVELS[index + 1], kind, reason,
             ), True)

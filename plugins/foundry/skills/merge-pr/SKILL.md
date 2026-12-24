@@ -67,12 +67,18 @@ apply to the later `codex-plan` call (`routing.py::main`; `docs/model-routing.md
 The Codex preflight, historical omission of `--host`, and profile warning semantics
 are documented in `docs/model-routing.md` at that same section.
 
-If that process is interrupted after publication but before returning any JSON, replay
-the exact command with the same `<CLAIM-ATTEMPT-TOKEN>` and append
-`--replay-interrupted`. Authenticated replays reconstruct the same capability without a
-ledger write, so another interruption can be replayed again identically. Never use the
-replay flag after a complete result; a normal retry without it remains a capability-free
-duplicate.
+If the claim command is interrupted without JSON, retain its exact original
+coordinates and `<CLAIM-ATTEMPT-TOKEN>`. Before durable Git publication, retry the
+normal command **without** `--replay-interrupted`; after the original publication
+exists and only the response was lost, retry the same command with the replay flag.
+The native verifier requires the original active publication and token; for the
+PLP-435 escalated rearm, a `reserved` intent may not yet have a Git marker, whereas
+an interrupted published or `committed` active claim can recover the same capability
+under the exact intent. A normal duplicate remains capability-free. Never generate
+a replacement token/diff for an ambiguous interruption, replay a complete result,
+or relaunch an already recorded reviewer. See the crash-safe reservation section
+of `docs/model-routing.md` (`routing.py::reserved_git_claim`,
+`escalation.py::claim_fresh_reviewer_authorization`).
 
 Build the packet with the read-only command after a successful claim. Keep the complete
 claim JSON in a private file (use `umask 077` before redirecting claim output there).

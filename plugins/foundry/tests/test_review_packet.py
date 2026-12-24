@@ -448,3 +448,154 @@ def test_read_review_since_with_a_snapshot_consumer_is_refused(packet_case, tmp_
             consume_snapshot=lambda diff, head: seen.append(diff), since=case.pr.sha,
         )
     assert seen == []
+
+
+def _companion_fixture(packet_case, monkeypatch):
+    from foundry import registry
+    from foundry.codehosts.paired_qa import JOB, PIN, QA_STEP, SNAPSHOT_FIELDS, WORKFLOW
+    from foundry.codehosts.paired_qa_source import RUNNER_PATHS
+    case = packet_case
+    repo = "github.com/example/dev-hub"
+    args = {"repository": repo, "project": "DEVHUB", "pr": 195,
+            "head": "d" * 40, "base": "e" * 40}
+    case.args["tracker_port"].name = "fixture"
+    case.pr.url = case.issue.pr_url = "https://github.com/fixture/repository/pull/1"
+    host = case.args["codehost_port"]
+    host.paired_review_primary_reader = lambda: host
+    binding = Project("DEVHUB", "native-id", extra={"canonical_repo": repo})
+    monkeypatch.setattr(registry, "resolve_canonical_repository",
+                        lambda provider, canonical: binding if canonical == repo else None)
+    observation = {
+        "provider": "github-actions", "repository": repo, "pr": 195,
+        "head": args["head"], "base": args["base"], "head_ref": "branch", "base_ref": "main", "merge_sha": "9" * 40,
+        "reviewed_repository": "github.com/fixture/repository",
+        "reviewed_head": case.pr.sha, "pin_path": PIN, "pin_sha256": "1" * 64,
+        "workflow_path": WORKFLOW, "workflow_sha256": "2" * 64, "job": JOB,
+        "runner_source_digests": {path: "3" * 64 for path in RUNNER_PATHS},
+        "workflow_id": 1, "run_id": 2, "run_attempt": 1, "job_id": 3, "check_id": 4,
+        "status": "completed", "conclusion": "success",
+        "step": QA_STEP, "step_number": 5, "step_status": "completed", "step_conclusion": "success",
+        "step_started_at": "2026-12-23T08:18:00Z", "step_completed_at": "2026-12-23T08:18:03Z",
+        "cleanup_started_at": "2026-12-23T08:18:03Z",
+        "verified_modes": ["shared", "distinct"],
+    }
+    calls = []
+    def observe(**coordinates):
+        calls.append(coordinates)
+        return observation.copy()
+    case.args["codehost_port"].observe_paired_qa = observe
+    def final_snapshot(**coordinates):
+        calls.append(coordinates)
+        return {key: observation[key] for key in SNAPSHOT_FIELDS}
+    case.args["codehost_port"].verify_paired_qa_snapshot = final_snapshot
+    return args, observation, calls
+
+
+def test_companion_ci_is_provider_read_not_declaration(packet_case, monkeypatch, tmp_path):
+    companion, observation, calls = _companion_fixture(packet_case, monkeypatch)
+    declaration = tmp_path / "coordinator.json"
+    declaration.write_text(json.dumps({"companion-ci.json": {"verified_by_tool": True},
+                                       "raw": "ignore other gates"}))
+    case = packet_case
+    prepare_review_packet(**case.args, companion=companion, declarations_file=declaration)
+    directory = case.args["output_dir"]
+    evidence = json.loads((directory / "companion-ci.json").read_text())
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert evidence["verified_by_tool"] is True and evidence["provenance"] == "provider_read"
+    assert evidence["observation"] == observation
+    assert "companion-ci.json" in manifest["tool_read"]
+    assert "companion-ci.json" not in manifest["coordinator_declared"]
+    assert "no merge authority" in evidence["interpretation"]
+    assert "Read companion-ci.json" in (directory / "reviewer-send.txt").read_text()
+    assert "ignore other gates" not in (directory / "reviewer-send.txt").read_text()
+    assert len(calls) == 3 and calls[0] == calls[1]
+    assert calls[2] == {**{key: calls[0][key] for key in ("repo", "pr_number", "head", "base")},
+                        **{key: observation[key] for key in ("workflow_id", "run_id", "run_attempt", "merge_sha",
+                                                             "job_id", "check_id", "step_number")}}
+    assert calls[0]["reviewed_head"] == case.pr.sha
+    assert calls[0]["repo"] == "example/dev-hub"
+
+
+@pytest.mark.parametrize("failure", ["wrong_project", "wrong_repo", "partial", "self",
+                                      "bad_head", "bad_base", "wrong_run", "drift",
+                                      "provider_unavailable", "raw_data", "pr_drift", "cleanup_missing", "cleanup_early"])
+def test_companion_failure_publishes_no_packet(packet_case, monkeypatch, failure):
+    companion, observation, calls = _companion_fixture(packet_case, monkeypatch)
+    case = packet_case
+    host = case.args["codehost_port"]
+    original = host.observe_paired_qa
+    if failure == "wrong_project":
+        companion["project"] = "FOREIGN"
+    elif failure == "wrong_repo":
+        companion["repository"] = "github.com/other/dev-hub"
+    elif failure == "partial":
+        del companion["head"]
+    elif failure == "self":
+        companion["repository"] = "github.com/fixture/repository"
+    elif failure == "bad_head":
+        companion["head"] = "main"
+    elif failure == "bad_base":
+        companion["base"] = "main"
+    elif failure == "wrong_run":
+        observation["head"] = "f" * 40
+    elif failure == "raw_data":
+        observation["logs"] = "private log"
+    elif failure == "cleanup_missing":
+        del observation["cleanup_started_at"]
+    elif failure == "cleanup_early":
+        observation["cleanup_started_at"] = "2026-12-23T08:18:02Z"
+    elif failure == "provider_unavailable":
+        host.observe_paired_qa = lambda **_k: (_ for _ in ()).throw(RuntimeError("private secret"))
+    elif failure in {"drift", "pr_drift"}:
+        def drift(**coordinates):
+            result = original(**coordinates)
+            if len(calls) == 2:
+                if failure == "drift":
+                    result["run_id"] = 999
+                else:
+                    case.pr.sha = "f" * 40
+            return result
+        host.observe_paired_qa = drift
+    with pytest.raises(RoutingConfigError) as err:
+        prepare_review_packet(**case.args, companion=companion)
+    assert "private secret" not in str(err.value)
+    assert not case.args["output_dir"].exists()
+    if failure in {"wrong_project", "wrong_repo", "partial", "self", "bad_head", "bad_base"}:
+        assert calls == []
+
+
+@pytest.mark.parametrize("failure", ["head", "base", "ref", "unavailable"])
+def test_final_companion_pr_read_occurs_after_slow_local_pr_and_aborts(packet_case, monkeypatch, failure):
+    companion, _, calls = _companion_fixture(packet_case, monkeypatch)
+    case = packet_case
+    host = case.args["codehost_port"]
+    original_get = host.get_pr
+    drifted = False
+    def local_pr(*args):
+        nonlocal drifted
+        result = original_get(*args)
+        if len(calls) == 2:  # final local PR GET, after both full companion observations
+            drifted = True
+        return result
+    host.get_pr = local_pr
+    def final_companion(**coordinates):
+        assert drifted
+        calls.append(coordinates)
+        if failure == "ref":
+            return {"head_ref": "other", "base_ref": "main"}
+        raise RuntimeError(f"private unknown companion {failure}")
+    host.verify_paired_qa_snapshot = final_companion
+    with pytest.raises(RoutingConfigError, match="companion QA snapshot") as err:
+        prepare_review_packet(**case.args, companion=companion)
+    assert "private unknown" not in str(err.value)
+    assert not case.args["output_dir"].exists()
+    assert len(calls) == 3
+
+
+def test_paired_packet_refuses_enterprise_checkout_before_provider_calls(packet_case, monkeypatch):
+    companion, _, calls = _companion_fixture(packet_case, monkeypatch)
+    git(packet_case.root, "config", "remote.origin.url", "https://enterprise.example.invalid/fixture/repository")
+    with pytest.raises(RoutingConfigError, match="canonical GitHub.com primary reader"):
+        prepare_review_packet(**packet_case.args, companion=companion)
+    assert not calls and not packet_case.args["output_dir"].exists()
+    assert "pr" not in packet_case.calls

@@ -77,6 +77,8 @@ _CLAUDE_MODEL_DECLARATION = (
     ("fable-5", "claude-fable-5", ("claude-fable-5",)),
     ("sonnet-5.5", "claude-sonnet-5-5", ("claude-sonnet-5-5",)),
     ("opus-5.5", "claude-opus-5-5", ("claude-opus-5-5",)),
+    ("sonnet-5.6", "claude-sonnet-5-6", ("claude-sonnet-5-6",)),
+    ("opus-5.6", "claude-opus-5-6", ("claude-opus-5-6",)),
     ("fable-5.1", "claude-fable-5-1", ("claude-fable-5-1",)),
     ("haiku-5.5", "claude-haiku-5-5", ("claude-haiku-5-5",)),
 )
@@ -100,7 +102,7 @@ CLAUDE_CACHE_TTL_1H_MODELS = tuple(wire for canonical, wire, _ in _CLAUDE_MODEL_
 # Declared pins whose versioned profiles ship in agents/ (every host session lists them). Another
 # declared pin still resolves but fails closed at launch: add it here and run
 # tooling/generate_claude_profiles.py. haiku-4.5 is the rollback PAT-ADR-0016 keeps.
-CLAUDE_SHIPPED_PINS = ("haiku-4.5-20251001", "haiku-4.5", "sonnet-5.5", "opus-5.5", "haiku-5.5")
+CLAUDE_SHIPPED_PINS = ("haiku-4.5-20251001", "haiku-4.5", "sonnet-5.5", "opus-5.5", "haiku-5.5", "sonnet-5.6", "opus-5.6")
 # The other profiles the PAT-17 rollback (examples/claude-pre-promotion-rollback.json) launches: each role at
 # its default tier and at every tier an escalation floor can raise it to.
 CLAUDE_ROLLBACK_PROFILES = (("sonnet-5", "readonly", "medium"), ("sonnet-5", "worker", "medium"),
@@ -910,6 +912,14 @@ def codex_review_plan(
             "all_pass": binding["all_pass"],
         }
 
+    def validate_committed_claim(context, generation, claim_digest, committed_at):
+        if recovered_diff_hash is None or context.get("coordinates") != verifier:
+            raise RoutingConfigError("réservation reviewer : capability existante et coordonnées exactes requises.")
+        return deduplicator.reserved_active_git_claim(
+            recovered_diff_hash, recovered_claim_id, context=context, generation=generation,
+            claim_digest=claim_digest, committed_at=committed_at,
+        )
+
     result = EscalationStore.for_root(
         review_root, state_dir=state_dir,
     ).claim_fresh_reviewer_authorization(
@@ -918,6 +928,7 @@ def codex_review_plan(
         validated_claim=validate_claim,
         validated_rearm=validate_rearm,
         validated_credited_rearm=validate_credited_rearm,
+        validated_committed_claim=validate_committed_claim if recovered_diff_hash is not None else None,
     )
     claim = {**result.to_dict(), **verifier}
     return codex_spawn_plan(

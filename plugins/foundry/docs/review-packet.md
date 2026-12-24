@@ -119,3 +119,162 @@ output constraints, optional PR `body`, and review-pr/merge-pr caller surfaces o
 page and in those skills. Gate semantics, routing floors, reviewer host authority,
 claim recovery, and published release pages are unchanged by this command; no new
 operating decision about them is made here.
+
+### Optional exact paired QA observation (PLP-435)
+
+For the PLP-434 native paired QA protocol, an independent review packet can
+include one companion GitHub PR observation. Supply all five exact coordinates
+in addition to the ordinary local claim:
+
+```text
+routing prepare-review ... --companion-repo github.com/<owner>/<repo> \
+  --companion-project DEVHUB --companion-pr <number> \
+  --companion-head <40-hex-pr-head> --companion-base <40-hex-pr-base>
+```
+
+The companion repository must be uniquely registered (canonical identity) to
+the selected tracker project, and distinct from the reviewed checkout. This
+specific protocol expects `.github/workflows/ci.yml`, the `tracker-qa-pair` job,
+the `scripts/qa/plp434/foundry-revision.txt` pin at the exact companion SHA,
+and successful, exact shared and distinct mode markers. The tool reads the
+GitHub PR, committed workflow and pin, newest exact workflow run and attempt,
+job and associated GitHub Actions check; it rejects a stale, incomplete or
+ambiguous observation (`tooling/foundry/codehosts/paired_qa.py::observe`).
+Only an exact `pull_request` event (matching PR number, HEAD and base) with the
+unqualified workflow path qualifies; `workflow_dispatch` and qualified paths
+are refused (`paired_qa.py::_validate_run`). The PR's provider-issued synthetic
+merge SHA must be a distinct two-parent commit with the ordered parents
+base then HEAD (`paired_qa.py::_verify_merge_commit`). Its workflow file at
+that immutable merge SHA must have the same bytes as the workflow at HEAD.
+The packet records that provider-issued merge SHA and its workflow digest
+(`paired_qa.py::observe`); the pinned companion checkout is still read
+at its exact HEAD. This relies on GitHub's documented
+[pull_request merge-ref execution semantics](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request):
+the Actions run response reports the PR HEAD and the exact head/base association,
+not a separate run-supplied synthetic execution SHA. The validated current merge
+SHA, exact parents and identical immutable workflow bytes establish the source
+for those run-associated parents, not a direct observation of the runner's
+`GITHUB_SHA`. The committed workflow must contain the actual ordered primary checkout,
+`id: pin` step reading and validating the pin and publishing it to
+`GITHUB_OUTPUT`, companion checkout consuming the output, and paired QA
+execution step (`paired_qa.py::_verify_workflow`). The fixed recipe accepts only
+the ordered manual guard, primary checkout, pin, companion checkout, Node and
+Python setup, pinned dependency installation and QA step with their recognized
+options/environment. The recipe is resolved only as a direct, unique plain
+mapping child of the literal root `jobs:` node. The supported YAML subset
+rejects multiline quotes/flow values, aliases, directives, non-run block
+scalars and ambiguous indentation; indented `run: |` script content cannot
+supply job keys (`paired_qa.py::_workflow_job_bounds`;
+`test_workflow_recipe_must_be_direct_child_of_true_jobs_mapping`).
+Extra/moved steps or workflow/job working-directory,
+environment and defaults overrides are refused; unrelated commands cannot qualify.
+The three runner entry/dispatch/QA source files are read at the exact companion
+HEAD. A conservative token recognizer checks the required direct dispatch links,
+a single exact Git identity and clean-tracked guard for both DevHub and pinned
+Foundry after dependency setup: before database validation, before and after each
+migration/Vitest child, and immediately before the final mode marker. A
+persistent tracked change or changed HEAD across any boundary prevents a
+positive marker. This is a trusted execution boundary check, not an atomic
+byte-level attestation during a child or proof against compromised runner,
+dependencies, untracked state, or mutation-and-reversion between observations.
+The recognizer checks the exact closure and call sites, source paths, mode setup, successful
+test loop and final marker (`tooling/foundry/codehosts/paired_qa_source.py::verify_sources`).
+The leaf runner's direct native named imports from `node:path` (`join`,
+`resolve`), `node:fs` and `node:child_process` must be top-level, unaliased
+and used only by the recognized expressions; omitted, replaced, shadowed
+or rebound bindings fail closed (`paired_qa_source.py::_guard`). This bounded
+source protocol does not support Unicode escape spellings: the raw `\u`
+prefix is rejected before lexing, including in otherwise opaque template
+interpolations and conservatively in comments and strings. Only LF line
+terminators are supported (no CR or Unicode line/paragraph separators);
+legacy HTML comment delimiters and hashbang syntax are refused. Slash
+lexemes outside strings/comments must be the recognized simple anchored
+regex form, and nested/ambiguous template interpolations are refused.
+These lexical fences are not a general JavaScript/TypeScript parser or
+semantic proof (`paired_qa_source.py::verify_sources`).
+The three worker/observer/import path bindings must be unique direct properties
+of the exact environment object passed to the test process. The two native
+qualification flags `DEVHUB_NAMED_RECIPES_QUALIFICATION=1` and
+`QA_PAIR_NATIVE_WORKER=1` are mandatory. Only its initial
+inherited environment spread and the known protocol flags are allowed; nested,
+computed, duplicate, overriding spread and path reassignments are refused
+(`paired_qa_source.py::_safe_env_properties`, `_guard`).
+The child loop is checked against that exact environment binding. Direct wrapper dispatch declarations, branches, spawn and await paths must have the recognized statement order with no extra direct statements (`paired_qa_source.py::_direct_statements`, `_entry`, `_dispatch`). The sole dispatch `spawn` must resolve to the unaliased native named import from `node:child_process`; absent, foreign, aliased, shadowed or rebound names fail closed (`_dispatch`; `test_dispatch_spawn_requires_unique_native_named_import`, `test_dispatch_spawn_cannot_be_shadowed_in_local_scope`).
+It recognizes the known protocol, not arbitrary TypeScript semantics or general
+runtime/dependency compromise, and does not attest untracked or mutable runner
+filesystem state. The private evidence includes observed source SHA256 digests,
+not source text and not hardcoded source digests.
+The final declared workflow step must
+be named `Native joint QA on common and distinct targets`. Its GitHub job
+step number (including the implicit setup step), unique name, successful
+completion, UTC start/end and adjacent successful-step bounds are verified
+from the exact job's REST step metadata (`paired_qa.py::_verified_step`).
+The two exact QA command lines must appear in the runner's command preamble
+group inside that step. Only timestamped mode markers after the preamble's
+`##[endgroup]` and before the first literal `Post job cleanup.` boundary
+for the next post step qualify. Whole-second REST bounds, timestamp fractions
+and log order distinguish a final QA marker from following cleanup within
+the same second. Missing, ambiguous or intervening group boundaries and
+markers outside the successful step fail closed. Exit zero and the existing
+raw mode marker alone are insufficient: each mode must have the exact single
+native integration test's positive Vitest file result and the two summaries
+`Test Files 1 passed (1)` and `Tests 1 passed (1)`, timestamped in order
+between its preceding mode boundary and its own marker. Missing, skipped,
+duplicate, wrong-file or cross-mode results fail closed. No result-shaped
+line may appear in the step's command preamble or after the distinct marker
+before cleanup; output from other steps is not attributed to this QA step
+(`paired_qa.py::_positive_mode_result`, `_verify_markers`; tests
+`test_provider_requires_positive_result_for_each_mode`,
+`test_named_successful_rest_step_is_required` and
+`test_markers_are_bound_to_actual_qa_runner_step`). The packet carries the
+verified step name, number, status, conclusion and all three UTC bounds
+(QA start, QA completion, and next cleanup start)
+(`paired_qa.py::observe`), not the raw preamble or log.
+After the slow job-log read, the tool refreshes the newest workflow run and
+the exact open PR, including branch identity (`paired_qa.py::observe`,
+`verify_pr`).
+After the second complete observation and the reviewed PR GET, the packet
+producer reads the exact companion PR (including refs and merge identity),
+validates its immutable merge ancestry again, reads the expected run detail,
+revalidates the exact attempt's job and check (including successful named QA
+step and exact step bounds, including cleanup start), reads the newest exact workflow run list,
+revalidates the workflow's exact ID/path and active state, and re-reads the exact
+open companion PR
+(to reject HEAD/base/ref/merge/state drift during those metadata reads),
+then re-reads the exact reviewed PR (including open state, HEAD/base SHAs and
+refs) and checks the final local claim
+(`tooling/foundry/review_packet.py::_verify_final_companion_snapshot`,
+`prepare_review_packet`; `paired_qa.py::verify_snapshot`). A newer run or attempt,
+or non-successful status/conclusion, invalidates the previously observed job
+even if the branch and commit SHAs have not changed. Missing or changed job/check
+identity, status/conclusion, or named step evidence also invalidate it, even when
+the run summary stays green. A disabled or changed workflow also fails closed.
+The final metadata snapshot
+uses no further slow job-log/content reads. It is a bounded sequence of read-only
+REST observations, not an atomic cross-provider lock; later remote changes
+remain possible and this packet confers no merge authority.
+The optional path performs at most fifteen metadata GETs and one bounded
+job-log GET per observation, twice, plus the eight final metadata GETs
+(40 companion GETs total; `tests/test_companion_ci.py::test_exact_provider_result`,
+`test_packet_final_provider_snapshot_detects_ci_drift_on_local_pr_read`).
+All primary PR reads and their associated CI reads for this paired path use
+an explicit `--hostname github.com` read-only adapter. The canonical checkout
+and each returned primary PR URL must agree. Neither the caller's `GH_HOST`
+nor the ordinary non-paired code-host adapter is changed. The host binding
+adds no REST reads.
+The last reviewed PR GET adds one more read only on the companion path
+(41 additional GETs, including its 40 companion GETs). This finite sequence
+does not alternate reads until a presumed atomic cross-repository snapshot.
+The ordinary packet incurs none of these additional GETs and the tracker read
+scope is unchanged.
+Only structured coordinates, identifiers, digests and mode outcomes are
+written to the private `companion-ci.json` in the manifest's `tool_read` list.
+The provider's raw log and source bytes, credentials and error messages do not
+enter the packet or public review. Coordinator declarations stay unverified.
+
+This is optional, read-only evidence for an independent reviewer, not a general
+cross-project CI gate or a merge authority. The ordinary local CI, claim,
+review and acceptance checks are unchanged. No companion source or job log
+needs to be readable by the reviewer itself; no new credential or write
+permission is requested. An unavailable observation fails preparation rather
+than manufacturing a proof.
