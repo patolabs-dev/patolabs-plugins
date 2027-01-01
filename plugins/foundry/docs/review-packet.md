@@ -278,3 +278,27 @@ review and acceptance checks are unchanged. No companion source or job log
 needs to be readable by the reviewer itself; no new credential or write
 permission is requested. An unavailable observation fails preparation rather
 than manufacturing a proof.
+
+## Launching a headless Claude reviewer
+
+For a coordinator that is not a Claude Code session (Codex, for example) and starts `claude`
+itself to invoke `foundry:maigret`. Run it from `<ROOT>` with absolute paths. `<foundry-root>`
+is the installed plugin that the host loads; the prompt file is the coordinator's own, kept private.
+
+```bash
+CLI=<foundry-root>/tooling/foundry_cli.py
+claude --print --permission-mode dontAsk \
+  --add-dir <packet directory> --add-dir <foundry-root> \
+  --allowedTools \
+  "Bash(python3 $CLI routing read-review *)" "Bash(python3 \"$CLI\" routing read-review *)" \
+  "Bash(python3 $CLI routing search-review *)" "Bash(python3 \"$CLI\" routing search-review *)" \
+  "Bash(python3 $CLI routing list-review *)" "Bash(python3 \"$CLI\" routing list-review *)" \
+  < /private/path/launch-prompt.txt
+```
+
+Observed: on 2026-12-30 and 2026-12-31, headless reviewers were refused on `SKILL.md`, on the
+packet files and on `search-review`. Cause (deduced): these options were missing. Keep both
+spellings of each rule (observed on Claude Code 2.1.358): a rule without quotes does not match the command with a
+quoted path, the form that `agents/maigret.md` gives. `Agent`, and `Read` inside the added
+directories, need no rule (same observation). The campaign reviewer has its own launch:
+`campaign-effects.md`, "The reviewer session and its limit".
