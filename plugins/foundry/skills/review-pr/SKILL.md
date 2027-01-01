@@ -191,6 +191,8 @@ kept `--claim-id`.
    review from `current_context_instructions`, and display its disclosure that
    blank-context independence was lost. Launch one reviewer for this active claim;
    a second plan does not create a second review owner.
+   A coordinator that starts Claude headless uses the command in `docs/review-packet.md`,
+   "Launching a headless Claude reviewer".
 
 4. A Codex `current_context` fallback has no distinct host-return boundary and no
    completion capability. After an actual `mode=subagent` reviewer call settles,
