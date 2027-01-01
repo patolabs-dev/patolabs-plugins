@@ -296,9 +296,9 @@ claude --print --permission-mode dontAsk \
   < /private/path/launch-prompt.txt
 ```
 
-Cause (observed): without these options, reviewers were refused on 2026-12-30 and 2026-12-31 on
-`SKILL.md`, on the packet files and on `search-review`. Keep both spellings of each rule
-(observed on Claude Code 2.1.358): a rule without quotes does not match the command with a
+Observed: on 2026-12-30 and 2026-12-31, headless reviewers were refused on `SKILL.md`, on the
+packet files and on `search-review`. Cause (deduced): these options were missing. Keep both
+spellings of each rule (observed on Claude Code 2.1.358): a rule without quotes does not match the command with a
 quoted path, the form that `agents/maigret.md` gives. `Agent`, and `Read` inside the added
 directories, need no rule (same observation). The campaign reviewer has its own launch:
 `campaign-effects.md`, "The reviewer session and its limit".
